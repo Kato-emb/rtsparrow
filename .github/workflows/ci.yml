@@ -192,6 +192,7 @@ jobs:
   # change of ours; it is raised by hand. One job per target, so the wait is the
   # longest target rather than the sum of them.
   fuzz:
+    name: fuzz (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
