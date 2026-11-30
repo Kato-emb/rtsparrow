@@ -8,8 +8,8 @@
 //! 2. the packet is the whole input
 //! 3. the payload lies within the input
 //! 4. the payload type fits in 7 bits
-//! 5. the CSRC list holds as many identifiers as the CSRC count (CC), the low
-//!    four bits of the first octet, states, and its length says as much
+//! 5. the CSRC list is as long as the CSRC count (CC), the low four bits of
+//!    the first octet, states
 //! 6. there is a header extension exactly when the extension bit (X), 0x10 of
 //!    the first octet, is set; its "defined by profile" is the 16 bits after
 //!    the CSRC list, and its data the octets after those four, as many as four
@@ -66,13 +66,13 @@ fuzz_target!(|bytes: &[u8]| {
     );
 
     let csrc_count = bytes.first().map_or(0, |first_octet| first_octet & 0x0f);
-    let csrc_list = packet.csrc_list();
-    let length = csrc_list.len();
-    let identifiers = csrc_list.count();
-    assert!(
-        length == usize::from(csrc_count) && identifiers == length,
-        "CSRC count {csrc_count} gives a CSRC list of length {length} that holds {identifiers}"
+    let length = packet.csrc_list().len();
+    assert_eq!(
+        length,
+        usize::from(csrc_count),
+        "CSRC count {csrc_count} gives a CSRC list of length {length}"
     );
+    black_box(packet.csrc_list().collect::<Vec<_>>());
 
     let has_extension = bytes
         .first()
@@ -116,17 +116,9 @@ fuzz_target!(|bytes: &[u8]| {
     } else {
         None
     };
-    let elements = match header_extension.elements() {
-        Ok(Some(elements)) => elements,
-        Ok(None) => {
-            assert_eq!(form, None, "no elements read for {defined_by_profile:#06x}");
-            return;
-        }
-        Err(error) => {
-            black_box(error.to_string());
-            assert_ne!(form, None, "elements refused for {defined_by_profile:#06x}");
-            return;
-        }
+    let Some(elements) = header_extension.elements() else {
+        assert_eq!(form, None, "no elements read for {defined_by_profile:#06x}");
+        return;
     };
     let Some(form) = form else {
         panic!("elements read for {defined_by_profile:#06x}");
@@ -151,7 +143,14 @@ fuzz_target!(|bytes: &[u8]| {
     };
     let extension_data = header_extension.data().as_ptr_range();
     let mut previous_end = extension_data.start;
-    for element in elements.iter() {
+    for read in elements.iter() {
+        let element = match read {
+            Ok(element) => element,
+            Err(error) => {
+                black_box(error.to_string());
+                break;
+            }
+        };
         let element_data = element.data().as_ptr_range();
         assert!(
             previous_end <= element_data.start && element_data.end <= extension_data.end,

@@ -692,10 +692,10 @@ mod tests {
                     elements: header_extension
                         .elements()
                         .unwrap()
-                        .unwrap()
                         .iter()
-                        .map(|element| (element.id(), element.data()))
-                        .collect(),
+                        .map(|element| element.map(|element| (element.id(), element.data())))
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
                     payload: packet.payload(),
                 }
             })
@@ -776,6 +776,18 @@ mod tests {
             },
         ];
         assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn the_csrc_list_yields_as_many_identifiers_as_its_length_says() {
+        let read: Vec<_> = AIORTC
+            .iter()
+            .map(|bytes| {
+                let packet = Packet::parse(bytes).unwrap();
+                (packet.csrc_list().len(), packet.csrc_list().count())
+            })
+            .collect();
+        assert_eq!(read, [(2, 2), (15, 15), (0, 0), (0, 0)]);
     }
 
     #[test]
