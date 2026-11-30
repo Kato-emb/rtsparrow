@@ -779,6 +779,18 @@ mod tests {
     }
 
     #[test]
+    fn the_csrc_list_yields_as_many_identifiers_as_its_length_says() {
+        let read: Vec<_> = AIORTC
+            .iter()
+            .map(|bytes| {
+                let packet = Packet::parse(bytes).unwrap();
+                (packet.csrc_list().len(), packet.csrc_list().count())
+            })
+            .collect();
+        assert_eq!(read, [(2, 2), (15, 15), (0, 0), (0, 0)]);
+    }
+
+    #[test]
     fn only_a_packet_with_the_extension_bit_has_a_header_extension() {
         let [without, ..] = PCMU;
         let [with, ..] = AIORTC;
