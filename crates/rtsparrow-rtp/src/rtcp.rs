@@ -534,6 +534,13 @@ mod tests {
         include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0001.bin"),
         include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0002.bin"),
     ];
+    // Written and read by Pion; see tests/fixtures/pion/README.md.
+    const PION: [&[u8]; 4] = [
+        include_bytes!("../tests/fixtures/pion/rtcp/0000.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0001.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0002.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0003.bin"),
+    ];
     // Written and read by aiortc; see tests/fixtures/aiortc/README.md.
     const AIORTC_SOURCE_DESCRIPTION: &[u8] =
         include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
@@ -868,16 +875,15 @@ mod tests {
         // octets. See tests/fixtures/webrtc-rs/README.md.
         let [_, webrtc_rs_goodbye, _] = WEBRTC_RS;
         // Pion pads the data of an application-defined packet the same way,
-        // every padding octet holding the padding length (application_defined.go
-        // of pion/rtcp); built here, Pion not having been run.
-        let pion_application_defined = [
-            0xa5, 204, 0, 3, 0, 0, 0, 1, b'T', b'E', b'S', b'T', b'h', b'i', 2, 2,
-        ];
+        // every padding octet holding the padding length: here 2 and 3. See
+        // tests/fixtures/pion/README.md.
+        let [two_padding_octets, _, _, three_padding_octets] = PION;
         let receiver_report = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1];
         assert_eq!(
             [
                 read(webrtc_rs_goodbye),
-                read(&pion_application_defined),
+                read(two_padding_octets),
+                read(three_padding_octets),
                 read(&receiver_report),
             ],
             [
@@ -894,9 +900,15 @@ mod tests {
                 ],
                 vec![Ok(Read::ApplicationDefined {
                     subtype: 5,
-                    ssrc: 1,
+                    ssrc: 0x1234_5678,
                     name: *b"TEST",
                     application_dependent_data: b"hi",
+                })],
+                vec![Ok(Read::ApplicationDefined {
+                    subtype: 1,
+                    ssrc: 0x0102_0304,
+                    name: *b"pion",
+                    application_dependent_data: b"three",
                 })],
                 vec![Ok(Read::ReceiverReport {
                     ssrc: 1,
@@ -932,24 +944,21 @@ mod tests {
     }
 
     #[test]
-    fn an_application_defined_packet_reads_its_subtype_name_and_data() {
-        let with_data = [
-            0x85, 204, 0, 3, 0, 0, 0, 1, b'T', b'E', b'S', b'T', 0xde, 0xad, 0xbe, 0xef,
-        ];
-        let without_data = [0x80, 204, 0, 2, 0, 0, 0, 2, b'n', b'a', b'm', b'e'];
+    fn application_defined_packets_from_pion_read_as_pion_reads_them() {
+        let [_, aligned, empty, _] = PION;
         assert_eq!(
-            [read(&with_data), read(&without_data)],
+            [read(aligned), read(empty)],
             [
                 vec![Ok(Read::ApplicationDefined {
-                    subtype: 5,
-                    ssrc: 1,
-                    name: *b"TEST",
+                    subtype: 0,
+                    ssrc: 0x0a0b_0c0d,
+                    name: *b"name",
                     application_dependent_data: &[0xde, 0xad, 0xbe, 0xef],
                 })],
                 vec![Ok(Read::ApplicationDefined {
-                    subtype: 0,
-                    ssrc: 2,
-                    name: *b"name",
+                    subtype: 31,
+                    ssrc: 0x8765_4321,
+                    name: *b"abcd",
                     application_dependent_data: &[],
                 })],
             ]
