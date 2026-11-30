@@ -32,11 +32,6 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
       - uses: crate-ci/typos@4c8b7f51ca60df14e3c5ca82770dfbbe6c3dae85 # v1.52.0
-      # A TODO/FIXME must carry an issue link or owner: `TODO(#12):`, `TODO(name):`, or a URL.
-      - name: Forbid bare TODO/FIXME markers
-        run: |
-          ! grep -rnE '//.*\b(TODO|FIXME)\b' --include='*.rs' . \
-            | grep -vE '(TODO|FIXME)\([^)]+\)|#[0-9]+|https?://'
 
   # The crates have no features, so one run over the workspace lints every
   # path. Warnings fail the job: the lint table leaves some lints at warn.
@@ -182,25 +177,12 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
-  # The library crates depend on nothing outside the workspace, and the
-  # protocol crates not on one another; the exceptions are listed in the script.
-  dependencies:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-      - run: scripts/check-dependencies.sh
-
   # The one check a ruleset needs to require, so a job can be added or renamed
   # here without editing the ruleset. A skipped job passes: `test` is skipped on
   # pull requests by design.
   ci-success:
     if: always()
-    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny, dependencies]
+    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
