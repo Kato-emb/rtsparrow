@@ -29,12 +29,18 @@ impl<'a> Goodbye<'a> {
             })?;
         let reason_for_leaving = match rest.split_first() {
             None => None,
-            Some((&length, after_length)) => Some(after_length.get(..usize::from(length)).ok_or(
-                Error::ReasonForLeavingOverrun {
-                    length,
-                    remaining: after_length.len(),
-                },
-            )?),
+            Some((&length, after_length)) => {
+                let (reason, padding) = after_length.split_at_checked(usize::from(length)).ok_or(
+                    Error::ReasonForLeavingOverrun {
+                        length,
+                        remaining: after_length.len(),
+                    },
+                )?;
+                if let Some(&octet) = padding.iter().find(|&&octet| octet != 0) {
+                    return Err(Error::NonNullPadding { octet });
+                }
+                Some(reason)
+            }
         };
         Ok(Self {
             sources,

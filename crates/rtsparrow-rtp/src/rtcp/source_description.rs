@@ -34,7 +34,8 @@ impl<'a> SourceDescription<'a> {
     ///
     /// Every chunk ends with an item of type [`ItemType::END`], with empty
     /// text, which the iteration yields as well: a chunk with no other item
-    /// yields that one. The iteration ends without an error after the chunks
+    /// yields that one. The octets after it up to the next 32-bit boundary are
+    /// skipped, whatever they hold. The iteration ends without an error after the chunks
     /// the source count gives; octets after them are not read.
     ///
     /// The items are of variable length, so each is checked as it is read: an
@@ -120,6 +121,9 @@ fn next_item(position: Position<'_>) -> Result<Option<(Item<'_>, Position<'_>)>,
         // number of 32-bit words, so the boundary after the item lies within
         // them and the fallback is never taken.
         let consumed = chunk.len().saturating_sub(after_type.len());
+        // Why not refuse octets up to the boundary that are not null, as RFC
+        // 3550 §6.5 has them ("additional null octets MUST be included"):
+        // webrtc-rs writes the number of them in the last one.
         let next_chunk = chunk
             .get(consumed.next_multiple_of(CHUNK_ALIGNMENT)..)
             .unwrap_or_default();

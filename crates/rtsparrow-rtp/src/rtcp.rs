@@ -58,9 +58,9 @@ impl<'a> CompoundPacket<'a> {
     /// - [`Error::PacketOverrun`]: the packet its length gives runs past the
     ///   end.
     /// - [`Error::PaddingLength`]: the padding bit is set, and the last octet
-    ///   of the packet, the padding length, is zero, not a multiple of four,
-    ///   or exceeds the octets
-    ///   after the header.
+    ///   of the packet, the padding length, is zero or exceeds the octets
+    ///   after the header. A padding length that is not a multiple of four is
+    ///   accepted.
     /// - [`Error::SenderReportTruncated`]: a sender report is shorter than its
     ///   SSRC, its sender info and the report blocks its count gives.
     /// - [`Error::ReceiverReportTruncated`]: a receiver report is shorter than
@@ -69,6 +69,8 @@ impl<'a> CompoundPacket<'a> {
     ///   CSRC identifiers its source count gives.
     /// - [`Error::ReasonForLeavingOverrun`]: the reason for leaving of a
     ///   goodbye runs past the end of the packet.
+    /// - [`Error::NonNullPadding`]: an octet after the reason for leaving of a
+    ///   goodbye is not null.
     /// - [`Error::ApplicationDefinedTruncated`]: an application-defined packet
     ///   is shorter than its SSRC and its name.
     ///
@@ -147,7 +149,12 @@ impl<'a> Packet<'a> {
                 padding_length,
                 available: contents.len(),
             };
-            if padding_length == 0 || padding_length & 0x03 != 0 {
+            // Why not refuse a padding length that is not a multiple of four,
+            // as RFC 3550 §6.4.1 has it ("it will be a multiple of four"):
+            // webrtc-rs pads the reason for leaving of a goodbye, and Pion
+            // the data of an application-defined packet, with 1 to 3 octets
+            // of it.
+            if padding_length == 0 {
                 return Err(invalid);
             }
             contents
@@ -296,8 +303,8 @@ pub enum Error {
         /// The octets after the four that start the packet.
         remaining: usize,
     },
-    /// The padding bit is set, and the padding length is zero, not a multiple
-    /// of four, or exceeds the octets after the header.
+    /// The padding bit is set, and the padding length is zero or exceeds the
+    /// octets after the header.
     #[non_exhaustive]
     PaddingLength {
         /// The padding length found, in the last octet of the packet.
@@ -374,6 +381,13 @@ pub enum Error {
         /// The octets after the length.
         remaining: usize,
     },
+    /// An octet that should be null, padding the reason for leaving of a
+    /// goodbye to a 32-bit boundary, is not.
+    #[non_exhaustive]
+    NonNullPadding {
+        /// The octet found.
+        octet: u8,
+    },
     /// An application-defined packet is shorter than its SSRC and its name.
     #[non_exhaustive]
     ApplicationDefinedTruncated {
@@ -402,7 +416,7 @@ impl fmt::Display for Error {
                 available,
             } => write!(
                 formatter,
-                "padding length {padding_length} is zero, not a multiple of four, or exceeds the {available} octets after the header"
+                "padding length {padding_length} is zero or exceeds the {available} octets after the header"
             ),
             Self::SenderReportTruncated {
                 reception_report_count,
@@ -451,6 +465,10 @@ impl fmt::Display for Error {
             Self::ReasonForLeavingOverrun { length, remaining } => write!(
                 formatter,
                 "the reason for leaving of length {length} runs past the {remaining} octets after its length"
+            ),
+            Self::NonNullPadding { octet } => write!(
+                formatter,
+                "octet {octet} pads to a 32-bit boundary where a null octet should"
             ),
             Self::ApplicationDefinedTruncated { available } => write!(
                 formatter,
@@ -779,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn source_descriptions_and_goodbyes_from_webrtc_rs_read_as_webrtc_rs_and_aiortc_read_them() {
+    fn non_null_octets_after_the_end_of_a_chunk_are_accepted_as_webrtc_rs_writes_them() {
         let empty_receiver_report = || {
             Ok(Read::ReceiverReport {
                 ssrc: 0x0a0b_0c0d,
@@ -788,13 +806,14 @@ mod tests {
             })
         };
         let note: Vec<u8> = (b'a'..=b'z').cycle().take(255).collect();
-        let [several_chunks, goodbye_of_two, goodbye_of_one] = WEBRTC_RS;
+        // webrtc-rs pads a chunk to a 32-bit boundary with the number of
+        // padding octets in the last one, where RFC 3550 §6.5 asks for null
+        // octets: here `00 02` after the end of the first chunk. See
+        // tests/fixtures/webrtc-rs/README.md. Its items, and its goodbye of
+        // one source, read as webrtc-rs and aiortc read them.
+        let [several_chunks, _, goodbye_of_one] = WEBRTC_RS;
         assert_eq!(
-            [
-                read(several_chunks),
-                read(goodbye_of_two),
-                read(goodbye_of_one),
-            ],
+            [read(several_chunks), read(goodbye_of_one)],
             [
                 vec![
                     empty_receiver_report(),
@@ -812,15 +831,54 @@ mod tests {
                 ],
                 vec![
                     empty_receiver_report(),
-                    Err(Error::PaddingLength {
-                        padding_length: 1,
-                        available: 28,
-                    }),
-                ],
-                vec![
-                    empty_receiver_report(),
                     Ok(goodbye(vec![0x0a0b_0c0d], Some(b"bye"))),
                 ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_padding_length_not_a_multiple_of_four_is_accepted_as_webrtc_rs_and_pion_write_it() {
+        // webrtc-rs pads the reason for leaving of a goodbye with the padding
+        // of the header: here a padding length of 1 after a reason of 18
+        // octets. See tests/fixtures/webrtc-rs/README.md.
+        let [_, webrtc_rs_goodbye, _] = WEBRTC_RS;
+        // Pion pads the data of an application-defined packet the same way,
+        // every padding octet holding the padding length (application_defined.go
+        // of pion/rtcp); built here, Pion not having been run.
+        let pion_application_defined = [
+            0xa5, 204, 0, 3, 0, 0, 0, 1, b'T', b'E', b'S', b'T', b'h', b'i', 2, 2,
+        ];
+        let receiver_report = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1];
+        assert_eq!(
+            [
+                read(webrtc_rs_goodbye),
+                read(&pion_application_defined),
+                read(&receiver_report),
+            ],
+            [
+                vec![
+                    Ok(Read::ReceiverReport {
+                        ssrc: 0x0a0b_0c0d,
+                        report_blocks: vec![],
+                        profile_specific_extensions: &[],
+                    }),
+                    Ok(goodbye(
+                        vec![0x0a0b_0c0d, 0x1234_5678],
+                        Some(b"camera malfunction")
+                    )),
+                ],
+                vec![Ok(Read::ApplicationDefined {
+                    subtype: 5,
+                    ssrc: 1,
+                    name: *b"TEST",
+                    application_dependent_data: b"hi",
+                })],
+                vec![Ok(Read::ReceiverReport {
+                    ssrc: 1,
+                    report_blocks: vec![],
+                    profile_specific_extensions: &[0, 0, 0],
+                })],
             ]
         );
     }
@@ -968,13 +1026,13 @@ mod tests {
             followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 0]),
             followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 5]),
             followed_by(&[0xa0, 204, 0, 0]),
-            followed_by(&[0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]),
             followed_by(&[
                 0x80, 200, 0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5,
             ]),
             followed_by(&[0x81, 201, 0, 1, 0, 0, 0, 1]),
             followed_by(&[0x82, 203, 0, 1, 0, 0, 0, 1]),
             followed_by(&[0x81, 203, 0, 2, 0, 0, 0, 1, 5, b'a', b'b', b'c']),
+            followed_by(&[0x81, 203, 0, 2, 0, 0, 0, 1, 1, b'a', 0, 9]),
             followed_by(&[0x80, 204, 0, 1, 0, 0, 0, 1]),
         ];
         let read: Vec<_> = cases.iter().map(|bytes| read(bytes)).collect();
@@ -997,10 +1055,6 @@ mod tests {
                 padding_length: 0,
                 available: 0,
             },
-            Error::PaddingLength {
-                padding_length: 1,
-                available: 8,
-            },
             Error::SenderReportTruncated {
                 reception_report_count: 0,
                 available: 20,
@@ -1017,6 +1071,7 @@ mod tests {
                 length: 5,
                 remaining: 3,
             },
+            Error::NonNullPadding { octet: 9 },
             Error::ApplicationDefinedTruncated { available: 4 },
         ];
         let expected: Vec<_> = errors
