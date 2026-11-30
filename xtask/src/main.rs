@@ -28,7 +28,7 @@ const USAGE: &str = "usage: cargo xtask check [dependencies | todo | pr-body]";
 const PR_BODY: &str = "PR_BODY";
 
 /// A check this tool runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Check {
     Dependencies,
     Todo,
@@ -36,7 +36,7 @@ enum Check {
 }
 
 /// Why a check could not run to the end.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Error {
     /// Running `cargo metadata` failed; what it or the system reported.
     Cargo(String),
@@ -53,7 +53,12 @@ impl fmt::Display for Error {
             Self::Cargo(message) => write!(formatter, "cargo metadata failed: {message}"),
             Self::Metadata(error) => write!(formatter, "cargo metadata output: {error}"),
             Self::Read(path, error) => write!(formatter, "{}: {error}", path.display()),
-            Self::Environment(name) => write!(formatter, "{name} is not set or is not Unicode"),
+            Self::Environment(name) => {
+                write!(
+                    formatter,
+                    "environment variable {name} is not set or is not Unicode"
+                )
+            }
         }
     }
 }

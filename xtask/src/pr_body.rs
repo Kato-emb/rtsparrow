@@ -6,7 +6,7 @@ use std::fmt;
 const REQUIRED_HEADINGS: [&str; 2] = ["## Summary", "## Verification"];
 
 /// A required section that is missing or empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Violation {
     Missing(&'static str),
     /// Nothing but whitespace and HTML comments follows the heading.
@@ -30,24 +30,46 @@ impl fmt::Display for Violation {
 
 /// Returns the required sections that `description` lacks or leaves empty.
 ///
-/// A heading is a line that reads `## Summary` or `## Verification`, case
-/// included, with any whitespace around it, outside a block fenced by
-/// ```` ``` ````. A section runs to the next line, outside a fenced block,
-/// that starts with `# ` or `## `. When a heading appears more than once, one
-/// section with content is enough.
+/// The description is read line by line, as Markdown renders it:
+///
+/// - A fenced code block opens at a line that starts with three or more
+///   `` ` `` or `~`, and closes at a line of the same character, at least as
+///   many, and nothing else. Its lines are content, never headings or comments.
+/// - An HTML comment runs from `<!--` to `-->`, across lines, and to the end
+///   of the description when it is not closed. It is neither content nor a
+///   heading.
+/// - A heading is a line outside both that starts with `# ` or `## `; a
+///   required one reads `## Summary` or `## Verification` exactly, with any
+///   whitespace around it. Its section runs to the next heading, so a `###`
+///   subsection belongs to it.
+///
+/// When a heading appears more than once, one section with content is enough.
 pub(crate) fn violations(description: &str) -> Vec<Violation> {
-    let mut sections: Vec<(&str, String)> = Vec::new();
-    let mut in_fence = false;
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut fence: Option<Fence> = None;
+    let mut in_comment = false;
     for line in description.lines() {
-        let trimmed = line.trim();
-        let is_fence = trimmed.starts_with("```");
-        if !in_fence && (trimmed.starts_with("# ") || trimmed.starts_with("## ")) {
-            sections.push((trimmed, String::new()));
-        } else if let Some((_, content)) = sections.last_mut() {
-            content.push_str(line);
-            content.push('\n');
+        let content = if let Some(open) = fence {
+            if open.is_closed_by(line) {
+                fence = None;
+            }
+            line.to_owned()
+        } else if !in_comment && Fence::opened_by(line).is_some() {
+            fence = Fence::opened_by(line);
+            line.to_owned()
+        } else {
+            let visible = strip_comments(line, &mut in_comment);
+            let trimmed = visible.trim();
+            if trimmed.starts_with("# ") || trimmed.starts_with("## ") {
+                sections.push((trimmed.to_owned(), String::new()));
+                continue;
+            }
+            visible
+        };
+        if let Some((_, section)) = sections.last_mut() {
+            section.push_str(&content);
+            section.push('\n');
         }
-        in_fence ^= is_fence;
     }
 
     REQUIRED_HEADINGS
@@ -55,12 +77,12 @@ pub(crate) fn violations(description: &str) -> Vec<Violation> {
         .filter_map(|heading| {
             let mut contents = sections
                 .iter()
-                .filter(|&&(found, _)| found == heading)
+                .filter(|(found, _)| found == heading)
                 .map(|(_, content)| content)
                 .peekable();
             if contents.peek().is_none() {
                 Some(Violation::Missing(heading))
-            } else if contents.all(|content| is_blank(content)) {
+            } else if contents.all(|content| content.trim().is_empty()) {
                 Some(Violation::Empty(heading))
             } else {
                 None
@@ -69,22 +91,61 @@ pub(crate) fn violations(description: &str) -> Vec<Violation> {
         .collect()
 }
 
-/// Whether `content` holds nothing but whitespace and HTML comments. A comment
-/// that is not closed runs to the end, as it does when the description is
-/// rendered.
-fn is_blank(content: &str) -> bool {
-    let mut rest = content;
+/// The fence of an open fenced code block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Fence {
+    character: char,
+    length: usize,
+}
+
+impl Fence {
+    /// The fence that `line` opens a block with, if it opens one.
+    fn opened_by(line: &str) -> Option<Self> {
+        let trimmed = line.trim_start();
+        let character = trimmed
+            .chars()
+            .next()
+            .filter(|&first| first == '`' || first == '~')?;
+        let length = trimmed
+            .chars()
+            .take_while(|&next| next == character)
+            .count();
+        let info = trimmed.trim_start_matches(character);
+        let is_inline_code = character == '`' && info.contains('`');
+        (length >= 3 && !is_inline_code).then_some(Self { character, length })
+    }
+
+    fn is_closed_by(self, line: &str) -> bool {
+        let trimmed = line.trim();
+        let length = trimmed
+            .chars()
+            .take_while(|&next| next == self.character)
+            .count();
+        length >= self.length && trimmed.trim_start_matches(self.character).is_empty()
+    }
+}
+
+/// Returns `line` without its HTML comments, given whether it starts inside
+/// one, and records whether it ends inside one.
+fn strip_comments(line: &str, in_comment: &mut bool) -> String {
+    let mut visible = String::new();
+    let mut rest = line;
     loop {
-        let Some((before, comment)) = rest.split_once("<!--") else {
-            return rest.trim().is_empty();
-        };
-        if !before.trim().is_empty() {
-            return false;
+        if *in_comment {
+            let Some((_, after)) = rest.split_once("-->") else {
+                return visible;
+            };
+            *in_comment = false;
+            rest = after;
+        } else {
+            let Some((before, after)) = rest.split_once("<!--") else {
+                visible.push_str(rest);
+                return visible;
+            };
+            visible.push_str(before);
+            *in_comment = true;
+            rest = after;
         }
-        let Some((_, after)) = comment.split_once("-->") else {
-            return true;
-        };
-        rest = after;
     }
 }
 
@@ -177,6 +238,77 @@ Adds the sender report.
             violations(description),
             vec![Violation::Missing("## Verification")]
         );
+    }
+
+    #[test]
+    fn a_heading_inside_a_comment_is_not_a_heading() {
+        let description = "\
+## Summary
+Adds the sender report.
+<!--
+## Verification
+Ran it.
+-->
+";
+        assert_eq!(
+            violations(description),
+            vec![Violation::Missing("## Verification")]
+        );
+    }
+
+    #[test]
+    fn a_comment_marker_inside_a_fenced_block_opens_no_comment() {
+        let description = "\
+## Summary
+```html
+<!--
+```
+## Verification
+Ran it.
+";
+        assert_eq!(violations(description), vec![]);
+    }
+
+    #[test]
+    fn a_tilde_fence_hides_a_heading_as_a_backtick_fence_does() {
+        let description = "\
+## Summary
+~~~
+## Verification
+~~~
+";
+        assert_eq!(
+            violations(description),
+            vec![Violation::Missing("## Verification")]
+        );
+    }
+
+    #[test]
+    fn a_fence_closes_only_at_a_run_of_its_character_at_least_as_long() {
+        let description = "\
+## Summary
+````
+```
+~~~~
+```` rust
+## Verification
+````
+";
+        assert_eq!(
+            violations(description),
+            vec![Violation::Missing("## Verification")]
+        );
+    }
+
+    #[test]
+    fn inline_code_of_backticks_opens_no_fence() {
+        let description = "\
+## Summary
+```code``` in prose
+## Verification
+Ran it.
+";
+        assert_eq!(violations(description), vec![]);
     }
 
     #[test]
