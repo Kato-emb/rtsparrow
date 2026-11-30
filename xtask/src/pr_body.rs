@@ -38,9 +38,9 @@ impl fmt::Display for Violation {
 /// - An HTML comment runs from `<!--` to `-->`, across lines, and to the end
 ///   of the description when it is not closed. It is neither content nor a
 ///   heading.
-/// - A heading is a line outside both that starts with `# ` or `## `; a
-///   required one reads `## Summary` or `## Verification` exactly, with any
-///   whitespace around it. Its section runs to the next heading, so a `###`
+/// - A heading is a line that starts outside both with `# ` or `## `; a
+///   required one is the whole line `## Summary` or `## Verification`, with
+///   any whitespace around it. Its section runs to the next heading, so a `###`
 ///   subsection belongs to it.
 ///
 /// When a heading appears more than once, one section with content is enough.
@@ -58,9 +58,10 @@ pub(crate) fn violations(description: &str) -> Vec<Violation> {
             fence = Fence::opened_by(line);
             line.to_owned()
         } else {
+            let starts_in_comment = in_comment;
             let visible = strip_comments(line, &mut in_comment);
-            let trimmed = visible.trim();
-            if trimmed.starts_with("# ") || trimmed.starts_with("## ") {
+            let trimmed = line.trim();
+            if !starts_in_comment && (trimmed.starts_with("# ") || trimmed.starts_with("## ")) {
                 sections.push((trimmed.to_owned(), String::new()));
                 continue;
             }
@@ -249,6 +250,35 @@ Adds the sender report.
 ## Verification
 Ran it.
 -->
+";
+        assert_eq!(
+            violations(description),
+            vec![Violation::Missing("## Verification")]
+        );
+    }
+
+    #[test]
+    fn a_line_that_starts_inside_a_comment_is_not_a_heading() {
+        let description = "\
+## Summary
+Adds the sender report.
+<!-- a comment
+--> ## Verification
+Ran cargo test.
+";
+        assert_eq!(
+            violations(description),
+            vec![Violation::Missing("## Verification")]
+        );
+    }
+
+    #[test]
+    fn a_heading_followed_by_a_comment_is_not_the_whole_line_heading() {
+        let description = "\
+## Summary
+Adds the sender report.
+## Verification <!-- the commands run -->
+Ran cargo test.
 ";
         assert_eq!(
             violations(description),
