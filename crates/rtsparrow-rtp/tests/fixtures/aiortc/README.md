@@ -93,6 +93,7 @@ aiortc.
 | `0001` | receiver report with 1 report block, source description |
 | `0002` | receiver report with no report block, goodbye |
 | `0003` | receiver report with 31 report blocks |
+| `0004` | empty receiver report; source description of 3 chunks, the second with no item; goodbye of 3 sources |
 
 `python aiortc_rtcp.py rtcp` writes the files and prints what aiortc reads from
 each:
@@ -167,4 +168,50 @@ sr 305419896 @4005039511.85 3861467037 41p 41984b c2 168496141 16777213l 131071s
 rr 168496141 305419896 8388608l 65636s 7j @47117.59+1.00 sdes 20 168496141
 rr 168496141 bye 8 168496141
 rr 168496141 c31 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 
+```
+
+`0004.bin` was written later, on 2026-12-01, with the same aiortc, by
+`python aiortc_sdes.py rtcp ../webrtc-rs/rtcp`, which also reads the packets
+of `../webrtc-rs/rtcp/` (see `../webrtc-rs/README.md`):
+
+```python
+import json, pathlib, sys
+from aiortc import rtp
+
+out, other = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+packets = [
+    rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]),
+    rtp.RtcpSdesPacket(chunks=[
+        rtp.RtcpSourceInfo(ssrc=0x0A0B0C0D, items=[(1, b"aiortc@example.test"), (5, b"Tokyo"), (8, b"\x03abcxyz")]),
+        rtp.RtcpSourceInfo(ssrc=0x11111111, items=[]),
+        rtp.RtcpSourceInfo(ssrc=0x22222222, items=[(1, b"ab")]),
+    ]),
+    rtp.RtcpByePacket(sources=[0x0A0B0C0D, 0x11111111, 0x22222222]),
+]
+data = b"".join(bytes(p) for p in packets)
+(out / "0004.bin").write_bytes(data)
+
+def describe(packet):
+    if isinstance(packet, rtp.RtcpSdesPacket):
+        return {"type": "SDES", "chunks": [[f"0x{c.ssrc:08x}", [[t, v.hex()] for t, v in c.items]] for c in packet.chunks]}
+    if isinstance(packet, rtp.RtcpByePacket):
+        return {"type": "BYE", "sources": [f"0x{s:08x}" for s in packet.sources]}
+    return {"type": type(packet).__name__}
+
+print(json.dumps({"file": "0004.bin", "length": len(data), "packets": [describe(p) for p in rtp.RtcpPacket.parse(data)]}))
+for path in sorted(other.glob("*.bin")):
+    print(json.dumps({"file": "webrtc-rs " + path.name, "packets": [describe(p) for p in rtp.RtcpPacket.parse(path.read_bytes())]}))
+```
+
+What aiortc read from it. For a source description, each chunk is its SSRC and
+its items as (type, text in hex); for a goodbye, the sources:
+
+```
+{"file": "0004.bin", "length": 92, "packets": [{"type": "RtcpRrPacket"}, {"type": "SDES", "chunks": [["0x0a0b0c0d", [[1, "61696f727463406578616d706c652e74657374"], [5, "546f6b796f"], [8, "0361626378797a"]]], ["0x11111111", []], ["0x22222222", [[1, "6162"]]]]}, {"type": "BYE", "sources": ["0x0a0b0c0d", "0x11111111", "0x22222222"]}]}
+```
+
+tcpdump read it as:
+
+```
+rr 168496141 sdes 68 168496141 bye 16 168496141
 ```

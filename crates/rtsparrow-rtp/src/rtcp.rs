@@ -1,10 +1,18 @@
 //! RTCP: reading the control packets of an RTP session from one datagram.
 
+mod application_defined;
+mod goodbye;
 mod report;
+mod source_description;
 
 use core::fmt;
 
+pub use application_defined::ApplicationDefined;
+pub use goodbye::Goodbye;
 pub use report::{ReceiverReport, ReceptionReportBlock, SenderReport};
+pub use source_description::{Item, ItemType, SourceDescription};
+
+use crate::packet::Ssrc;
 
 /// The octets of the header every RTCP packet starts with.
 const COMMON_HEADER_LEN: usize = 4;
@@ -57,6 +65,15 @@ impl<'a> CompoundPacket<'a> {
     ///   SSRC, its sender info and the report blocks its count gives.
     /// - [`Error::ReceiverReportTruncated`]: a receiver report is shorter than
     ///   its SSRC and the report blocks its count gives.
+    /// - [`Error::GoodbyeTruncated`]: a goodbye is shorter than the SSRC and
+    ///   CSRC identifiers its source count gives.
+    /// - [`Error::ReasonForLeavingOverrun`]: the reason for leaving of a
+    ///   goodbye runs past the end of the packet.
+    /// - [`Error::ApplicationDefinedTruncated`]: an application-defined packet
+    ///   is shorter than its SSRC and its name.
+    ///
+    /// The items of a source description are checked as
+    /// [`SourceDescription::items`] reads them.
     pub fn iter(&self) -> impl Iterator<Item = Result<Packet<'a>, Error>> + 'a {
         let mut rest = Some(self.bytes);
         core::iter::from_fn(move || {
@@ -83,6 +100,12 @@ pub enum Packet<'a> {
     SenderReport(SenderReport<'a>),
     /// A receiver report.
     ReceiverReport(ReceiverReport<'a>),
+    /// A source description.
+    SourceDescription(SourceDescription<'a>),
+    /// A goodbye.
+    Goodbye(Goodbye<'a>),
+    /// An application-defined packet.
+    ApplicationDefined(ApplicationDefined<'a>),
     /// A packet of a type this crate has no type for, kept as it is.
     Unrecognized(Unrecognized<'a>),
 }
@@ -141,6 +164,13 @@ impl<'a> Packet<'a> {
             PacketType::RECEIVER_REPORT => {
                 Self::ReceiverReport(ReceiverReport::parse(count, unpadded)?)
             }
+            PacketType::SOURCE_DESCRIPTION => {
+                Self::SourceDescription(SourceDescription::new(count, unpadded))
+            }
+            PacketType::GOODBYE => Self::Goodbye(Goodbye::parse(count, unpadded)?),
+            PacketType::APPLICATION_DEFINED => {
+                Self::ApplicationDefined(ApplicationDefined::parse(count, unpadded)?)
+            }
             _ => {
                 // The header and the contents lie at the start of `bytes`, so
                 // the split cannot fail and the fallback is never taken.
@@ -171,6 +201,15 @@ impl PacketType {
     /// A receiver report: 201.
     #[doc(alias = "RR")]
     pub const RECEIVER_REPORT: Self = Self(201);
+    /// A source description: 202.
+    #[doc(alias = "SDES")]
+    pub const SOURCE_DESCRIPTION: Self = Self(202);
+    /// A goodbye: 203.
+    #[doc(alias = "BYE")]
+    pub const GOODBYE: Self = Self(203);
+    /// An application-defined packet: 204.
+    #[doc(alias = "APP")]
+    pub const APPLICATION_DEFINED: Self = Self(204);
 
     /// The packet type as it is on the wire.
     pub fn get(self) -> u8 {
@@ -286,6 +325,62 @@ pub enum Error {
         /// padding.
         available: usize,
     },
+    /// A source description ends before a chunk its source count gives, or
+    /// within the SSRC or CSRC that starts it.
+    #[non_exhaustive]
+    ChunkTruncated {
+        /// The octets left where the chunk starts.
+        remaining: usize,
+    },
+    /// A chunk of a source description ends before the item that ends it.
+    #[non_exhaustive]
+    ChunkUnterminated {
+        /// The SSRC or CSRC of the chunk.
+        ssrc: Ssrc,
+    },
+    /// A source description ends after the type of an item, before its
+    /// length.
+    #[non_exhaustive]
+    ItemHeaderTruncated {
+        /// The item type found.
+        item_type: ItemType,
+    },
+    /// The text an item's length gives runs past the end of the source
+    /// description.
+    #[non_exhaustive]
+    ItemOverrun {
+        /// The item type found.
+        item_type: ItemType,
+        /// The length found.
+        length: u8,
+        /// The octets after the length.
+        remaining: usize,
+    },
+    /// A goodbye is shorter than the SSRC and CSRC identifiers its source
+    /// count gives.
+    #[non_exhaustive]
+    GoodbyeTruncated {
+        /// The source count found.
+        source_count: u8,
+        /// The octets of the packet after the four that start it, without
+        /// padding.
+        available: usize,
+    },
+    /// The reason for leaving of a goodbye runs past the end of the packet.
+    #[non_exhaustive]
+    ReasonForLeavingOverrun {
+        /// The length of the reason found.
+        length: u8,
+        /// The octets after the length.
+        remaining: usize,
+    },
+    /// An application-defined packet is shorter than its SSRC and its name.
+    #[non_exhaustive]
+    ApplicationDefinedTruncated {
+        /// The octets of the packet after the four that start it, without
+        /// padding.
+        available: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -323,6 +418,44 @@ impl fmt::Display for Error {
                 formatter,
                 "the receiver report of reception report count {reception_report_count} does not fit in {available} octets"
             ),
+            Self::ChunkTruncated { remaining } => write!(
+                formatter,
+                "the {remaining} octets left end where a chunk of the source description should hold its SSRC or CSRC"
+            ),
+            Self::ChunkUnterminated { ssrc } => write!(
+                formatter,
+                "the chunk of SSRC or CSRC {} ends before the item that ends it",
+                ssrc.get()
+            ),
+            Self::ItemHeaderTruncated { item_type } => write!(
+                formatter,
+                "the item of type {} ends before its length",
+                item_type.get()
+            ),
+            Self::ItemOverrun {
+                item_type,
+                length,
+                remaining,
+            } => write!(
+                formatter,
+                "the item of type {} and length {length} runs past the {remaining} octets after its length",
+                item_type.get()
+            ),
+            Self::GoodbyeTruncated {
+                source_count,
+                available,
+            } => write!(
+                formatter,
+                "the goodbye of source count {source_count} does not fit in {available} octets"
+            ),
+            Self::ReasonForLeavingOverrun { length, remaining } => write!(
+                formatter,
+                "the reason for leaving of length {length} runs past the {remaining} octets after its length"
+            ),
+            Self::ApplicationDefinedTruncated { available } => write!(
+                formatter,
+                "the application-defined packet does not fit its SSRC and name in {available} octets"
+            ),
         }
     }
 }
@@ -353,6 +486,20 @@ mod tests {
         include_bytes!("../tests/fixtures/aiortc/rtcp/0003.bin"),
     ];
 
+    // Written and read by webrtc-rs; see tests/fixtures/webrtc-rs/README.md.
+    const WEBRTC_RS: [&[u8]; 3] = [
+        include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0000.bin"),
+        include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0001.bin"),
+        include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0002.bin"),
+    ];
+    // Written and read by aiortc; see tests/fixtures/aiortc/README.md.
+    const AIORTC_SOURCE_DESCRIPTION: &[u8] =
+        include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
+
+    /// Everything an SDES item reads as: the SSRC or CSRC, the item type and
+    /// the text.
+    type ReadItem<'a> = Result<(u32, u8, &'a [u8]), Error>;
+
     /// Everything an RTCP packet reads as.
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Read<'a> {
@@ -369,6 +516,19 @@ mod tests {
             ssrc: u32,
             report_blocks: Vec<Block>,
             profile_specific_extensions: &'a [u8],
+        },
+        SourceDescription {
+            items: Vec<ReadItem<'a>>,
+        },
+        Goodbye {
+            sources: Vec<u32>,
+            reason_for_leaving: Option<&'a [u8]>,
+        },
+        ApplicationDefined {
+            subtype: u8,
+            ssrc: u32,
+            name: [u8; 4],
+            application_dependent_data: &'a [u8],
         },
         Unrecognized {
             packet_type: u8,
@@ -429,6 +589,26 @@ mod tests {
                             .collect(),
                         profile_specific_extensions: report.profile_specific_extensions(),
                     },
+                    Packet::SourceDescription(description) => Read::SourceDescription {
+                        items: description
+                            .items()
+                            .map(|item| {
+                                item.map(|item| {
+                                    (item.ssrc().get(), item.item_type().get(), item.text())
+                                })
+                            })
+                            .collect(),
+                    },
+                    Packet::Goodbye(goodbye) => Read::Goodbye {
+                        sources: goodbye.sources().map(Ssrc::get).collect(),
+                        reason_for_leaving: goodbye.reason_for_leaving(),
+                    },
+                    Packet::ApplicationDefined(packet) => Read::ApplicationDefined {
+                        subtype: packet.subtype(),
+                        ssrc: packet.ssrc().get(),
+                        name: packet.name(),
+                        application_dependent_data: packet.application_dependent_data(),
+                    },
                     Packet::Unrecognized(packet) => Read::Unrecognized {
                         packet_type: packet.packet_type().get(),
                         count: packet.count(),
@@ -439,15 +619,23 @@ mod tests {
             .collect()
     }
 
-    /// The octets of `bytes` from `start`, `len` of them.
-    fn octets(bytes: &[u8], start: usize, len: usize) -> &[u8] {
-        bytes.get(start..).and_then(|rest| rest.get(..len)).unwrap()
+    /// A source description whose items all read well.
+    fn source_description<'a>(items: Vec<(u32, u8, &'a [u8])>) -> Read<'a> {
+        Read::SourceDescription {
+            items: items.into_iter().map(Ok).collect(),
+        }
+    }
+
+    fn goodbye<'a>(sources: Vec<u32>, reason_for_leaving: Option<&'a [u8]>) -> Read<'a> {
+        Read::Goodbye {
+            sources,
+            reason_for_leaving,
+        }
     }
 
     #[test]
     fn sender_reports_from_ffmpeg_read_as_aiortc_and_tcpdump_read_them() {
-        // The fields as aiortc read them, and the lengths of the source
-        // descriptions and the goodbye as tcpdump found them.
+        // The sender info as aiortc read it, and the CNAME given to FFmpeg.
         let sender_infos = [
             (0xeeb8_0d92_d8d4_fdf3, 0xe628_b345, 0, 0),
             (0xeeb8_0d97_d999_9999, 0xe629_4f9d, 41, 41984),
@@ -473,18 +661,13 @@ mod tests {
                             report_blocks: vec![],
                             profile_specific_extensions: &[],
                         }),
-                        Ok(Read::Unrecognized {
-                            packet_type: 202,
-                            count: 1,
-                            bytes: octets(bytes, 28, 28),
-                        }),
+                        Ok(source_description(vec![
+                            (0x1234_5678, 1, b"rtsparrow-test"),
+                            (0x1234_5678, 0, b""),
+                        ])),
                     ];
                     if bytes.len() == 64 {
-                        packets.push(Ok(Read::Unrecognized {
-                            packet_type: 203,
-                            count: 1,
-                            bytes: octets(bytes, 56, 8),
-                        }));
+                        packets.push(Ok(goodbye(vec![0x1234_5678], None)));
                     }
                     packets
                 },
@@ -553,16 +736,11 @@ mod tests {
                         ],
                         profile_specific_extensions: &[],
                     }),
-                    Ok(Read::Unrecognized {
-                        packet_type: 202,
-                        count: 1,
-                        bytes: octets(sender_report, 76, 28),
-                    }),
-                    Ok(Read::Unrecognized {
-                        packet_type: 203,
-                        count: 1,
-                        bytes: octets(sender_report, 104, 8),
-                    }),
+                    Ok(source_description(vec![
+                        (0x1234_5678, 1, b"rtsparrow-test"),
+                        (0x1234_5678, 0, b""),
+                    ])),
+                    Ok(goodbye(vec![0x1234_5678], None)),
                 ],
                 vec![
                     Ok(Read::ReceiverReport {
@@ -578,11 +756,10 @@ mod tests {
                         )],
                         profile_specific_extensions: &[],
                     }),
-                    Ok(Read::Unrecognized {
-                        packet_type: 202,
-                        count: 1,
-                        bytes: octets(receiver_report, 32, 20),
-                    }),
+                    Ok(source_description(vec![
+                        (0x0a0b_0c0d, 1, b"receiver"),
+                        (0x0a0b_0c0d, 0, b""),
+                    ])),
                 ],
                 vec![
                     Ok(Read::ReceiverReport {
@@ -590,17 +767,122 @@ mod tests {
                         report_blocks: vec![],
                         profile_specific_extensions: &[],
                     }),
-                    Ok(Read::Unrecognized {
-                        packet_type: 203,
-                        count: 1,
-                        bytes: octets(empty_receiver_report, 8, 8),
-                    }),
+                    Ok(goodbye(vec![0x0a0b_0c0d], None)),
                 ],
                 vec![Ok(Read::ReceiverReport {
                     ssrc: 0x0a0b_0c0d,
                     report_blocks: thirty_one_blocks,
                     profile_specific_extensions: &[],
                 })],
+            ]
+        );
+    }
+
+    #[test]
+    fn source_descriptions_and_goodbyes_from_webrtc_rs_read_as_webrtc_rs_and_aiortc_read_them() {
+        let empty_receiver_report = || {
+            Ok(Read::ReceiverReport {
+                ssrc: 0x0a0b_0c0d,
+                report_blocks: vec![],
+                profile_specific_extensions: &[],
+            })
+        };
+        let note: Vec<u8> = (b'a'..=b'z').cycle().take(255).collect();
+        let [several_chunks, goodbye_of_two, goodbye_of_one] = WEBRTC_RS;
+        assert_eq!(
+            [
+                read(several_chunks),
+                read(goodbye_of_two),
+                read(goodbye_of_one),
+            ],
+            [
+                vec![
+                    empty_receiver_report(),
+                    Ok(source_description(vec![
+                        (0x0a0b_0c0d, 1, b"receiver@example.test"),
+                        (0x0a0b_0c0d, 2, b"Receiver"),
+                        (0x0a0b_0c0d, 6, b"webrtc-rs rtcp"),
+                        (0x0a0b_0c0d, 0, b""),
+                        (0x1234_5678, 1, b"a"),
+                        (0x1234_5678, 0, b""),
+                        (0x8765_4321, 7, &note),
+                        (0x8765_4321, 3, b""),
+                        (0x8765_4321, 0, b""),
+                    ])),
+                ],
+                vec![
+                    empty_receiver_report(),
+                    Err(Error::PaddingLength {
+                        padding_length: 1,
+                        available: 28,
+                    }),
+                ],
+                vec![
+                    empty_receiver_report(),
+                    Ok(goodbye(vec![0x0a0b_0c0d], Some(b"bye"))),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chunk_with_no_item_from_aiortc_reads_as_its_end_alone() {
+        assert_eq!(
+            read(AIORTC_SOURCE_DESCRIPTION),
+            vec![
+                Ok(Read::ReceiverReport {
+                    ssrc: 0x0a0b_0c0d,
+                    report_blocks: vec![],
+                    profile_specific_extensions: &[],
+                }),
+                Ok(source_description(vec![
+                    (0x0a0b_0c0d, 1, b"aiortc@example.test"),
+                    (0x0a0b_0c0d, 5, b"Tokyo"),
+                    (0x0a0b_0c0d, 8, b"\x03abcxyz"),
+                    (0x0a0b_0c0d, 0, b""),
+                    (0x1111_1111, 0, b""),
+                    (0x2222_2222, 1, b"ab"),
+                    (0x2222_2222, 0, b""),
+                ])),
+                Ok(goodbye(vec![0x0a0b_0c0d, 0x1111_1111, 0x2222_2222], None)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_application_defined_packet_reads_its_subtype_name_and_data() {
+        let with_data = [
+            0x85, 204, 0, 3, 0, 0, 0, 1, b'T', b'E', b'S', b'T', 0xde, 0xad, 0xbe, 0xef,
+        ];
+        let without_data = [0x80, 204, 0, 2, 0, 0, 0, 2, b'n', b'a', b'm', b'e'];
+        assert_eq!(
+            [read(&with_data), read(&without_data)],
+            [
+                vec![Ok(Read::ApplicationDefined {
+                    subtype: 5,
+                    ssrc: 1,
+                    name: *b"TEST",
+                    application_dependent_data: &[0xde, 0xad, 0xbe, 0xef],
+                })],
+                vec![Ok(Read::ApplicationDefined {
+                    subtype: 0,
+                    ssrc: 2,
+                    name: *b"name",
+                    application_dependent_data: &[],
+                })],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_goodbye_may_have_no_source_and_no_reason_or_an_empty_reason() {
+        let no_source = [0x80, 203, 0, 0];
+        let empty_reason = [0x81, 203, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert_eq!(
+            [read(&no_source), read(&empty_reason)],
+            [
+                vec![Ok(goodbye(vec![], None))],
+                vec![Ok(goodbye(vec![1], Some(b"")))],
             ]
         );
     }
@@ -647,9 +929,9 @@ mod tests {
     #[test]
     fn padding_is_not_part_of_a_report_but_stays_in_an_unrecognized_packet() {
         let receiver_report = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
-        let application_defined = [0xa5, 204, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
+        let transport_feedback = [0xa5, 205, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
         assert_eq!(
-            [read(&receiver_report), read(&application_defined)],
+            [read(&receiver_report), read(&transport_feedback)],
             [
                 vec![Ok(Read::ReceiverReport {
                     ssrc: 1,
@@ -657,9 +939,9 @@ mod tests {
                     profile_specific_extensions: &[],
                 })],
                 vec![Ok(Read::Unrecognized {
-                    packet_type: 204,
+                    packet_type: 205,
                     count: 5,
-                    bytes: &application_defined,
+                    bytes: &transport_feedback,
                 })],
             ]
         );
@@ -691,6 +973,9 @@ mod tests {
                 0x80, 200, 0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5,
             ]),
             followed_by(&[0x81, 201, 0, 1, 0, 0, 0, 1]),
+            followed_by(&[0x82, 203, 0, 1, 0, 0, 0, 1]),
+            followed_by(&[0x81, 203, 0, 2, 0, 0, 0, 1, 5, b'a', b'b', b'c']),
+            followed_by(&[0x80, 204, 0, 1, 0, 0, 0, 1]),
         ];
         let read: Vec<_> = cases.iter().map(|bytes| read(bytes)).collect();
         let errors = [
@@ -724,6 +1009,15 @@ mod tests {
                 reception_report_count: 1,
                 available: 4,
             },
+            Error::GoodbyeTruncated {
+                source_count: 2,
+                available: 4,
+            },
+            Error::ReasonForLeavingOverrun {
+                length: 5,
+                remaining: 3,
+            },
+            Error::ApplicationDefinedTruncated { available: 4 },
         ];
         let expected: Vec<_> = errors
             .into_iter()
