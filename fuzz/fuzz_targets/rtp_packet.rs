@@ -7,7 +7,8 @@
 //! 2. the packet is the whole input
 //! 3. the payload lies within the input
 //! 4. the payload type fits in 7 bits
-//! 5. the CSRC list holds at most 15 identifiers, as many as it says it holds
+//! 5. the CSRC list holds as many identifiers as the CSRC count (CC), the low
+//!    four bits of the first octet, states, and its length says as much
 
 #![no_main]
 
@@ -52,11 +53,12 @@ fuzz_target!(|bytes: &[u8]| {
         packet.payload_type().get()
     );
 
+    let csrc_count = bytes.first().map_or(0, |first_octet| first_octet & 0x0f);
     let csrc_list = packet.csrc_list();
-    let stated = csrc_list.len();
+    let length = csrc_list.len();
     let identifiers = csrc_list.count();
     assert!(
-        stated <= 15 && identifiers == stated,
-        "the CSRC list states {stated} identifiers and holds {identifiers}"
+        length == usize::from(csrc_count) && identifiers == length,
+        "CSRC count {csrc_count} gives a CSRC list of length {length} that holds {identifiers}"
     );
 });
