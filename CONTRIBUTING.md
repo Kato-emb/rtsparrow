@@ -62,6 +62,24 @@ A target checks only what the specification states of any input, not how the
 code is built. A new parser adds its target to `fuzz/Cargo.toml` and to the
 matrix of the `fuzz` job, with its seeds.
 
+### Benchmarks
+
+The code that runs once per packet has benchmarks in the `benches/` directory
+of its crate, with [criterion](https://github.com/bheisler/criterion.rs):
+
+```sh
+cargo bench -p rtsparrow-rtp
+```
+
+CI builds them (`cargo clippy --all-targets`) but does not run them: timings
+on shared runners do not compare. A change made for speed, or a choice between
+forms of a reader, carries the numbers in its pull request: the machine, the
+command, and the means with their spread, measured before and after on the
+same machine. Pin the run to one core and repeat it, and compare readers built
+the same way: where one of them lives in another crate, build with
+`CARGO_PROFILE_BENCH_LTO=fat`, so that the crate boundary does not decide what
+is inlined.
+
 ## Pull request titles
 
 This repository **squash-merges**: a merged pull request becomes one commit on
