@@ -207,6 +207,8 @@ jobs:
             seeds: >-
               crates/rtsparrow-rtp/tests/fixtures/ffmpeg/rtcp
               crates/rtsparrow-rtp/tests/fixtures/aiortc/rtcp
+              crates/rtsparrow-rtp/tests/fixtures/webrtc-rs/rtcp
+              crates/rtsparrow-rtp/tests/fixtures/pion/rtcp
     runs-on: ubuntu-latest
     env:
       TARGET: ${{ matrix.target }}

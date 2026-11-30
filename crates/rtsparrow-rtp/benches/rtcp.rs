@@ -1,11 +1,12 @@
 //! Reading compound RTCP packets as a receiver does: every packet of a
-//! compound packet; the sender info of a sender report; and every reception
-//! report block.
+//! compound packet; the sender info of a sender report; every reception report
+//! block; and every item of a source description.
 //!
 //! The inputs are the unit tests' test data: a sender report and a source
-//! description from `FFmpeg`, and receiver reports from `aiortc` with 1, 0 and
-//! 31 report blocks, each followed by a source description, a goodbye, or
-//! nothing.
+//! description from `FFmpeg`, receiver reports from `aiortc` with 1, 0 and 31
+//! report blocks, each followed by a source description, a goodbye, or
+//! nothing, and source descriptions of three chunks from `aiortc` and
+//! `webrtc-rs`.
 
 use std::hint::black_box;
 
@@ -15,7 +16,7 @@ use criterion::{BenchmarkId, Criterion};
 type Operation = fn(&[u8]);
 use rtsparrow_rtp::rtcp::{CompoundPacket, Packet, ReceptionReportBlock};
 
-const INPUTS: [(&str, &[u8]); 4] = [
+const INPUTS: [(&str, &[u8]); 6] = [
     (
         "sender_report",
         include_bytes!("../tests/fixtures/ffmpeg/rtcp/0001.bin"),
@@ -31,6 +32,14 @@ const INPUTS: [(&str, &[u8]); 4] = [
     (
         "receiver_report_31_blocks",
         include_bytes!("../tests/fixtures/aiortc/rtcp/0003.bin"),
+    ),
+    (
+        "source_description_7_items",
+        include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin"),
+    ),
+    (
+        "source_description_9_items",
+        include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0000.bin"),
     ),
 ];
 
@@ -68,6 +77,21 @@ fn read_report_blocks(bytes: &[u8]) {
     }
 }
 
+/// Reads every SDES item of every source description of the compound packet.
+fn read_items(bytes: &[u8]) {
+    for packet in CompoundPacket::new(bytes).iter() {
+        let Ok(Packet::SourceDescription(description)) = packet else {
+            continue;
+        };
+        for item in description.items() {
+            let Ok(item) = item else {
+                break;
+            };
+            black_box((item.ssrc(), item.item_type(), item.text()));
+        }
+    }
+}
+
 /// Reads every field of `blocks`.
 fn read_blocks<'a>(blocks: impl Iterator<Item = ReceptionReportBlock<'a>>) {
     for block in blocks {
@@ -85,10 +109,11 @@ fn read_blocks<'a>(blocks: impl Iterator<Item = ReceptionReportBlock<'a>>) {
 
 fn main() {
     let mut criterion = Criterion::default().configure_from_args();
-    let operations: [(&str, Operation); 3] = [
+    let operations: [(&str, Operation); 4] = [
         ("read_packets", read_packets),
         ("read_sender_info", read_sender_info),
         ("read_report_blocks", read_report_blocks),
+        ("read_items", read_items),
     ];
     for (group_name, operation) in operations {
         let mut group = criterion.benchmark_group(group_name);

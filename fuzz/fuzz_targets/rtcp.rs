@@ -1,5 +1,5 @@
-//! Properties of [`CompoundPacket::iter`] that RFC 3550 §6.1, §6.4.1 and
-//! §6.4.2 state for any input.
+//! Properties of [`CompoundPacket::iter`] that RFC 3550 §6.1, §6.4.1, §6.4.2,
+//! §6.5, §6.6 and §6.7 state for any input.
 //!
 //! The input is one datagram, so a captured compound RTCP packet is a seed as
 //! it is. The target finds where each packet starts and ends by walking the
@@ -17,6 +17,14 @@
 //!    four octets, as many report blocks as the reception report count (RC),
 //!    the low five bits of its first octet, gives, and its profile-specific
 //!    extensions lie within it
+//! 5. a goodbye has as many sources as the source count (SC), the low five
+//!    bits of its first octet, gives
+//! 6. the items of a source description lie within it, each text as long as
+//!    the octet before it gives; and unless reading them ends in an error,
+//!    there are as many items of type 0, which end the chunks, as the source
+//!    count gives
+//! 7. an application-defined packet has the subtype of the low five bits of
+//!    its first octet, and the name of its octets 8 to 11
 
 #![no_main]
 
@@ -77,6 +85,66 @@ fuzz_target!(|bytes: &[u8]| {
                     (packet.packet_type().get(), packet.count()),
                     (header[1], count),
                     "packet at {start} has another packet type or count"
+                );
+                start = end;
+                continue;
+            }
+            Packet::Goodbye(goodbye) => {
+                black_box(goodbye.reason_for_leaving());
+                assert_eq!(
+                    goodbye.sources().map(black_box).count(),
+                    usize::from(count),
+                    "goodbye at {start} has another count of sources"
+                );
+                start = end;
+                continue;
+            }
+            Packet::SourceDescription(description) => {
+                let within = octets.as_ptr_range();
+                let mut ends = 0;
+                let mut failed = false;
+                for item in description.items() {
+                    let item = match item {
+                        Ok(item) => item,
+                        Err(error) => {
+                            black_box(error.to_string());
+                            failed = true;
+                            break;
+                        }
+                    };
+                    black_box(item.ssrc());
+                    if item.item_type().get() == 0 {
+                        ends += 1;
+                        continue;
+                    }
+                    let text = item.text().as_ptr_range();
+                    assert!(
+                        within.start < text.start && text.end <= within.end,
+                        "an item of the source description at {start} lies outside it"
+                    );
+                    let length_at = text.start as usize - bytes.as_ptr() as usize - 1;
+                    assert_eq!(
+                        item.text().len(),
+                        usize::from(bytes[length_at]),
+                        "an item of the source description at {start} is not as long as its length gives"
+                    );
+                }
+                if !failed {
+                    assert_eq!(
+                        ends,
+                        usize::from(count),
+                        "source description at {start} ends another count of chunks"
+                    );
+                }
+                start = end;
+                continue;
+            }
+            Packet::ApplicationDefined(packet) => {
+                black_box((packet.ssrc(), packet.application_dependent_data()));
+                assert_eq!(
+                    (packet.subtype(), packet.name()),
+                    (count, octets[8..12].try_into().unwrap()),
+                    "application-defined packet at {start} has another subtype or name"
                 );
                 start = end;
                 continue;
