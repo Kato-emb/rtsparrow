@@ -127,7 +127,8 @@ jobs:
 
   # The host jobs link std for their test binaries whatever a crate declares, so
   # std creeping into a library crate — a dropped `#![no_std]`, a dependency that
-  # needs std — fails only on a target that ships no std.
+  # needs std — fails only on a target that ships no std. xtask runs on the
+  # host alone, so it uses std.
   no-std:
     runs-on: ubuntu-latest
     steps:
@@ -141,7 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --workspace --target thumbv7em-none-eabihf
+      - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf
 
   # Doctests run here, once: they are not instrumented in the coverage job
   # (that needs a nightly toolchain), and the code behaves the same on every host.
@@ -177,12 +178,27 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
 
+  # The checks specific to this repository, as a contributor runs them.
+  xtask:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo xtask check
+
   # The one check a ruleset needs to require, so a job can be added or renamed
   # here without editing the ruleset. A skipped job passes: `test` is skipped on
   # pull requests by design.
   ci-success:
     if: always()
-    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny]
+    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny, xtask]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
