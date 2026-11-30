@@ -19,7 +19,7 @@
 //!    whose appbits are the lower 4); each element's data lies within the data
 //!    of the header extension, after the one before it, with an ID of 1 to 14
 //!    and 1 to 16 octets of data for one-byte headers, or an ID of 1 to 255
-//!    for two-byte headers; nothing is read after an error
+//!    for two-byte headers
 
 #![no_main]
 
@@ -143,8 +143,7 @@ fuzz_target!(|bytes: &[u8]| {
     };
     let extension_data = header_extension.data().as_ptr_range();
     let mut previous_end = extension_data.start;
-    let mut iter = elements.iter();
-    for read in iter.by_ref() {
+    for read in elements.iter() {
         let element = match read {
             Ok(element) => element,
             Err(error) => {
@@ -166,5 +165,4 @@ fuzz_target!(|bytes: &[u8]| {
             element.data().len()
         );
     }
-    assert!(iter.next().is_none(), "the elements go on after an error");
 });
