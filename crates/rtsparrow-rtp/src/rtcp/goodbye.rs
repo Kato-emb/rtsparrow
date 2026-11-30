@@ -36,6 +36,19 @@ impl<'a> Goodbye<'a> {
                         remaining: after_length.len(),
                     },
                 )?;
+                // The octets after the reason run to the next 32-bit boundary
+                // of the contents, which start on one. None at all are accepted
+                // where the reason ends off a boundary: webrtc-rs aligns it with
+                // the padding of the header instead.
+                let reason_end = contents.len().saturating_sub(padding.len());
+                let to_boundary = reason_end
+                    .next_multiple_of(SSRC_LEN)
+                    .saturating_sub(reason_end);
+                if !padding.is_empty() && padding.len() != to_boundary {
+                    return Err(Error::ReasonForLeavingMisaligned {
+                        remaining: padding.len(),
+                    });
+                }
                 if let Some(&octet) = padding.iter().find(|&&octet| octet != 0) {
                     return Err(Error::NonNullPadding { octet });
                 }

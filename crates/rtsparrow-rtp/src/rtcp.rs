@@ -69,6 +69,8 @@ impl<'a> CompoundPacket<'a> {
     ///   CSRC identifiers its source count gives.
     /// - [`Error::ReasonForLeavingOverrun`]: the reason for leaving of a
     ///   goodbye runs past the end of the packet.
+    /// - [`Error::ReasonForLeavingMisaligned`]: the octets after the reason for
+    ///   leaving of a goodbye do not run to the next 32-bit boundary.
     /// - [`Error::NonNullPadding`]: an octet after the reason for leaving of a
     ///   goodbye is not null.
     /// - [`Error::ApplicationDefinedTruncated`]: an application-defined packet
@@ -339,6 +341,13 @@ pub enum Error {
         /// The octets left where the chunk starts.
         remaining: usize,
     },
+    /// A source description ends after the item that ends a chunk, before the
+    /// next 32-bit boundary.
+    #[non_exhaustive]
+    ChunkAlignmentTruncated {
+        /// The octets after the item that ends the chunk.
+        remaining: usize,
+    },
     /// A chunk of a source description ends before the item that ends it.
     #[non_exhaustive]
     ChunkUnterminated {
@@ -379,6 +388,13 @@ pub enum Error {
         /// The length of the reason found.
         length: u8,
         /// The octets after the length.
+        remaining: usize,
+    },
+    /// The octets after the reason for leaving of a goodbye are there, and do
+    /// not run to the next 32-bit boundary: there are more, or fewer.
+    #[non_exhaustive]
+    ReasonForLeavingMisaligned {
+        /// The octets after the reason.
         remaining: usize,
     },
     /// An octet that should be null, padding the reason for leaving of a
@@ -465,6 +481,14 @@ impl fmt::Display for Error {
             Self::ReasonForLeavingOverrun { length, remaining } => write!(
                 formatter,
                 "the reason for leaving of length {length} runs past the {remaining} octets after its length"
+            ),
+            Self::ReasonForLeavingMisaligned { remaining } => write!(
+                formatter,
+                "the {remaining} octets after the reason for leaving do not run to the next 32-bit boundary"
+            ),
+            Self::ChunkAlignmentTruncated { remaining } => write!(
+                formatter,
+                "the {remaining} octets after the end of a chunk do not reach the next 32-bit boundary"
             ),
             Self::NonNullPadding { octet } => write!(
                 formatter,
@@ -1033,6 +1057,8 @@ mod tests {
             followed_by(&[0x82, 203, 0, 1, 0, 0, 0, 1]),
             followed_by(&[0x81, 203, 0, 2, 0, 0, 0, 1, 5, b'a', b'b', b'c']),
             followed_by(&[0x81, 203, 0, 2, 0, 0, 0, 1, 1, b'a', 0, 9]),
+            followed_by(&[0x81, 203, 0, 3, 0, 0, 0, 1, 1, b'a', 0, 0, 0, 0, 0, 0]),
+            followed_by(&[0xa1, 203, 0, 2, 0, 0, 0, 1, 1, b'a', 0, 1]),
             followed_by(&[0x80, 204, 0, 1, 0, 0, 0, 1]),
         ];
         let read: Vec<_> = cases.iter().map(|bytes| read(bytes)).collect();
@@ -1072,6 +1098,8 @@ mod tests {
                 remaining: 3,
             },
             Error::NonNullPadding { octet: 9 },
+            Error::ReasonForLeavingMisaligned { remaining: 6 },
+            Error::ReasonForLeavingMisaligned { remaining: 1 },
             Error::ApplicationDefinedTruncated { available: 4 },
         ];
         let expected: Vec<_> = errors

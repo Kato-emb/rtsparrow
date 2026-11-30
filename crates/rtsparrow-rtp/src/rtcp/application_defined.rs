@@ -54,8 +54,8 @@ impl<'a> ApplicationDefined<'a> {
         [first, second, third, fourth]
     }
 
-    /// The data, whose meaning the application defines; it may be empty. Its
-    /// length is a multiple of four octets.
+    /// The unpadded data, whose meaning the application defines. It may be
+    /// empty, and its length can be any number of octets.
     pub fn application_dependent_data(&self) -> &'a [u8] {
         self.application_dependent_data
     }

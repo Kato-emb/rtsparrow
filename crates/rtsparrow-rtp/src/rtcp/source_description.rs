@@ -53,6 +53,8 @@ impl<'a> SourceDescription<'a> {
     ///   item, before its length.
     /// - [`Error::ItemOverrun`]: the text an item's length gives runs past the
     ///   end of the contents.
+    /// - [`Error::ChunkAlignmentTruncated`]: the contents end after the item
+    ///   that ends a chunk, before the next 32-bit boundary.
     pub fn items(&self) -> impl Iterator<Item = Result<Item<'a>, Error>> + 'a {
         let mut position = Some(Position::ChunkStart {
             chunks_left: self.source_count,
@@ -117,16 +119,15 @@ fn next_item(position: Position<'_>) -> Result<Option<(Item<'_>, Position<'_>)>,
         .ok_or(Error::ChunkUnterminated { ssrc })?;
     let item_type = ItemType(item_type);
     if item_type == ItemType::END {
-        // Chunks start on a 32-bit boundary of the contents, which are a whole
-        // number of 32-bit words, so the boundary after the item lies within
-        // them and the fallback is never taken.
         let consumed = chunk.len().saturating_sub(after_type.len());
         // Why not refuse octets up to the boundary that are not null, as RFC
         // 3550 §6.5 has them ("additional null octets MUST be included"):
         // webrtc-rs writes the number of them in the last one.
         let next_chunk = chunk
             .get(consumed.next_multiple_of(CHUNK_ALIGNMENT)..)
-            .unwrap_or_default();
+            .ok_or(Error::ChunkAlignmentTruncated {
+                remaining: after_type.len(),
+            })?;
         let end = Item {
             ssrc,
             item_type,
@@ -326,6 +327,7 @@ mod tests {
                 items(1, &[0, 0, 0, 1, 1, 2, b'a', b'b']),
                 items(1, &[0, 0, 0, 1, 1, 1, b'a', 7]),
                 items(1, &[0, 0, 0, 1, 1, 5, b'a', b'b']),
+                items(1, &[0, 0, 0, 1, 1, 0, 0]),
             ],
             [
                 vec![
@@ -350,6 +352,10 @@ mod tests {
                     length: 5,
                     remaining: 2
                 })],
+                vec![
+                    Ok((1, 1, &[][..])),
+                    Err(Error::ChunkAlignmentTruncated { remaining: 0 })
+                ],
             ]
         );
     }
