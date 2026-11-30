@@ -197,8 +197,8 @@ impl ReceptionReportBlock<'_> {
 
     /// The middle 32 bits of the NTP timestamp of the last sender report
     /// received from the source; 0 when none has been.
-    #[doc(alias("LSR", "last SR timestamp"))]
-    pub fn last_sr(&self) -> u32 {
+    #[doc(alias("LSR", "last SR"))]
+    pub fn last_sr_timestamp(&self) -> u32 {
         let [.., first, second, third, fourth, _, _, _, _] = *self.octets;
         u32::from_be_bytes([first, second, third, fourth])
     }

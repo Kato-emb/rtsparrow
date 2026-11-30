@@ -114,7 +114,7 @@ fn read_report_blocks<'a>(blocks: impl Iterator<Item = ReceptionReportBlock<'a>>
             block.cumulative_number_of_packets_lost(),
             block.extended_highest_sequence_number_received(),
             block.interarrival_jitter(),
-            block.last_sr(),
+            block.last_sr_timestamp(),
             block.delay_since_last_sr(),
         ));
         count += 1;

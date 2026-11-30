@@ -385,7 +385,7 @@ mod tests {
         cumulative_number_of_packets_lost: i32,
         extended_highest_sequence_number_received: u32,
         interarrival_jitter: u32,
-        last_sr: u32,
+        last_sr_timestamp: u32,
         delay_since_last_sr: u32,
     }
 
@@ -398,7 +398,7 @@ mod tests {
                 extended_highest_sequence_number_received: block
                     .extended_highest_sequence_number_received(),
                 interarrival_jitter: block.interarrival_jitter(),
-                last_sr: block.last_sr(),
+                last_sr_timestamp: block.last_sr_timestamp(),
                 delay_since_last_sr: block.delay_since_last_sr(),
             }
         }
@@ -501,13 +501,13 @@ mod tests {
             empty_receiver_report,
             full_receiver_report,
         ] = AIORTC;
-        let block = |ssrc, fraction_lost, lost, extended, jitter, last_sr, delay| Block {
+        let block = |ssrc, fraction_lost, lost, extended, jitter, last_sr_timestamp, delay| Block {
             ssrc,
             fraction_lost,
             cumulative_number_of_packets_lost: lost,
             extended_highest_sequence_number_received: extended,
             interarrival_jitter: jitter,
-            last_sr,
+            last_sr_timestamp,
             delay_since_last_sr: delay,
         };
         let thirty_one_blocks: Vec<_> = (0..31_u8)
@@ -630,7 +630,7 @@ mod tests {
                         cumulative_number_of_packets_lost: 8,
                         extended_highest_sequence_number_received: 9,
                         interarrival_jitter: 10,
-                        last_sr: 11,
+                        last_sr_timestamp: 11,
                         delay_since_last_sr: 12,
                     }],
                     profile_specific_extensions: &[0xe0, 0xe1, 0xe2, 0xe3],
