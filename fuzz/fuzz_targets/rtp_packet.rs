@@ -19,7 +19,7 @@
 //!    whose appbits are the lower 4); each element's data lies within the data
 //!    of the header extension, after the one before it, with an ID of 1 to 14
 //!    and 1 to 16 octets of data for one-byte headers, or an ID of 1 to 255
-//!    for two-byte headers
+//!    for two-byte headers; nothing is read after an error
 
 #![no_main]
 
@@ -116,17 +116,9 @@ fuzz_target!(|bytes: &[u8]| {
     } else {
         None
     };
-    let elements = match header_extension.elements() {
-        Ok(Some(elements)) => elements,
-        Ok(None) => {
-            assert_eq!(form, None, "no elements read for {defined_by_profile:#06x}");
-            return;
-        }
-        Err(error) => {
-            black_box(error.to_string());
-            assert_ne!(form, None, "elements refused for {defined_by_profile:#06x}");
-            return;
-        }
+    let Some(elements) = header_extension.elements() else {
+        assert_eq!(form, None, "no elements read for {defined_by_profile:#06x}");
+        return;
     };
     let Some(form) = form else {
         panic!("elements read for {defined_by_profile:#06x}");
@@ -151,7 +143,15 @@ fuzz_target!(|bytes: &[u8]| {
     };
     let extension_data = header_extension.data().as_ptr_range();
     let mut previous_end = extension_data.start;
-    for element in elements.iter() {
+    let mut iter = elements.iter();
+    for read in iter.by_ref() {
+        let element = match read {
+            Ok(element) => element,
+            Err(error) => {
+                black_box(error.to_string());
+                break;
+            }
+        };
         let element_data = element.data().as_ptr_range();
         assert!(
             previous_end <= element_data.start && element_data.end <= extension_data.end,
@@ -166,4 +166,5 @@ fuzz_target!(|bytes: &[u8]| {
             element.data().len()
         );
     }
+    assert!(iter.next().is_none(), "the elements go on after an error");
 });

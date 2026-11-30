@@ -62,43 +62,31 @@ impl<'a> HeaderExtension<'a> {
         self.data
     }
 
-    /// Reads the data as extension elements, when "defined by profile" marks
-    /// one of the two forms of RFC 8285: `0xBEDE` for one-byte headers, or
-    /// `0x100` in its upper 12 bits for two-byte headers.
+    /// The data as extension elements, when "defined by profile" marks one of
+    /// the two forms of RFC 8285: `0xBEDE` for one-byte headers, or `0x100` in
+    /// its upper 12 bits for two-byte headers; `None` for any other value.
     ///
-    /// Returns `Ok(None)` for any other value. Padding octets are skipped. The
-    /// elements end at the end of the data, or, with one-byte headers, at an
-    /// element of ID 15, or of ID 0 and a nonzero length; what follows is
-    /// ignored.
-    ///
-    /// # Errors
-    ///
-    /// - [`Error::ElementOverrun`]: the data of an element runs past the end
-    ///   of the header extension.
-    /// - [`Error::ElementLengthTruncated`]: with two-byte headers, the header
-    ///   extension ends after the ID of an element, before its length.
-    pub fn elements(&self) -> Result<Option<Elements<'a>>, Error> {
+    /// Only "defined by profile" is read here. The elements are read, and
+    /// checked, as [`Elements::iter`] yields them.
+    pub fn elements(&self) -> Option<Elements<'a>> {
         let [_, low] = self.defined_by_profile.to_be_bytes();
         let (form, appbits) = if self.defined_by_profile == ONE_BYTE_PROFILE {
             (Form::OneByte, None)
         } else if self.defined_by_profile & 0xfff0 == TWO_BYTE_PROFILE {
             (Form::TwoByte, Some(low & 0x0f))
         } else {
-            return Ok(None);
+            return None;
         };
-        let mut rest = self.data;
-        while let Some((_, after)) = next_element(form, rest)? {
-            rest = after;
-        }
-        Ok(Some(Elements {
+        Some(Elements {
             form,
             appbits,
             data: self.data,
-        }))
+        })
     }
 }
 
-/// The extension elements of a header extension, checked to be well-formed.
+/// The extension elements of a header extension, in one of the two forms of
+/// RFC 8285.
 ///
 /// extension elements, RFC 8285 §4.1.2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,19 +108,32 @@ impl<'a> Elements<'a> {
         self.appbits
     }
 
-    /// The elements, in the order they appear, without padding.
-    pub fn iter(&self) -> impl Iterator<Item = Element<'a>> + 'a {
+    /// Reads the elements in the order they appear, skipping padding.
+    ///
+    /// The elements end at the end of the data, or, with one-byte headers, at
+    /// an element of ID 15, or of ID 0 and a nonzero length; what follows is
+    /// ignored, and is no error.
+    ///
+    /// An element that is not well-formed yields its error, and the
+    /// iteration ends there: every later call returns `None`. The elements
+    /// yielded before the error are well-formed and stay valid.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::ElementOverrun`]: the data of an element runs past the end
+    ///   of the header extension.
+    /// - [`Error::ElementLengthTruncated`]: with two-byte headers, the header
+    ///   extension ends after the ID of an element, before its length.
+    pub fn iter(&self) -> impl Iterator<Item = Result<Element<'a>, Error>> + 'a {
         let form = self.form;
-        let mut rest = self.data;
-        core::iter::from_fn(move || {
-            // Why not keep the boundaries of the elements that `elements` found,
-            // so that the octets are read once: there is no allocation, and the
-            // syntax does not bound the number of elements to keep. The octets
-            // are read again with the function that checked them, so no error
-            // is dropped here.
-            let (element, after) = next_element(form, rest).ok().flatten()?;
-            rest = after;
-            Some(element)
+        let mut rest = Some(self.data);
+        core::iter::from_fn(move || match next_element(form, rest.take()?) {
+            Ok(Some((element, after))) => {
+                rest = Some(after);
+                Some(Ok(element))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
         })
     }
 }
@@ -279,8 +280,8 @@ mod tests {
     use super::*;
 
     /// What `elements` reads from a header extension: the form, the appbits
-    /// and every element.
-    type Read<'a> = Result<Option<(Form, Option<u8>, Vec<Element<'a>>)>, Error>;
+    /// and everything the iteration yields.
+    type Read<'a> = Option<(Form, Option<u8>, Vec<Result<Element<'a>, Error>>)>;
 
     fn read(defined_by_profile: u16, data: &[u8]) -> Read<'_> {
         HeaderExtension {
@@ -289,18 +290,16 @@ mod tests {
         }
         .elements()
         .map(|elements| {
-            elements.map(|elements| {
-                (
-                    elements.form(),
-                    elements.appbits(),
-                    elements.iter().collect(),
-                )
-            })
+            (
+                elements.form(),
+                elements.appbits(),
+                elements.iter().collect(),
+            )
         })
     }
 
-    fn element(id: u8, data: &[u8]) -> Element<'_> {
-        Element { id, data }
+    fn element(id: u8, data: &[u8]) -> Result<Element<'_>, Error> {
+        Ok(Element { id, data })
     }
 
     #[test]
@@ -312,7 +311,7 @@ mod tests {
         ];
         assert_eq!(
             read(0xbede, &data),
-            Ok(Some((
+            Some((
                 Form::OneByte,
                 None,
                 vec![
@@ -320,7 +319,7 @@ mod tests {
                     element(2, &[0xb0, 0xb1]),
                     element(3, &[0xc0, 0xc1, 0xc2, 0xc3]),
                 ]
-            )))
+            ))
         );
     }
 
@@ -333,7 +332,7 @@ mod tests {
         ];
         assert_eq!(
             read(0x1000, &data),
-            Ok(Some((
+            Some((
                 Form::TwoByte,
                 Some(0),
                 vec![
@@ -341,7 +340,7 @@ mod tests {
                     element(2, &[0xb0]),
                     element(3, &[0xc0, 0xc1, 0xc2, 0xc3]),
                 ]
-            )))
+            ))
         );
     }
 
@@ -349,7 +348,7 @@ mod tests {
     fn the_appbits_are_the_low_four_bits_of_a_two_byte_header_extension() {
         assert_eq!(
             read(0x100f, &[0x01, 0x00, 0x00, 0x00]),
-            Ok(Some((Form::TwoByte, Some(0x0f), vec![element(1, &[])])))
+            Some((Form::TwoByte, Some(0x0f), vec![element(1, &[])]))
         );
     }
 
@@ -361,7 +360,7 @@ mod tests {
                 read(0x1010, &[0x01, 0x00, 0x00, 0x00]),
                 read(0xbedf, &[0x10, 0xa0, 0x00, 0x00]),
             ],
-            [Ok(None), Ok(None), Ok(None)]
+            [None, None, None]
         );
     }
 
@@ -374,34 +373,34 @@ mod tests {
                 read(0xbede, &[0x00, 0x00, 0x00, 0x00]),
             ],
             [
-                Ok(Some((
+                Some((
                     Form::OneByte,
                     None,
                     vec![element(1, &[0xa0]), element(2, &[0xb0])]
-                ))),
-                Ok(Some((
+                )),
+                Some((
                     Form::TwoByte,
                     Some(0),
                     vec![element(1, &[]), element(2, &[0xb0])]
-                ))),
-                Ok(Some((Form::OneByte, None, vec![]))),
+                )),
+                Some((Form::OneByte, None, vec![])),
             ]
         );
     }
 
     #[test]
-    fn a_one_byte_element_of_id_15_ends_the_elements() {
+    fn a_one_byte_element_of_id_15_ends_the_elements_without_an_error() {
         assert_eq!(
             read(0xbede, &[0x10, 0xa0, 0xff, 0x20, 0xb0, 0x00, 0x00, 0x00]),
-            Ok(Some((Form::OneByte, None, vec![element(1, &[0xa0])])))
+            Some((Form::OneByte, None, vec![element(1, &[0xa0])]))
         );
     }
 
     #[test]
-    fn a_one_byte_element_of_id_0_and_a_nonzero_length_ends_the_elements() {
+    fn a_one_byte_element_of_id_0_and_a_nonzero_length_ends_the_elements_without_an_error() {
         assert_eq!(
             read(0xbede, &[0x10, 0xa0, 0x05, 0x20, 0xb0, 0x00, 0x00, 0x00]),
-            Ok(Some((Form::OneByte, None, vec![element(1, &[0xa0])])))
+            Some((Form::OneByte, None, vec![element(1, &[0xa0])]))
         );
     }
 
@@ -415,37 +414,80 @@ mod tests {
         let expected: Vec<u8> = (0..16).collect();
         assert_eq!(
             read(0xbede, &data),
-            Ok(Some((Form::OneByte, None, vec![element(1, &expected)])))
+            Some((Form::OneByte, None, vec![element(1, &expected)]))
         );
     }
 
     #[test]
-    fn element_data_past_the_end_of_the_header_extension_is_refused() {
+    fn the_elements_before_one_past_the_end_come_first_then_its_error_ends_the_iteration() {
         assert_eq!(
             [
                 read(0xbede, &[0x10, 0xa0, 0x23, 0xb0]),
-                read(0x1000, &[0x01, 0x03, 0xb0, 0xb1]),
+                read(0x1000, &[0x01, 0x00, 0x02, 0x03, 0xb0]),
             ],
             [
-                Err(Error::ElementOverrun {
-                    id: 2,
-                    data_len: 4,
-                    remaining: 1
-                }),
-                Err(Error::ElementOverrun {
-                    id: 1,
-                    data_len: 3,
-                    remaining: 2
-                }),
+                Some((
+                    Form::OneByte,
+                    None,
+                    vec![
+                        element(1, &[0xa0]),
+                        Err(Error::ElementOverrun {
+                            id: 2,
+                            data_len: 4,
+                            remaining: 1
+                        }),
+                    ]
+                )),
+                Some((
+                    Form::TwoByte,
+                    Some(0),
+                    vec![
+                        element(1, &[]),
+                        Err(Error::ElementOverrun {
+                            id: 2,
+                            data_len: 3,
+                            remaining: 1
+                        }),
+                    ]
+                )),
             ]
         );
     }
 
     #[test]
-    fn a_two_byte_element_without_its_length_is_refused() {
+    fn the_elements_before_a_two_byte_element_without_its_length_come_first_then_its_error_ends_the_iteration()
+     {
         assert_eq!(
             read(0x1000, &[0x01, 0x00, 0x00, 0x07]),
-            Err(Error::ElementLengthTruncated { id: 7 })
+            Some((
+                Form::TwoByte,
+                Some(0),
+                vec![
+                    element(1, &[]),
+                    Err(Error::ElementLengthTruncated { id: 7 }),
+                ]
+            ))
+        );
+    }
+
+    #[test]
+    fn nothing_follows_an_error() {
+        let header_extension = HeaderExtension {
+            defined_by_profile: 0xbede,
+            data: &[0x23, 0xb0, 0x10, 0xa0],
+        };
+        let mut iter = header_extension.elements().unwrap().iter();
+        assert_eq!(
+            [iter.next(), iter.next(), iter.next()],
+            [
+                Some(Err(Error::ElementOverrun {
+                    id: 2,
+                    data_len: 4,
+                    remaining: 3
+                })),
+                None,
+                None,
+            ]
         );
     }
 }

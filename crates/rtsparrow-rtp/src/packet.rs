@@ -692,10 +692,10 @@ mod tests {
                     elements: header_extension
                         .elements()
                         .unwrap()
-                        .unwrap()
                         .iter()
-                        .map(|element| (element.id(), element.data()))
-                        .collect(),
+                        .map(|element| element.map(|element| (element.id(), element.data())))
+                        .collect::<Result<_, _>>()
+                        .unwrap(),
                     payload: packet.payload(),
                 }
             })
