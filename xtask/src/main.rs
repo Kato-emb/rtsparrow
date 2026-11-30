@@ -27,11 +27,13 @@ enum Check {
 }
 
 /// Why a check could not run to the end.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Error {
+    /// Running `cargo metadata` failed; what it or the system reported.
     Cargo(String),
     Metadata(dependencies::Error),
-    Read(PathBuf, std::io::Error),
+    /// Reading a file or a directory failed; what the system reported.
+    Read(PathBuf, String),
 }
 
 impl fmt::Display for Error {
@@ -114,8 +116,8 @@ fn run_todo(workspace_root: &Path) -> Result<Vec<String>, Error> {
     collect_rust_files(workspace_root, &mut files)?;
     let mut violations = Vec::new();
     for file in files {
-        let source =
-            std::fs::read_to_string(&file).map_err(|error| Error::Read(file.clone(), error))?;
+        let source = std::fs::read_to_string(&file)
+            .map_err(|error| Error::Read(file.clone(), error.to_string()))?;
         let relative = file.strip_prefix(workspace_root).unwrap_or(&file);
         violations.extend(
             todo::violations(&source)
@@ -129,7 +131,8 @@ fn run_todo(workspace_root: &Path) -> Result<Vec<String>, Error> {
 /// Collects the `.rs` files under `directory`, in path order, leaving out
 /// `target/` and `.git/` and not following symbolic links.
 fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), Error> {
-    let read_error = |error| Error::Read(directory.to_path_buf(), error);
+    let read_error =
+        |error: std::io::Error| Error::Read(directory.to_path_buf(), error.to_string());
     let mut entries = std::fs::read_dir(directory)
         .map_err(read_error)?
         .collect::<Result<Vec<_>, _>>()

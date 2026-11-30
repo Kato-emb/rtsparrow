@@ -6,6 +6,7 @@
 //!    of dependency.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -23,9 +24,9 @@ pub(crate) const EXCEPTIONS: Exceptions = Exceptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Exceptions {
     /// Crates the rule does not apply to, such as one that is never published.
-    pub(crate) exempt_crates: &'static [&'static str],
+    exempt_crates: &'static [&'static str],
     /// For a crate, the external crates it may depend on.
-    pub(crate) allowed_dependencies: &'static [(&'static str, &'static [&'static str])],
+    allowed_dependencies: &'static [(&'static str, &'static [&'static str])],
 }
 
 impl Exceptions {
@@ -76,9 +77,11 @@ impl fmt::Display for Violation {
 }
 
 /// Output of `cargo metadata` this check cannot read.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Error {
-    Json(serde_json::Error),
+    /// The output is not JSON; the message of the JSON parser, with the line
+    /// and column.
+    Json(String),
     /// A field is missing or has another type than expected.
     Field(&'static str),
 }
@@ -86,7 +89,7 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Json(error) => write!(formatter, "invalid JSON: {error}"),
+            Self::Json(message) => write!(formatter, "invalid JSON: {message}"),
             Self::Field(field) => write!(formatter, "field `{field}` is missing or malformed"),
         }
     }
@@ -98,6 +101,8 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Package {
     name: String,
+    /// The directory that holds the manifest.
+    directory: PathBuf,
     is_library: bool,
     dependencies: Vec<Dependency>,
 }
@@ -107,6 +112,8 @@ struct Package {
 struct Dependency {
     name: String,
     kind: DependencyKind,
+    /// The directory of a path dependency.
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,12 +129,16 @@ pub(crate) fn violations(
     metadata: &[u8],
     exceptions: &Exceptions,
 ) -> Result<Vec<Violation>, Error> {
-    let metadata: Value = serde_json::from_slice(metadata).map_err(Error::Json)?;
+    let metadata: Value =
+        serde_json::from_slice(metadata).map_err(|error| Error::Json(error.to_string()))?;
     let packages = packages(&metadata)?;
     let mut violations = Vec::new();
     for package in &packages {
         for dependency in &package.dependencies {
-            let is_member = packages.iter().any(|member| member.name == dependency.name);
+            let is_member = packages.iter().any(|member| {
+                member.name == dependency.name
+                    && dependency.path.as_deref() == Some(member.directory.as_path())
+            });
             if package.is_library
                 && dependency.kind == DependencyKind::Normal
                 && !is_member
@@ -175,11 +186,20 @@ fn packages(metadata: &Value) -> Result<Vec<Package>, Error> {
                     Ok(Dependency {
                         name: string(dependency, "name")?,
                         kind,
+                        path: dependency
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from),
                     })
                 })
                 .collect::<Result<_, _>>()?;
+            let manifest_path = string(package, "manifest_path")?;
             Ok(Package {
                 name: string(package, "name")?,
+                directory: Path::new(&manifest_path)
+                    .parent()
+                    .ok_or(Error::Field("manifest_path"))?
+                    .to_path_buf(),
                 is_library,
                 dependencies,
             })
@@ -207,8 +227,8 @@ mod tests {
     use super::*;
 
     // `cargo metadata --format-version 1 --no-deps` of the workspace described
-    // in tests/fixtures/README.md, with the directory it was taken in replaced by
-    // `/fixture`.
+    // in tests/fixtures/README.md, with the directories it was taken in
+    // replaced.
     const METADATA: &[u8] = include_bytes!("../tests/fixtures/metadata.json");
 
     const NO_EXCEPTIONS: Exceptions = Exceptions {
@@ -232,14 +252,13 @@ mod tests {
 
     #[test]
     fn library_crates_depend_on_workspace_crates_only_and_protocol_crates_on_none_of_each_other() {
-        // Passes: the dev- and build-dependencies of rtsparrow-rtp, the
-        // umbrella's dependencies on the protocol crates, and the external
-        // dependency of `tool`, which has no library target.
         assert_eq!(
             violations(METADATA, &NO_EXCEPTIONS).unwrap(),
             vec![
                 external("rtsparrow-rtp", "libc"),
+                external("rtsparrow-rtp", "tool"),
                 external("rtsparrow-rtp", "memchr"),
+                external("rtsparrow-rtsp", "rtsparrow"),
                 between("rtsparrow-rtsp", "rtsparrow-sdp"),
                 between("rtsparrow-sdp", "rtsparrow-rtp"),
             ]
@@ -255,6 +274,7 @@ mod tests {
         assert_eq!(
             violations(METADATA, &exceptions).unwrap(),
             vec![
+                external("rtsparrow-rtsp", "rtsparrow"),
                 between("rtsparrow-rtsp", "rtsparrow-sdp"),
                 between("rtsparrow-sdp", "rtsparrow-rtp"),
             ]
@@ -270,7 +290,9 @@ mod tests {
         assert_eq!(
             violations(METADATA, &exceptions).unwrap(),
             vec![
+                external("rtsparrow-rtp", "tool"),
                 external("rtsparrow-rtp", "memchr"),
+                external("rtsparrow-rtsp", "rtsparrow"),
                 between("rtsparrow-rtsp", "rtsparrow-sdp"),
                 between("rtsparrow-sdp", "rtsparrow-rtp"),
             ]
@@ -287,6 +309,7 @@ mod tests {
             violations(METADATA, &exceptions).unwrap(),
             vec![
                 external("rtsparrow-rtp", "libc"),
+                external("rtsparrow-rtp", "tool"),
                 external("rtsparrow-rtp", "memchr"),
                 between("rtsparrow-rtsp", "rtsparrow-sdp"),
                 between("rtsparrow-sdp", "rtsparrow-rtp"),

@@ -1,5 +1,6 @@
 //! A marker of unfinished work in a `//` comment names what tracks the work:
-//! an issue number (`TODO(#123)`) or a URL (`FIXME(https://...)`).
+//! an issue number (`TODO(#123)`) or a URL
+//! (`FIXME(https://github.com/Kato-emb/rtsparrow/issues/123)`).
 
 use std::fmt;
 
@@ -9,8 +10,8 @@ const MARKERS: [&str; 2] = ["TODO", "FIXME"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Violation {
     /// The line the marker is on, counted from 1.
-    pub(crate) line: usize,
-    pub(crate) marker: &'static str,
+    line: usize,
+    marker: &'static str,
 }
 
 impl fmt::Display for Violation {
@@ -27,23 +28,41 @@ impl fmt::Display for Violation {
 /// and no URL.
 ///
 /// A comment starts at the first `//` of a line, so a `//` inside a string
-/// literal starts one as well.
+/// literal starts one as well. The reference in parentheses after a marker is
+/// not searched for markers.
 pub(crate) fn violations(source: &str) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (line, text) in (1..).zip(source.lines()) {
-        let Some((_, comment)) = text.split_once("//") else {
+        let Some((_, mut rest)) = text.split_once("//") else {
             continue;
         };
-        for marker in MARKERS {
-            for (start, _) in comment.match_indices(marker) {
-                let Some((before, rest)) = comment.split_at_checked(start) else {
-                    continue;
-                };
-                let after = rest.strip_prefix(marker).unwrap_or_default();
-                let is_word = !before.chars().next_back().is_some_and(is_identifier)
-                    && !after.chars().next().is_some_and(is_identifier);
-                if is_word && !names_reference(after) {
-                    violations.push(Violation { line, marker });
+        let mut preceding = None;
+        while let Some((start, marker)) = MARKERS
+            .iter()
+            .filter_map(|&marker| rest.find(marker).map(|start| (start, marker)))
+            .min()
+        {
+            let Some((before, from_marker)) = rest.split_at_checked(start) else {
+                break;
+            };
+            let after = from_marker.strip_prefix(marker).unwrap_or_default();
+            let is_word = !before
+                .chars()
+                .next_back()
+                .or(preceding)
+                .is_some_and(is_identifier)
+                && !after.chars().next().is_some_and(is_identifier);
+            match strip_reference(after) {
+                Some(remaining) if is_word => {
+                    rest = remaining;
+                    preceding = Some(')');
+                }
+                Some(_) | None => {
+                    if is_word {
+                        violations.push(Violation { line, marker });
+                    }
+                    rest = after;
+                    preceding = marker.chars().next_back();
                 }
             }
         }
@@ -55,23 +74,38 @@ fn is_identifier(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 
-/// Whether `after_marker` starts with an issue number or a URL in parentheses.
-fn names_reference(after_marker: &str) -> bool {
-    let Some((reference, _)) = after_marker
-        .strip_prefix('(')
-        .and_then(|rest| rest.split_once(')'))
-    else {
-        return false;
-    };
+/// Returns what follows the issue number or the URL in parentheses that
+/// `after_marker` starts with, or `None` when it starts with neither.
+fn strip_reference(after_marker: &str) -> Option<&str> {
+    let (reference, remaining) = after_marker.strip_prefix('(')?.split_once(')')?;
     let is_issue = reference.strip_prefix('#').is_some_and(|number| {
         !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
     });
-    let is_url = ["https://", "http://"].iter().any(|scheme| {
-        reference
-            .strip_prefix(scheme)
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace))
+    (is_issue || is_url(reference)).then_some(remaining)
+}
+
+/// Whether `reference` is an `http` or `https` URL with a host: labels of
+/// letters, digits and hyphens separated by dots, and an optional port.
+fn is_url(reference: &str) -> bool {
+    let Some(rest) = reference
+        .strip_prefix("https://")
+        .or_else(|| reference.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.contains(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = authority.split_once(':').unwrap_or((authority, "1"));
+    let is_host = host.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
     });
-    is_issue || is_url
+    let is_port = !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+    is_host && is_port
 }
 
 #[cfg(test)]
@@ -88,7 +122,9 @@ mod tests {
         let source = "\
 fn decode() {} // TODO(#3): handle padding
 /// FIXME(https://github.com/Kato-emb/rtsparrow/issues/3)
-// FIXME(http://example.com/issue)";
+// FIXME(http://example.com/issue)
+// TODO(https://example.test:8080/a-b?c=d#e)
+// TODO(http://localhost)";
         assert_eq!(violations(source), vec![]);
     }
 
@@ -127,12 +163,17 @@ fn decode() {{}} // {FIXME_MARKER}: off by one
 // {TODO_MARKER}(#): handle padding
 // {TODO_MARKER}(#3a): handle padding
 // {TODO_MARKER}(https://): handle padding
+// {TODO_MARKER}(https:///): handle padding
+// {TODO_MARKER}(https://.example.test/): handle padding
+// {TODO_MARKER}(https://example.test:/): handle padding
+// {TODO_MARKER}(https://exa_mple.test/): handle padding
+// {TODO_MARKER}(ftp://example.test/): handle padding
 // {TODO_MARKER}(#3
 // {TODO_MARKER} (#3)"
         );
         assert_eq!(
             violations(&source),
-            (1..=6)
+            (1..=11)
                 .map(|line| Violation {
                     line,
                     marker: "TODO"
@@ -148,6 +189,22 @@ fn decode() {{}} // {FIXME_MARKER}: off by one
             violations(&source),
             vec![Violation {
                 line: 1,
+                marker: "FIXME"
+            }]
+        );
+    }
+
+    #[test]
+    fn a_marker_within_the_reference_of_another_is_part_of_the_reference() {
+        let source = format!(
+            "\
+// TODO(https://example.test/TODO)
+// FIXME(https://example.test/TODO) {FIXME_MARKER}"
+        );
+        assert_eq!(
+            violations(&source),
+            vec![Violation {
+                line: 2,
                 marker: "FIXME"
             }]
         );
