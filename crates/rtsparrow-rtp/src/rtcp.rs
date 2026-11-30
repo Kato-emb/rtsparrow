@@ -50,7 +50,8 @@ impl<'a> CompoundPacket<'a> {
     /// - [`Error::PacketOverrun`]: the packet its length gives runs past the
     ///   end.
     /// - [`Error::PaddingLength`]: the padding bit is set, and the last octet
-    ///   of the packet, the padding length, is zero or exceeds the octets
+    ///   of the packet, the padding length, is zero, not a multiple of four,
+    ///   or exceeds the octets
     ///   after the header.
     /// - [`Error::SenderReportTruncated`]: a sender report is shorter than its
     ///   SSRC, its sender info and the report blocks its count gives.
@@ -123,7 +124,7 @@ impl<'a> Packet<'a> {
                 padding_length,
                 available: contents.len(),
             };
-            if padding_length == 0 {
+            if padding_length == 0 || padding_length & 0x03 != 0 {
                 return Err(invalid);
             }
             contents
@@ -146,7 +147,8 @@ impl<'a> Packet<'a> {
                 let packet_len = COMMON_HEADER_LEN.saturating_add(contents.len());
                 let (packet_bytes, _) = bytes.split_at_checked(packet_len).unwrap_or((bytes, &[]));
                 Self::Unrecognized(Unrecognized {
-                    header,
+                    packet_type: PacketType(packet_type),
+                    count,
                     bytes: packet_bytes,
                 })
             }
@@ -185,7 +187,8 @@ impl From<u8> for PacketType {
 /// An RTCP packet of a type this crate has no type for, kept whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Unrecognized<'a> {
-    header: [u8; COMMON_HEADER_LEN],
+    packet_type: PacketType,
+    count: u8,
     bytes: &'a [u8],
 }
 
@@ -193,14 +196,12 @@ impl<'a> Unrecognized<'a> {
     /// The packet type.
     #[doc(alias = "PT")]
     pub fn packet_type(&self) -> PacketType {
-        let [_, packet_type, ..] = self.header;
-        PacketType(packet_type)
+        self.packet_type
     }
 
     /// The 5 bits after the padding bit, whose meaning the packet type gives.
     pub fn count(&self) -> u8 {
-        let [first_octet, ..] = self.header;
-        first_octet & 0x1f
+        self.count
     }
 
     /// All the octets of the packet, its header and any padding included.
@@ -256,8 +257,8 @@ pub enum Error {
         /// The octets after the four that start the packet.
         remaining: usize,
     },
-    /// The padding bit is set, and the padding length is zero or exceeds the
-    /// octets after the header.
+    /// The padding bit is set, and the padding length is zero, not a multiple
+    /// of four, or exceeds the octets after the header.
     #[non_exhaustive]
     PaddingLength {
         /// The padding length found, in the last octet of the packet.
@@ -306,7 +307,7 @@ impl fmt::Display for Error {
                 available,
             } => write!(
                 formatter,
-                "padding length {padding_length} is zero or exceeds the {available} octets after the header"
+                "padding length {padding_length} is zero, not a multiple of four, or exceeds the {available} octets after the header"
             ),
             Self::SenderReportTruncated {
                 reception_report_count,
@@ -685,6 +686,7 @@ mod tests {
             followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 0]),
             followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 5]),
             followed_by(&[0xa0, 204, 0, 0]),
+            followed_by(&[0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]),
             followed_by(&[
                 0x80, 200, 0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5,
             ]),
@@ -709,6 +711,10 @@ mod tests {
             Error::PaddingLength {
                 padding_length: 0,
                 available: 0,
+            },
+            Error::PaddingLength {
+                padding_length: 1,
+                available: 8,
             },
             Error::SenderReportTruncated {
                 reception_report_count: 0,
