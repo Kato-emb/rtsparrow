@@ -35,6 +35,32 @@ A library crate depends on crates of this workspace only, and `rtsparrow-rtp`,
 dev-dependencies are free. An exception is added to the `EXCEPTIONS` table in
 `xtask/src/dependencies.rs`, in a pull request that states why it is needed.
 
+### Fuzzing
+
+The fuzz targets in `fuzz/`, one for each parser, need
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and the nightly the
+`fuzz` job of `.github/workflows/ci.yml` pins. Their seeds are the test data
+of the unit tests, which the job lists for each target; pass the directories
+after a corpus directory of your own:
+
+```sh
+mkdir -p fuzz/corpus/rtp_packet
+cargo +nightly-2026-10-13 fuzz run rtp_packet --target x86_64-unknown-linux-gnu \
+  --sanitizer leak fuzz/corpus/rtp_packet \
+  crates/rtsparrow-rtp/tests/fixtures/ffmpeg/h264 \
+  crates/rtsparrow-rtp/tests/fixtures/ffmpeg/pcmu \
+  crates/rtsparrow-rtp/tests/fixtures/rtpdec/packets \
+  -- -max_total_time=60
+```
+
+A failing input lands in `fuzz/artifacts/`. Shrink it with `cargo fuzz tmin`,
+and fix the bug with a unit test that holds the shrunk bytes, added before the
+fix. The artifact itself is not committed.
+
+A target checks only what the specification states of any input, not how the
+code is built. A new parser adds its target to `fuzz/Cargo.toml` and to the
+matrix of the `fuzz` job, with its seeds.
+
 ## Pull request titles
 
 This repository **squash-merges**: a merged pull request becomes one commit on
