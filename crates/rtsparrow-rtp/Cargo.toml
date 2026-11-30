@@ -1,0 +1,13 @@
+[package]
+name = "rtsparrow-rtp"
+version = "0.0.0"
+description = "Sans-IO RTP and RTCP: packets and the RTP session (RFC 3550)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

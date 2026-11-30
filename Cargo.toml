@@ -1,0 +1,161 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/Kato-emb/rtsparrow"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+
+# This is the one lint table: a target that must relax a lint does so at the
+# site with `#[expect(lint, reason = "...")]` rather than carrying a copy of
+# this table that drifts out of step.
+[workspace.lints.rust]
+# Memory safety: every parser here is fed bytes from the network, so safety
+# must not rest on reviewing unsafe blocks. forbid (not deny) cannot be lifted
+# by an attribute; introducing unsafe requires editing this file, which always
+# reaches review.
+unsafe_code = "forbid"
+
+# Public API surface: everything a user can reach must be documented and
+# Debug-printable, and `pub` must be honest — items that look public but are
+# not usable from outside get flagged.
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unnameable_types = "warn"
+
+# Value types: a newtype or a small struct of plain fields that could be Copy
+# and is not makes every caller clone or borrow for nothing.
+missing_copy_implementations = "warn"
+
+# Dead weight: constructs that compile but say nothing (no-op casts, stale
+# lifetimes, redundant paths) accumulate as noise and hide real changes.
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+redundant_lifetimes = "warn"
+unused_qualifications = "warn"
+
+# Idioms: a lifetime elided in a path (`Formatter` for `Formatter<'_>`) hides
+# that the type borrows. Priority -1 lets a lint of the group be set apart.
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+# Identifiers: public names are specification vocabulary, which is ASCII; a
+# non-ASCII identifier can only be a mistake or a confusable.
+non_ascii_idents = "forbid"
+
+[workspace.lints.clippy]
+# Panic freedom: a malformed packet or message must surface as a rejection or
+# an error, never abort the caller. Every implicit panic path — unwrap,
+# indexing, unchecked arithmetic — is a denial-of-service vector when the
+# input comes from the network.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+# indexing_slicing does not see a `str` sliced off a UTF-8 character boundary,
+# and the lints above do not see assert!.
+string_slice = "deny"
+panic_in_result_fn = "deny"
+
+# Lossy numeric conversion: wire fields have fixed widths; a silent `as` that
+# truncates or flips sign corrupts values without any error. Convert with
+# From/TryFrom so loss is impossible or explicitly handled.
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+cast_sign_loss = "deny"
+# The lossless `as` too, so every conversion reads From/TryFrom, and a range
+# check written by hand gives way to TryFrom.
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+# Byte order: RTP, RTCP and the interleaved frame are big-endian on the wire;
+# a symmetric le/ne mistake in encode+decode cancels out in round-trip tests,
+# so this bug class must be caught by lint.
+host_endian_bytes = "deny"
+little_endian_bytes = "deny"
+
+# Deterministic output: the same inputs must give the same bytes and events;
+# iterating a hash type would make them differ between runs.
+iter_over_hash_type = "deny"
+
+# No I/O, clock or sleep in the tests of a library crate: the library itself is
+# no_std and cannot name them, but its tests link std and could. The list is
+# `disallowed-methods` in clippy.toml.
+disallowed_methods = "deny"
+
+# Debugging leftovers: dbg! is reachable from tests, which link std, and must
+# not be committed there.
+dbg_macro = "deny"
+
+# Inlining: #[inline(always)] overrides the compiler and can bloat or slow the
+# code, so it is taken only with a benchmark comparison in the #[expect] reason.
+# Plain #[inline] is rarely needed: generic functions and small leaf functions
+# already inline across crates.
+inline_always = "deny"
+
+# Source layout and naming: one uniform module layout (foo.rs + foo/, never
+# foo/mod.rs) so file names map one-to-one to module paths; single-char idents
+# are the mechanized half of the no-abbreviation rule in AGENTS.md; a type is
+# read with its module path (`rtcp::Error`), so it does not repeat the module's
+# name.
+mod_module_files = "deny"
+min_ident_chars = "deny"
+module_name_repetitions = "deny"
+
+# Lint suppression: a lint is relaxed with #[expect], which itself fails once
+# the code no longer trips the lint, so a stale exemption cannot linger; and
+# every exemption states why at the site.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# API evolution: structures grow fields and enums grow variants as RFCs are
+# revised and payload formats are added, so public types must stay extensible
+# without a semver break; on the consuming side, a `_` arm would silently
+# absorb variants added later — matches must break loudly instead.
+exhaustive_structs = "deny"
+exhaustive_enums = "deny"
+wildcard_enum_match_arm = "deny"
+
+# State as types: a struct or a signature that lines up bools is usually a
+# state encoded as flags, which AGENTS.md "State machines" rules out.
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+
+# Value types: PartialEq without Eq keeps a type out of the places that need
+# total equality for no reason.
+derive_partial_eq_without_eq = "warn"
+
+# no_std: std in a library crate already fails to compile, so std_instead_of_*
+# would have nothing to find. What remains is reaching through alloc for what
+# core provides.
+alloc_instead_of_core = "warn"
+
+# Test placement: unit tests live in #[cfg(test)] modules, keeping test-only
+# code out of the shipped item namespace.
+tests_outside_test_module = "warn"
+
+# Doc quality: rendered docs are the public contract — error/panic sections
+# and clean markdown are part of it, and they ship to docs.rs as written.
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+too_long_first_doc_paragraph = "warn"
+doc_markdown = "warn"
+doc_link_with_quotes = "warn"
+
+# Package metadata: a published crate carries what crates.io shows; crates with
+# `publish = false` are exempt.
+cargo_common_metadata = "warn"
+
+[workspace.lints.rustdoc]
+# Doc quality: allow-by-default in rustdoc, so an unclosed backtick would ship
+# to docs.rs as written.
+unescaped_backticks = "warn"

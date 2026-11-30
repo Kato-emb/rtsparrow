@@ -1,0 +1,31 @@
+# Relax only `unwrap_used`/`expect_used` in test code.
+# The other denied lints (indexing_slicing, panic, arithmetic_side_effects, ...)
+# still apply to tests; relax them per-module when needed with a reasoned
+# `#[expect(clippy::indexing_slicing, reason = "...")]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# The default lets `i j x y z w n` through `min_ident_chars`, which the
+# no-abbreviation rule of AGENTS.md does not.
+allowed-idents-below-min-chars = []
+
+# Rust casing for acronyms in type names (`Ssrc`, not the specification's
+# `SSRC`); the spelling of the specification is a `#[doc(alias)]`.
+upper-case-acronyms-aggressive = true
+
+# By default clippy spares public items the lints whose fix would break the API
+# (upper_case_acronyms and wrong_self_convention among them). The public API is
+# what those lints are for, and before a release there is no API to keep.
+avoid-breaking-exported-api = false
+
+# A test of a library crate does no I/O and reads no clock: it drives a state
+# machine with the time and the bytes it chooses. The library itself is no_std
+# and cannot name these.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "time is an input: take `now` as an argument" },
+    { path = "std::time::SystemTime::now", reason = "time is an input: take it as an argument" },
+    { path = "std::thread::sleep", reason = "a test advances time by the value it passes, not by waiting" },
+    { path = "std::net::UdpSocket::bind", reason = "the library crates do no I/O" },
+    { path = "std::net::TcpStream::connect", reason = "the library crates do no I/O" },
+    { path = "std::net::TcpListener::bind", reason = "the library crates do no I/O" },
+]
