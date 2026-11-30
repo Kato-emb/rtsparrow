@@ -7,7 +7,7 @@ use std::fmt;
 const MARKERS: [&str; 2] = ["TODO", "FIXME"];
 
 /// A marker that names no issue and no URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Violation {
     /// The line the marker is on, counted from 1.
     line: usize,

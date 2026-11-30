@@ -21,7 +21,7 @@ pub(crate) const EXCEPTIONS: Exceptions = Exceptions {
 
 /// Exceptions to the rule that a library crate depends on workspace crates
 /// only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Exceptions {
     /// Crates the rule does not apply to, such as one that is never published.
     exempt_crates: &'static [&'static str],
@@ -40,7 +40,7 @@ impl Exceptions {
 }
 
 /// A dependency that breaks the policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Violation {
     /// A library crate has a normal dependency outside the workspace.
     External {
@@ -77,7 +77,7 @@ impl fmt::Display for Violation {
 }
 
 /// Output of `cargo metadata` this check cannot read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Error {
     /// The output is not JSON; the message of the JSON parser, with the line
     /// and column.
@@ -98,7 +98,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A workspace member, as `cargo metadata --no-deps` describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Package {
     name: String,
     /// The directory that holds the manifest.
@@ -108,7 +108,7 @@ struct Package {
 }
 
 /// A dependency declared in a manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Dependency {
     name: String,
     kind: DependencyKind,
@@ -116,7 +116,7 @@ struct Dependency {
     path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DependencyKind {
     Normal,
     Development,

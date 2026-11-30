@@ -4,12 +4,17 @@
 //! cargo xtask check                # every check
 //! cargo xtask check dependencies
 //! cargo xtask check todo
+//! cargo xtask check pr-body        # the description in PR_BODY
 //! ```
+//!
+//! `check pr-body` is left out of `check`: it needs the description of a pull
+//! request, which only exists in the context of one.
 //!
 //! Each violation is printed to standard error, and the process exits with a
 //! non-zero status when there is any.
 
 mod dependencies;
+mod pr_body;
 mod todo;
 
 use std::env;
@@ -17,23 +22,29 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask check [dependencies | todo]";
+const USAGE: &str = "usage: cargo xtask check [dependencies | todo | pr-body]";
+
+/// The environment variable that holds the description of a pull request.
+const PR_BODY: &str = "PR_BODY";
 
 /// A check this tool runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Check {
     Dependencies,
     Todo,
+    PrBody,
 }
 
 /// Why a check could not run to the end.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Error {
     /// Running `cargo metadata` failed; what it or the system reported.
     Cargo(String),
     Metadata(dependencies::Error),
     /// Reading a file or a directory failed; what the system reported.
     Read(PathBuf, String),
+    /// An environment variable is not set, or is not Unicode.
+    Environment(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -42,6 +53,12 @@ impl fmt::Display for Error {
             Self::Cargo(message) => write!(formatter, "cargo metadata failed: {message}"),
             Self::Metadata(error) => write!(formatter, "cargo metadata output: {error}"),
             Self::Read(path, error) => write!(formatter, "{}: {error}", path.display()),
+            Self::Environment(name) => {
+                write!(
+                    formatter,
+                    "environment variable {name} is not set or is not Unicode"
+                )
+            }
         }
     }
 }
@@ -59,6 +76,7 @@ fn main() -> ExitCode {
         ["check"] => &[Check::Dependencies, Check::Todo],
         ["check", "dependencies"] => &[Check::Dependencies],
         ["check", "todo"] => &[Check::Todo],
+        ["check", "pr-body"] => &[Check::PrBody],
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -72,6 +90,14 @@ fn main() -> ExitCode {
         let found = match check {
             Check::Dependencies => run_dependencies(workspace_root),
             Check::Todo => run_todo(workspace_root),
+            Check::PrBody => env::var(PR_BODY)
+                .map_err(|_| Error::Environment(PR_BODY))
+                .map(|description| {
+                    pr_body::violations(&description)
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect()
+                }),
         };
         match found {
             Ok(found) => violations.extend(found),
