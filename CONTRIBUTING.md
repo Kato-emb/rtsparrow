@@ -50,6 +50,7 @@ cargo +nightly-2026-10-13 fuzz run rtp_packet --target x86_64-unknown-linux-gnu 
   crates/rtsparrow-rtp/tests/fixtures/ffmpeg/h264 \
   crates/rtsparrow-rtp/tests/fixtures/ffmpeg/pcmu \
   crates/rtsparrow-rtp/tests/fixtures/rtpdec/packets \
+  crates/rtsparrow-rtp/tests/fixtures/aiortc/packets \
   -- -max_total_time=60
 ```
 

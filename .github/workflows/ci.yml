@@ -202,6 +202,7 @@ jobs:
               crates/rtsparrow-rtp/tests/fixtures/ffmpeg/h264
               crates/rtsparrow-rtp/tests/fixtures/ffmpeg/pcmu
               crates/rtsparrow-rtp/tests/fixtures/rtpdec/packets
+              crates/rtsparrow-rtp/tests/fixtures/aiortc/packets
     runs-on: ubuntu-latest
     env:
       TARGET: ${{ matrix.target }}

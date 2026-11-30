@@ -1,6 +1,11 @@
-//! RTP data packets: reading the header fields and the payload of one packet.
+//! RTP data packets: reading the header fields, the header extension and the
+//! payload of one packet.
+
+pub mod header_extension;
 
 use core::fmt;
+
+use header_extension::HeaderExtension;
 
 /// The octets of the fixed header, before the CSRC list.
 const FIXED_HEADER_LEN: usize = 12;
@@ -23,6 +28,7 @@ pub struct Packet<'a> {
     bytes: &'a [u8],
     fixed_header: &'a [u8; FIXED_HEADER_LEN],
     csrc_list: &'a [u8],
+    header_extension: Option<HeaderExtension<'a>>,
     payload: &'a [u8],
 }
 
@@ -30,7 +36,8 @@ impl<'a> Packet<'a> {
     /// Reads one datagram as an RTP packet.
     ///
     /// Any payload type is accepted, and so is an empty payload. A header
-    /// extension is checked for its length and otherwise skipped.
+    /// extension is checked for its length only; its elements are checked by
+    /// [`HeaderExtension::elements`].
     ///
     /// # Errors
     ///
@@ -40,8 +47,11 @@ impl<'a> Packet<'a> {
     ///   fixed header.
     /// - [`Error::UnsupportedVersion`]: the version is not 2.
     /// - [`Error::CsrcListOverrun`]: the CSRC list runs past the end.
+    /// - [`Error::HeaderExtensionTruncated`]: the extension bit is set, and
+    ///   the bytes end within the four octets that start the header
+    ///   extension.
     /// - [`Error::HeaderExtensionOverrun`]: the extension bit is set, and the
-    ///   header extension runs past the end.
+    ///   data of the header extension runs past the end.
     /// - [`Error::PaddingLength`]: the padding bit is set, and the last octet,
     ///   the padding length, is zero or exceeds the octets after the header.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
@@ -68,21 +78,25 @@ impl<'a> Packet<'a> {
                 remaining: rest.len(),
             })?;
 
-        let rest = if has_extension {
-            let overrun = |length| Error::HeaderExtensionOverrun {
-                length,
-                remaining: rest.len(),
-            };
-            let (&[_, _, length_high, length_low], data) = rest
-                .split_first_chunk::<EXTENSION_HEADER_LEN>()
-                .ok_or(overrun(None))?;
+        let (header_extension, rest) = if has_extension {
+            let (&[profile_high, profile_low, length_high, length_low], after_extension_header) =
+                rest.split_first_chunk::<EXTENSION_HEADER_LEN>().ok_or(
+                    Error::HeaderExtensionTruncated {
+                        remaining: rest.len(),
+                    },
+                )?;
             let length = u16::from_be_bytes([length_high, length_low]);
-            usize::from(length)
+            let (data, rest) = usize::from(length)
                 .checked_mul(EXTENSION_WORD_LEN)
-                .and_then(|len| data.get(len..))
-                .ok_or(overrun(Some(length)))?
+                .and_then(|len| after_extension_header.split_at_checked(len))
+                .ok_or(Error::HeaderExtensionOverrun {
+                    length,
+                    remaining: after_extension_header.len(),
+                })?;
+            let defined_by_profile = u16::from_be_bytes([profile_high, profile_low]);
+            (Some(HeaderExtension::new(defined_by_profile, data)), rest)
         } else {
-            rest
+            (None, rest)
         };
 
         let payload = if has_padding {
@@ -109,6 +123,7 @@ impl<'a> Packet<'a> {
             bytes,
             fixed_header,
             csrc_list,
+            header_extension,
             payload,
         })
     }
@@ -158,6 +173,12 @@ impl<'a> Packet<'a> {
                 identifier.try_into().unwrap_or_default(),
             ))
         })
+    }
+
+    /// The header extension, when the extension bit is set.
+    #[doc(alias = "X")]
+    pub fn header_extension(&self) -> Option<HeaderExtension<'a>> {
+        self.header_extension
     }
 
     /// The payload, without the header, the header extension, and the
@@ -295,14 +316,20 @@ pub enum Error {
         /// The octets after the fixed header.
         remaining: usize,
     },
-    /// The extension bit is set, and the header extension runs past the end
-    /// of the bytes.
+    /// The extension bit is set, and the bytes end within the four octets
+    /// that start the header extension.
+    #[non_exhaustive]
+    HeaderExtensionTruncated {
+        /// The octets after the CSRC list.
+        remaining: usize,
+    },
+    /// The extension bit is set, and the data of the header extension runs
+    /// past the end of the bytes.
     #[non_exhaustive]
     HeaderExtensionOverrun {
-        /// The length of the header extension, in 32-bit words, or `None`
-        /// when the bytes end within the four octets that hold it.
-        length: Option<u16>,
-        /// The octets after the CSRC list.
+        /// The length of the header extension found, in 32-bit words.
+        length: u16,
+        /// The octets after the four that start the header extension.
         remaining: usize,
     },
     /// The padding bit is set, and the padding length is zero or exceeds the
@@ -333,19 +360,13 @@ impl fmt::Display for Error {
                 formatter,
                 "the CSRC list of CSRC count {csrc_count} runs past the {remaining} octets after the fixed header"
             ),
-            Self::HeaderExtensionOverrun {
-                length: None,
-                remaining,
-            } => write!(
+            Self::HeaderExtensionTruncated { remaining } => write!(
                 formatter,
-                "the header extension runs past the {remaining} octets after the CSRC list, which do not hold its length"
+                "the {remaining} octets after the CSRC list end within the four that start the header extension"
             ),
-            Self::HeaderExtensionOverrun {
-                length: Some(length),
-                remaining,
-            } => write!(
+            Self::HeaderExtensionOverrun { length, remaining } => write!(
                 formatter,
-                "the header extension of length {length} runs past the {remaining} octets after the CSRC list"
+                "the header extension of length {length} runs past the {remaining} octets after the four that start it"
             ),
             Self::PaddingLength {
                 padding_length,
@@ -398,6 +419,14 @@ mod tests {
         include_bytes!("../tests/fixtures/rtpdec/packets/0005.bin"),
     ];
     const RTPDEC_PAYLOADS: &[u8] = include_bytes!("../tests/fixtures/rtpdec/payloads.raw");
+
+    // Written and read by aiortc; see tests/fixtures/aiortc/README.md.
+    const AIORTC: [&[u8]; 4] = [
+        include_bytes!("../tests/fixtures/aiortc/packets/0000.bin"),
+        include_bytes!("../tests/fixtures/aiortc/packets/0001.bin"),
+        include_bytes!("../tests/fixtures/aiortc/packets/0002.bin"),
+        include_bytes!("../tests/fixtures/aiortc/packets/0003.bin"),
+    ];
 
     /// Everything a packet reads as.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,6 +683,128 @@ mod tests {
         assert_eq!(read, expected);
     }
 
+    /// What aiortc reads from a packet: the CSRC identifiers, the header
+    /// extension, its elements as (ID, data), and the payload.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AiortcRead<'a> {
+        csrc_list: Vec<Ssrc>,
+        header_extension: HeaderExtension<'a>,
+        elements: Vec<(u8, &'a [u8])>,
+        payload: &'a [u8],
+    }
+
+    #[test]
+    fn csrc_identifiers_and_header_extension_elements_read_as_aiortc_reads_them() {
+        let read: Vec<_> = AIORTC
+            .iter()
+            .map(|bytes| {
+                let packet = Packet::parse(bytes).unwrap();
+                let header_extension = packet.header_extension().unwrap();
+                AiortcRead {
+                    csrc_list: packet.csrc_list().collect(),
+                    header_extension,
+                    elements: header_extension
+                        .elements()
+                        .unwrap()
+                        .unwrap()
+                        .iter()
+                        .map(|element| (element.id(), element.data()))
+                        .collect(),
+                    payload: packet.payload(),
+                }
+            })
+            .collect();
+        let expected = [
+            AiortcRead {
+                csrc_list: vec![Ssrc(0x01020304), Ssrc(0xfedcba98)],
+                header_extension: HeaderExtension::new(
+                    0xbede,
+                    &[
+                        0x10, 0x10, 0xef, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+                        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x71, 0x30, 0x31, 0x00, 0x00,
+                    ],
+                ),
+                elements: vec![
+                    (1, &[0x10]),
+                    (
+                        14,
+                        &[
+                            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
+                            0x2c, 0x2d, 0x2e, 0x2f,
+                        ],
+                    ),
+                    (7, &[0x30, 0x31]),
+                ],
+                payload: &[0xaa, 0xbb],
+            },
+            AiortcRead {
+                csrc_list: vec![
+                    Ssrc(0x11111111),
+                    Ssrc(0x22222222),
+                    Ssrc(0x33333333),
+                    Ssrc(0x44444444),
+                    Ssrc(0x55555555),
+                    Ssrc(0x66666666),
+                    Ssrc(0x77777777),
+                    Ssrc(0x88888888),
+                    Ssrc(0x99999999),
+                    Ssrc(0xaaaaaaaa),
+                    Ssrc(0xbbbbbbbb),
+                    Ssrc(0xcccccccc),
+                    Ssrc(0xdddddddd),
+                    Ssrc(0xeeeeeeee),
+                    Ssrc(0xffffffff),
+                ],
+                header_extension: HeaderExtension::new(
+                    0x1000,
+                    &[
+                        0x0f, 0x00, 0xc8, 0x05, 0x40, 0x41, 0x42, 0x43, 0x44, 0x01, 0x11, 0x50,
+                        0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c,
+                        0x5d, 0x5e, 0x5f, 0x60,
+                    ],
+                ),
+                elements: vec![
+                    (15, &[]),
+                    (200, &[0x40, 0x41, 0x42, 0x43, 0x44]),
+                    (
+                        1,
+                        &[
+                            0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b,
+                            0x5c, 0x5d, 0x5e, 0x5f, 0x60,
+                        ],
+                    ),
+                ],
+                payload: &[0xcc],
+            },
+            AiortcRead {
+                csrc_list: vec![],
+                header_extension: HeaderExtension::new(0x1000, &[0x03, 0x00, 0x00, 0x00]),
+                elements: vec![(3, &[])],
+                payload: &[],
+            },
+            AiortcRead {
+                csrc_list: vec![],
+                header_extension: HeaderExtension::new(0xbede, &[0x22, 0x01, 0x02, 0x03]),
+                elements: vec![(2, &[0x01, 0x02, 0x03])],
+                payload: &[0xdd],
+            },
+        ];
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn only_a_packet_with_the_extension_bit_has_a_header_extension() {
+        let [without, ..] = PCMU;
+        let [with, ..] = AIORTC;
+        assert_eq!(
+            [
+                Packet::parse(without).unwrap().header_extension().is_some(),
+                Packet::parse(with).unwrap().header_extension().is_some(),
+            ],
+            [false, true]
+        );
+    }
+
     #[test]
     fn a_packet_keeps_the_bytes_it_was_read_from() {
         let [bytes, ..] = H264;
@@ -740,13 +891,10 @@ mod tests {
         assert_eq!(
             [Packet::parse(&without_length), Packet::parse(&with_length),],
             [
+                Err(Error::HeaderExtensionTruncated { remaining: 3 }),
                 Err(Error::HeaderExtensionOverrun {
-                    length: None,
-                    remaining: 3
-                }),
-                Err(Error::HeaderExtensionOverrun {
-                    length: Some(2),
-                    remaining: 11
+                    length: 2,
+                    remaining: 7
                 }),
             ]
         );
