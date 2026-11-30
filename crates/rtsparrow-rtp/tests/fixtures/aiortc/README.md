@@ -1,4 +1,4 @@
-# RTP packets written and read by aiortc
+# RTP and RTCP packets written and read by aiortc
 
 FFmpeg neither sends nor reports the CSRC identifiers or the content of a
 header extension. These packets were written by aiortc, a Python
@@ -77,4 +77,94 @@ octets of padding, which aiortc fills with random octets but the last.
 {"file": "0001.bin", "csrc": ["0x11111111", "0x22222222", "0x33333333", "0x44444444", "0x55555555", "0x66666666", "0x77777777", "0x88888888", "0x99999999", "0xaaaaaaaa", "0xbbbbbbbb", "0xcccccccc", "0xdddddddd", "0xeeeeeeee", "0xffffffff"], "defined_by_profile": "0x1000", "extension_data": "0f00c80540414243440111505152535455565758595a5b5c5d5e5f60", "elements": [[15, ""], [200, "4041424344"], [1, "505152535455565758595a5b5c5d5e5f60"]], "payload": "cc"}
 {"file": "0002.bin", "csrc": [], "defined_by_profile": "0x1000", "extension_data": "03000000", "elements": [[3, ""]], "payload": ""}
 {"file": "0003.bin", "csrc": [], "defined_by_profile": "0xbede", "extension_data": "22010203", "elements": [[2, "010203"]], "payload": "dd"}
+```
+
+## RTCP: `rtcp/`
+
+`rtcp/NNNN.bin`: compound RTCP packets that aiortc wrote with the `bytes()` of
+its `RtcpSrPacket`, `RtcpRrPacket`, `RtcpSdesPacket` and `RtcpByePacket`, one
+after another, and read back with `RtcpPacket.parse`. aiortc writes neither
+padding nor profile-specific extensions. Taken on 2026-11-30, with the same
+aiortc.
+
+| Packet | Contents |
+|---|---|
+| `0000` | sender report with 2 report blocks, source description, goodbye |
+| `0001` | receiver report with 1 report block, source description |
+| `0002` | receiver report with no report block, goodbye |
+| `0003` | receiver report with 31 report blocks |
+
+`python aiortc_rtcp.py rtcp` writes the files and prints what aiortc reads from
+each:
+
+```python
+import json, pathlib, sys
+from aiortc import rtp
+
+out = pathlib.Path(sys.argv[1])
+
+def block(ssrc, fraction_lost, packets_lost, highest_sequence, jitter, lsr, dlsr):
+    return rtp.RtcpReceiverInfo(ssrc=ssrc, fraction_lost=fraction_lost, packets_lost=packets_lost,
+                                highest_sequence=highest_sequence, jitter=jitter, lsr=lsr, dlsr=dlsr)
+
+sender_info = rtp.RtcpSenderInfo(ntp_timestamp=0xEEB80D97D9999999, rtp_timestamp=0xE6294F9D,
+                                 packet_count=41, octet_count=41984)
+compounds = [
+    [rtp.RtcpSrPacket(ssrc=0x12345678, sender_info=sender_info, reports=[
+        block(0x0A0B0C0D, 25, -3, 0x0001FFFF, 1234, 0x0D97D999, 0x00018000),
+        block(0x87654321, 255, 0x7FFFFF, 0xFFFFFFFF, 0, 0, 0)]),
+     rtp.RtcpSdesPacket.cname(0x12345678, "rtsparrow-test"),
+     rtp.RtcpByePacket(sources=[0x12345678])],
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[
+        block(0x12345678, 0, -0x800000, 0x00010064, 7, 0xB80D97D9, 65536)]),
+     rtp.RtcpSdesPacket.cname(0x0A0B0C0D, "receiver")],
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]),
+     rtp.RtcpByePacket(sources=[0x0A0B0C0D])],
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[
+        block(0x01000000 + i, i, i - 15, 0x00020000 + i, 10 * i, 0x100 * i, 0x10000 * i) for i in range(31)])],
+]
+
+def describe(packet):
+    if isinstance(packet, (rtp.RtcpSrPacket, rtp.RtcpRrPacket)):
+        info = {"type": type(packet).__name__, "ssrc": f"0x{packet.ssrc:08x}",
+                "reports": [[f"0x{r.ssrc:08x}", r.fraction_lost, r.packets_lost, f"0x{r.highest_sequence:08x}",
+                             r.jitter, f"0x{r.lsr:08x}", f"0x{r.dlsr:08x}"] for r in packet.reports]}
+        if isinstance(packet, rtp.RtcpSrPacket):
+            s = packet.sender_info
+            info["sender_info"] = [f"0x{s.ntp_timestamp:016x}", f"0x{s.rtp_timestamp:08x}", s.packet_count, s.octet_count]
+        return info
+    return {"type": type(packet).__name__}
+
+for index, packets in enumerate(compounds):
+    data = b"".join(bytes(p) for p in packets)
+    (out / f"{index:04}.bin").write_bytes(data)
+    print(json.dumps({"file": f"{index:04}.bin", "length": len(data),
+                      "packets": [describe(p) for p in rtp.RtcpPacket.parse(data)]}))
+```
+
+What aiortc read. Each report block is the SSRC, the fraction lost, the
+cumulative number of packets lost, the extended highest sequence number
+received, the interarrival jitter, the last SR timestamp and the delay since
+last SR; the sender info is the NTP timestamp, the RTP timestamp, and the
+sender's packet and octet counts:
+
+```
+{"file": "0000.bin", "length": 112, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "reports": [["0x0a0b0c0d", 25, -3, "0x0001ffff", 1234, "0x0d97d999", "0x00018000"], ["0x87654321", 255, 8388607, "0xffffffff", 0, "0x00000000", "0x00000000"]], "sender_info": ["0xeeb80d97d9999999", "0xe6294f9d", 41, 41984]}, {"type": "RtcpSdesPacket"}, {"type": "RtcpByePacket"}]}
+{"file": "0001.bin", "length": 52, "packets": [{"type": "RtcpRrPacket", "ssrc": "0x0a0b0c0d", "reports": [["0x12345678", 0, -8388608, "0x00010064", 7, "0xb80d97d9", "0x00010000"]]}, {"type": "RtcpSdesPacket"}]}
+{"file": "0002.bin", "length": 16, "packets": [{"type": "RtcpRrPacket", "ssrc": "0x0a0b0c0d", "reports": []}, {"type": "RtcpByePacket"}]}
+{"file": "0003.bin", "length": 752, "packets": [{"type": "RtcpRrPacket", "ssrc": "0x0a0b0c0d", "reports": [["0x01000000", 0, -15, "0x00020000", 0, "0x00000000", "0x00000000"], ["0x01000001", 1, -14, "0x00020001", 10, "0x00000100", "0x00010000"], ["0x01000002", 2, -13, "0x00020002", 20, "0x00000200", "0x00020000"], ["0x01000003", 3, -12, "0x00020003", 30, "0x00000300", "0x00030000"], ["0x01000004", 4, -11, "0x00020004", 40, "0x00000400", "0x00040000"], ["0x01000005", 5, -10, "0x00020005", 50, "0x00000500", "0x00050000"], ["0x01000006", 6, -9, "0x00020006", 60, "0x00000600", "0x00060000"], ["0x01000007", 7, -8, "0x00020007", 70, "0x00000700", "0x00070000"], ["0x01000008", 8, -7, "0x00020008", 80, "0x00000800", "0x00080000"], ["0x01000009", 9, -6, "0x00020009", 90, "0x00000900", "0x00090000"], ["0x0100000a", 10, -5, "0x0002000a", 100, "0x00000a00", "0x000a0000"], ["0x0100000b", 11, -4, "0x0002000b", 110, "0x00000b00", "0x000b0000"], ["0x0100000c", 12, -3, "0x0002000c", 120, "0x00000c00", "0x000c0000"], ["0x0100000d", 13, -2, "0x0002000d", 130, "0x00000d00", "0x000d0000"], ["0x0100000e", 14, -1, "0x0002000e", 140, "0x00000e00", "0x000e0000"], ["0x0100000f", 15, 0, "0x0002000f", 150, "0x00000f00", "0x000f0000"], ["0x01000010", 16, 1, "0x00020010", 160, "0x00001000", "0x00100000"], ["0x01000011", 17, 2, "0x00020011", 170, "0x00001100", "0x00110000"], ["0x01000012", 18, 3, "0x00020012", 180, "0x00001200", "0x00120000"], ["0x01000013", 19, 4, "0x00020013", 190, "0x00001300", "0x00130000"], ["0x01000014", 20, 5, "0x00020014", 200, "0x00001400", "0x00140000"], ["0x01000015", 21, 6, "0x00020015", 210, "0x00001500", "0x00150000"], ["0x01000016", 22, 7, "0x00020016", 220, "0x00001600", "0x00160000"], ["0x01000017", 23, 8, "0x00020017", 230, "0x00001700", "0x00170000"], ["0x01000018", 24, 9, "0x00020018", 240, "0x00001800", "0x00180000"], ["0x01000019", 25, 10, "0x00020019", 250, "0x00001900", "0x00190000"], ["0x0100001a", 26, 11, "0x0002001a", 260, "0x00001a00", "0x001a0000"], ["0x0100001b", 27, 12, "0x0002001b", 270, "0x00001b00", "0x001b0000"], ["0x0100001c", 28, 13, "0x0002001c", 280, "0x00001c00", "0x001c0000"], ["0x0100001d", 29, 14, "0x0002001d", 290, "0x00001d00", "0x001d0000"], ["0x0100001e", 30, 15, "0x0002001e", 300, "0x00001e00", "0x001e0000"]]}]}
+```
+
+tcpdump 4.99.6 read them as well, as `../ffmpeg/README.md` describes. It finds
+each packet of a compound packet by its length field, and prints the count of
+report blocks (`c2`, `c31`) and the fields of the first block, but repeats the
+first block for every later one, prints the cumulative number of packets lost
+as an unsigned 24-bit value, and leaves out the fraction lost. The lines are
+cut at 200 characters:
+
+```
+sr 305419896 @4005039511.85 3861467037 41p 41984b c2 168496141 16777213l 131071s 1234j @3479.85+1.50 168496141 16777213l 131071s 1234j @3479.85+1.50 sdes 28 305419896 bye 8 305419896
+rr 168496141 305419896 8388608l 65636s 7j @47117.59+1.00 sdes 20 168496141
+rr 168496141 bye 8 168496141
+rr 168496141 c31 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 131072s 0j @0.00+0.00 16777216 16777201l 
 ```
