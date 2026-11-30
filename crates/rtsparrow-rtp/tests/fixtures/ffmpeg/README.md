@@ -1,4 +1,4 @@
-# RTP packets sent by FFmpeg
+# RTP and RTCP packets sent by FFmpeg
 
 Each `.bin` file is one UDP datagram, as received, that FFmpeg's RTP muxer
 sent to a local port. Files are numbered in the order they arrived.
@@ -92,3 +92,48 @@ udp/rtp 160 c0  0 3742691481 2271560481
 
 None of the packets has padding, a header extension or a CSRC list: FFmpeg
 does not send them.
+
+## RTCP: `rtcp/`
+
+Each `.bin` file is one compound RTCP packet, as received, that FFmpeg's RTP
+muxer sent to the port above the RTP port while it sent RTP: a sender report
+and a source description, and, in the last, a goodbye as well. Taken on
+2026-11-30, with the same FFmpeg, by the receiving program above:
+
+```sh
+python3 receive.py 40041 rtcp 20
+python3 receive.py 40040 rtp 20   # the RTP packets, not kept
+```
+
+```sh
+ffmpeg -re -fflags +bitexact -f lavfi -i sine=frequency=440:sample_rate=8000 -t 12 \
+  -c:a pcm_mulaw -ar 8000 -ac 1 \
+  -payload_type 0 -ssrc 305419896 -seq 100 -cname rtsparrow-test -rtpflags send_bye \
+  -f rtp rtp://127.0.0.1:40040
+```
+
+FFmpeg sends a sender report when it starts, then about every 5 seconds, and
+the goodbye when it stops. Its sender reports carry no reception report block.
+
+tcpdump 4.99.6 read them, wrapped in IPv4 and UDP headers as above, with
+`tcpdump -nn -v -T rtcp -r <file>`. It prints the SSRC, the NTP timestamp as
+seconds, the RTP timestamp, and the sender's packet and octet counts, and it
+finds the next packet of the compound packet by the length field:
+
+```
+sr 305419896 @4005039506.85 3861427013 0p 0b sdes 28 305419896
+sr 305419896 @4005039511.85 3861467037 41p 41984b sdes 28 305419896
+sr 305419896 @4005039516.97 3861507997 83p 84992b sdes 28 305419896
+sr 305419896 @4005039518.51 3861520285 94p 96000b sdes 28 305419896 bye 8 305419896
+```
+
+aiortc 1.17.0 (see `../aiortc/README.md`) read them too, with
+`RtcpPacket.parse`; the sender info is the NTP timestamp, the RTP timestamp,
+and the sender's packet and octet counts:
+
+```
+{"file": "0000.bin", "length": 56, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d92d8d4fdf3", "0xe628b345", 0, 0], "reports": 0}, {"type": "RtcpSdesPacket"}]}
+{"file": "0001.bin", "length": 56, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d97d9999999", "0xe6294f9d", 41, 41984], "reports": 0}, {"type": "RtcpSdesPacket"}]}
+{"file": "0002.bin", "length": 56, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d9cf851eb85", "0xe629ef9d", 83, 84992], "reports": 0}, {"type": "RtcpSdesPacket"}]}
+{"file": "0003.bin", "length": 64, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d9e8189374b", "0xe62a1f9d", 94, 96000], "reports": 0}, {"type": "RtcpSdesPacket"}, {"type": "RtcpByePacket"}]}
+```
