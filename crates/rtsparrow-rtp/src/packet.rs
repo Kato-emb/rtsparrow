@@ -86,6 +86,9 @@ impl<'a> Packet<'a> {
         };
 
         let payload = if has_padding {
+            // The last octet may belong to the header when nothing follows it.
+            // With no octets after the header, zero is refused explicitly, and
+            // any positive padding length exceeds them.
             let padding_length = bytes.last().copied().unwrap_or_default();
             let invalid = Error::PaddingLength {
                 padding_length,
@@ -229,7 +232,7 @@ impl core::error::Error for PayloadTypeOutOfRange {}
 /// timestamp, RFC 3550 §5.1
 ///
 /// It is neither a wall-clock nor a monotonic time: its clock rate is the
-/// payload format's, and its first value is random.
+/// payload format's, and its initial value should be random.
 #[doc(alias = "RTP timestamp")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Timestamp(u32);
@@ -384,6 +387,18 @@ mod tests {
         include_bytes!("../tests/fixtures/ffmpeg/pcmu/0002.bin"),
     ];
 
+    // Built for this test and read by FFmpeg's RTP receiver; see
+    // tests/fixtures/rtpdec/README.md.
+    const RTPDEC_PACKETS: [&[u8]; 6] = [
+        include_bytes!("../tests/fixtures/rtpdec/packets/0000.bin"),
+        include_bytes!("../tests/fixtures/rtpdec/packets/0001.bin"),
+        include_bytes!("../tests/fixtures/rtpdec/packets/0002.bin"),
+        include_bytes!("../tests/fixtures/rtpdec/packets/0003.bin"),
+        include_bytes!("../tests/fixtures/rtpdec/packets/0004.bin"),
+        include_bytes!("../tests/fixtures/rtpdec/packets/0005.bin"),
+    ];
+    const RTPDEC_PAYLOADS: &[u8] = include_bytes!("../tests/fixtures/rtpdec/payloads.raw");
+
     /// Everything a packet reads as.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Fields<'a> {
@@ -409,34 +424,35 @@ mod tests {
             }
         }
 
-        /// The fields of one line of tcpdump's output, for a packet with no
-        /// CSRC list, header extension or padding: its payload is the last
-        /// `payload_len` octets of `bytes`.
-        fn from_tcpdump(
-            bytes: &'a [u8],
-            (payload_len, payload_type, marker, sequence_number, timestamp, ssrc): (
-                usize,
-                u8,
-                bool,
-                u16,
-                u32,
-                u32,
-            ),
-        ) -> Self {
+        /// The fields tcpdump decodes from a packet with no CSRC list, header
+        /// extension or padding: its payload is the last `payload_len` octets
+        /// of `bytes`.
+        fn from_tcpdump(bytes: &'a [u8], line: &TcpdumpLine) -> Self {
             Self {
-                marker,
-                payload_type: PayloadType(payload_type),
-                sequence_number,
-                timestamp: Timestamp(timestamp),
-                ssrc: Ssrc(ssrc),
+                marker: line.marker,
+                payload_type: PayloadType(line.payload_type),
+                sequence_number: line.sequence_number,
+                timestamp: Timestamp(line.timestamp),
+                ssrc: Ssrc(line.ssrc),
                 csrc_list: vec![],
                 payload: bytes
                     .len()
-                    .checked_sub(payload_len)
+                    .checked_sub(line.payload_len)
                     .and_then(|start| bytes.get(start..))
                     .unwrap(),
             }
         }
+    }
+
+    /// One line of `tcpdump -T rtp -v`, in the order tcpdump prints it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct TcpdumpLine {
+        payload_len: usize,
+        payload_type: u8,
+        marker: bool,
+        sequence_number: u16,
+        timestamp: u32,
+        ssrc: u32,
     }
 
     /// The first two octets, then sequence number `0x1234`, timestamp
@@ -481,7 +497,7 @@ mod tests {
 
     /// Asserts that each packet reads as the line of tcpdump's output beside
     /// it.
-    fn assert_reads_as_tcpdump(packets: &[&[u8]], tcpdump: &[(usize, u8, bool, u16, u32, u32)]) {
+    fn assert_reads_as_tcpdump(packets: &[&[u8]], tcpdump: &[TcpdumpLine]) {
         let read: Vec<_> = packets
             .iter()
             .map(|bytes| Fields::of(&Packet::parse(bytes).unwrap()))
@@ -489,7 +505,7 @@ mod tests {
         let expected: Vec<_> = packets
             .iter()
             .zip(tcpdump)
-            .map(|(bytes, &line)| Fields::from_tcpdump(bytes, line))
+            .map(|(bytes, line)| Fields::from_tcpdump(bytes, line))
             .collect();
         assert_eq!(read, expected);
     }
@@ -499,15 +515,78 @@ mod tests {
         assert_reads_as_tcpdump(
             &H264,
             &[
-                (625, 96, false, 1000, 466_536_297, 305_419_896),
-                (1460, 96, false, 1001, 466_536_297, 305_419_896),
-                (837, 96, false, 1002, 466_536_297, 305_419_896),
-                (1434, 96, false, 1003, 466_536_297, 305_419_896),
-                (1460, 96, false, 1004, 466_536_297, 305_419_896),
-                (1460, 96, false, 1005, 466_536_297, 305_419_896),
-                (1180, 96, true, 1006, 466_536_297, 305_419_896),
-                (689, 96, true, 1007, 466_545_297, 305_419_896),
-                (1017, 96, true, 1008, 466_554_297, 305_419_896),
+                TcpdumpLine {
+                    payload_len: 625,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1000,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1460,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1001,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 837,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1002,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1434,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1003,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1460,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1004,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1460,
+                    payload_type: 96,
+                    marker: false,
+                    sequence_number: 1005,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1180,
+                    payload_type: 96,
+                    marker: true,
+                    sequence_number: 1006,
+                    timestamp: 466_536_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 689,
+                    payload_type: 96,
+                    marker: true,
+                    sequence_number: 1007,
+                    timestamp: 466_545_297,
+                    ssrc: 305_419_896,
+                },
+                TcpdumpLine {
+                    payload_len: 1017,
+                    payload_type: 96,
+                    marker: true,
+                    sequence_number: 1008,
+                    timestamp: 466_554_297,
+                    ssrc: 305_419_896,
+                },
             ],
         );
     }
@@ -517,11 +596,62 @@ mod tests {
         assert_reads_as_tcpdump(
             &PCMU,
             &[
-                (160, 0, false, 65534, 3_742_691_161, 2_271_560_481),
-                (160, 0, false, 65535, 3_742_691_321, 2_271_560_481),
-                (160, 0, false, 0, 3_742_691_481, 2_271_560_481),
+                TcpdumpLine {
+                    payload_len: 160,
+                    payload_type: 0,
+                    marker: false,
+                    sequence_number: 65534,
+                    timestamp: 3_742_691_161,
+                    ssrc: 2_271_560_481,
+                },
+                TcpdumpLine {
+                    payload_len: 160,
+                    payload_type: 0,
+                    marker: false,
+                    sequence_number: 65535,
+                    timestamp: 3_742_691_321,
+                    ssrc: 2_271_560_481,
+                },
+                TcpdumpLine {
+                    payload_len: 160,
+                    payload_type: 0,
+                    marker: false,
+                    sequence_number: 0,
+                    timestamp: 3_742_691_481,
+                    ssrc: 2_271_560_481,
+                },
             ],
         );
+    }
+
+    #[test]
+    fn csrc_lists_header_extensions_and_padding_leave_the_payload_ffmpeg_reads() {
+        let read: Vec<_> = RTPDEC_PACKETS
+            .iter()
+            .map(|bytes| Fields::of(&Packet::parse(bytes).unwrap()))
+            .collect();
+        let csrc_lists = [
+            vec![Ssrc(1), Ssrc(2)],
+            (1..=15).map(Ssrc).collect(),
+            vec![],
+            vec![],
+            vec![],
+            vec![Ssrc(1), Ssrc(2)],
+        ];
+        let expected: Vec<_> = (1..=6_u16)
+            .zip(csrc_lists)
+            .zip(RTPDEC_PAYLOADS.chunks_exact(8))
+            .map(|((sequence_number, csrc_list), payload)| Fields {
+                marker: false,
+                payload_type: PayloadType(0),
+                sequence_number,
+                timestamp: Timestamp(160_u32.checked_mul(u32::from(sequence_number)).unwrap()),
+                ssrc: Ssrc(0x0a0b_0c0d),
+                csrc_list,
+                payload,
+            })
+            .collect();
+        assert_eq!(read, expected);
     }
 
     #[test]
@@ -559,62 +689,11 @@ mod tests {
     }
 
     #[test]
-    fn fifteen_csrc_identifiers_are_read_before_the_payload() {
-        let csrc_list: Vec<u8> = (1..=15_u8)
-            .flat_map(|identifier| [0, 0, 0, identifier])
-            .collect();
-        let bytes = packet(0x0f, &[csrc_list.as_slice(), &[0xaa, 0xbb]].concat());
-        assert_eq!(
-            Fields::of(&Packet::parse(&bytes).unwrap()),
-            fields_of_built_packet((1..=15).map(Ssrc).collect(), &[0xaa, 0xbb])
-        );
-    }
-
-    #[test]
-    fn a_header_extension_is_skipped() {
-        let empty_extension = packet(0x10, &[0xbe, 0xde, 0, 0, 0xaa]);
-        let two_word_extension = packet(0x10, &[0xbe, 0xde, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa]);
-        assert_eq!(
-            [
-                Fields::of(&Packet::parse(&empty_extension).unwrap()),
-                Fields::of(&Packet::parse(&two_word_extension).unwrap()),
-            ],
-            [
-                fields_of_built_packet(vec![], &[0xaa]),
-                fields_of_built_packet(vec![], &[0xaa]),
-            ]
-        );
-    }
-
-    #[test]
-    fn padding_is_removed_from_the_end_of_the_payload() {
-        let bytes = packet(0x20, &[0xaa, 0xbb, 0, 0, 3]);
-        assert_eq!(
-            Fields::of(&Packet::parse(&bytes).unwrap()),
-            fields_of_built_packet(vec![], &[0xaa, 0xbb])
-        );
-    }
-
-    #[test]
     fn padding_may_take_the_whole_payload() {
         let bytes = packet(0x20, &[0, 0, 3]);
         assert_eq!(
             Fields::of(&Packet::parse(&bytes).unwrap()),
             fields_of_built_packet(vec![], &[])
-        );
-    }
-
-    #[test]
-    fn a_csrc_list_a_header_extension_and_padding_are_all_removed_from_the_payload() {
-        let bytes = packet(
-            0x20 | 0x10 | 0x02,
-            &[
-                0, 0, 0, 1, 0, 0, 0, 2, 0xbe, 0xde, 0, 1, 9, 9, 9, 9, 0xaa, 0, 2,
-            ],
-        );
-        assert_eq!(
-            Fields::of(&Packet::parse(&bytes).unwrap()),
-            fields_of_built_packet(vec![Ssrc(1), Ssrc(2)], &[0xaa])
         );
     }
 

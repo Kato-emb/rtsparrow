@@ -3,3 +3,4 @@
 *.rs diff=rust
 
 *.bin binary
+*.raw binary
