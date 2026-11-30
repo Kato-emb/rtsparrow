@@ -17,6 +17,7 @@ catch is left to them.
 * When a module passes 500 LoC, excluding tests, consider splitting it into child modules by component: it likely holds more than one.
 * When extracting or rewriting code, do not leave its tests, its module and type docs, or its Why-not comments behind: move them with it, so the invariants stay next to the code that owns them.
 * Do not create small helpers called from only one place. Split code along component boundaries, not by line count.
+* Put a check that is specific to this repository in `xtask`, in Rust. Do not write its logic in a shell script or in a workflow: CI sets up the environment and calls the command a contributor runs locally.
 
 # Modules and visibility
 
