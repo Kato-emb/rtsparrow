@@ -11,10 +11,6 @@ use header_extension::HeaderExtension;
 const FIXED_HEADER_LEN: usize = 12;
 /// The octets of one CSRC identifier.
 const CSRC_LEN: usize = 4;
-/// The octets of the header extension before its data.
-const EXTENSION_HEADER_LEN: usize = 4;
-/// The octets in one unit of the header extension's length field.
-const EXTENSION_WORD_LEN: usize = 4;
 /// The only version this crate reads.
 const VERSION: u8 = 2;
 
@@ -79,22 +75,8 @@ impl<'a> Packet<'a> {
             })?;
 
         let (header_extension, rest) = if has_extension {
-            let (&[profile_high, profile_low, length_high, length_low], after_extension_header) =
-                rest.split_first_chunk::<EXTENSION_HEADER_LEN>().ok_or(
-                    Error::HeaderExtensionTruncated {
-                        remaining: rest.len(),
-                    },
-                )?;
-            let length = u16::from_be_bytes([length_high, length_low]);
-            let (data, rest) = usize::from(length)
-                .checked_mul(EXTENSION_WORD_LEN)
-                .and_then(|len| after_extension_header.split_at_checked(len))
-                .ok_or(Error::HeaderExtensionOverrun {
-                    length,
-                    remaining: after_extension_header.len(),
-                })?;
-            let defined_by_profile = u16::from_be_bytes([profile_high, profile_low]);
-            (Some(HeaderExtension::new(defined_by_profile, data)), rest)
+            let (header_extension, rest) = HeaderExtension::split_first(rest)?;
+            (Some(header_extension), rest)
         } else {
             (None, rest)
         };
@@ -684,11 +666,12 @@ mod tests {
     }
 
     /// What aiortc reads from a packet: the CSRC identifiers, the header
-    /// extension, its elements as (ID, data), and the payload.
+    /// extension as ("defined by profile", data), its elements as (ID, data),
+    /// and the payload.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct AiortcRead<'a> {
         csrc_list: Vec<Ssrc>,
-        header_extension: HeaderExtension<'a>,
+        header_extension: (u16, &'a [u8]),
         elements: Vec<(u8, &'a [u8])>,
         payload: &'a [u8],
     }
@@ -702,7 +685,10 @@ mod tests {
                 let header_extension = packet.header_extension().unwrap();
                 AiortcRead {
                     csrc_list: packet.csrc_list().collect(),
-                    header_extension,
+                    header_extension: (
+                        header_extension.defined_by_profile(),
+                        header_extension.data(),
+                    ),
                     elements: header_extension
                         .elements()
                         .unwrap()
@@ -717,7 +703,7 @@ mod tests {
         let expected = [
             AiortcRead {
                 csrc_list: vec![Ssrc(0x01020304), Ssrc(0xfedcba98)],
-                header_extension: HeaderExtension::new(
+                header_extension: (
                     0xbede,
                     &[
                         0x10, 0x10, 0xef, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
@@ -755,7 +741,7 @@ mod tests {
                     Ssrc(0xeeeeeeee),
                     Ssrc(0xffffffff),
                 ],
-                header_extension: HeaderExtension::new(
+                header_extension: (
                     0x1000,
                     &[
                         0x0f, 0x00, 0xc8, 0x05, 0x40, 0x41, 0x42, 0x43, 0x44, 0x01, 0x11, 0x50,
@@ -778,13 +764,13 @@ mod tests {
             },
             AiortcRead {
                 csrc_list: vec![],
-                header_extension: HeaderExtension::new(0x1000, &[0x03, 0x00, 0x00, 0x00]),
+                header_extension: (0x1000, &[0x03, 0x00, 0x00, 0x00]),
                 elements: vec![(3, &[])],
                 payload: &[],
             },
             AiortcRead {
                 csrc_list: vec![],
-                header_extension: HeaderExtension::new(0xbede, &[0x22, 0x01, 0x02, 0x03]),
+                header_extension: (0xbede, &[0x22, 0x01, 0x02, 0x03]),
                 elements: vec![(2, &[0x01, 0x02, 0x03])],
                 payload: &[0xdd],
             },

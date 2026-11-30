@@ -3,6 +3,11 @@
 
 use core::fmt;
 
+/// The octets that start the header extension: "defined by profile" and the
+/// length.
+const EXTENSION_HEADER_LEN: usize = 4;
+/// The octets in one unit of the length field.
+const EXTENSION_WORD_LEN: usize = 4;
 /// The value of "defined by profile" that marks one-byte headers.
 const ONE_BYTE_PROFILE: u16 = 0xbede;
 /// The upper 12 bits of "defined by profile" that mark two-byte headers; the
@@ -22,11 +27,28 @@ pub struct HeaderExtension<'a> {
 }
 
 impl<'a> HeaderExtension<'a> {
-    pub(super) fn new(defined_by_profile: u16, data: &'a [u8]) -> Self {
-        Self {
-            defined_by_profile,
+    /// Reads the header extension `bytes` starts with, the octets after the
+    /// CSRC list of a packet whose extension bit is set, and returns it with
+    /// the octets after it.
+    pub(super) fn split_first(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), super::Error> {
+        let (&[profile_high, profile_low, length_high, length_low], after_extension_header) = bytes
+            .split_first_chunk::<EXTENSION_HEADER_LEN>()
+            .ok_or(super::Error::HeaderExtensionTruncated {
+                remaining: bytes.len(),
+            })?;
+        let length = u16::from_be_bytes([length_high, length_low]);
+        let (data, rest) = usize::from(length)
+            .checked_mul(EXTENSION_WORD_LEN)
+            .and_then(|len| after_extension_header.split_at_checked(len))
+            .ok_or(super::Error::HeaderExtensionOverrun {
+                length,
+                remaining: after_extension_header.len(),
+            })?;
+        let header_extension = Self {
+            defined_by_profile: u16::from_be_bytes([profile_high, profile_low]),
             data,
-        }
+        };
+        Ok((header_extension, rest))
     }
 
     /// The first 16 bits, which tell what the data holds.
@@ -103,8 +125,11 @@ impl<'a> Elements<'a> {
         let form = self.form;
         let mut rest = self.data;
         core::iter::from_fn(move || {
-            // `elements` read the same octets with the same function and found
-            // no error, so none is dropped here.
+            // Why not keep the boundaries of the elements that `elements` found,
+            // so that the octets are read once: there is no allocation, and the
+            // syntax does not bound the number of elements to keep. The octets
+            // are read again with the function that checked them, so no error
+            // is dropped here.
             let (element, after) = next_element(form, rest).ok().flatten()?;
             rest = after;
             Some(element)
@@ -258,17 +283,20 @@ mod tests {
     type Read<'a> = Result<Option<(Form, Option<u8>, Vec<Element<'a>>)>, Error>;
 
     fn read(defined_by_profile: u16, data: &[u8]) -> Read<'_> {
-        HeaderExtension::new(defined_by_profile, data)
-            .elements()
-            .map(|elements| {
-                elements.map(|elements| {
-                    (
-                        elements.form(),
-                        elements.appbits(),
-                        elements.iter().collect(),
-                    )
-                })
+        HeaderExtension {
+            defined_by_profile,
+            data,
+        }
+        .elements()
+        .map(|elements| {
+            elements.map(|elements| {
+                (
+                    elements.form(),
+                    elements.appbits(),
+                    elements.iter().collect(),
+                )
             })
+        })
     }
 
     fn element(id: u8, data: &[u8]) -> Element<'_> {
