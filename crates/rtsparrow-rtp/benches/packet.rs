@@ -27,6 +27,18 @@ const INPUTS: [(&str, &[u8]); 3] = [
     ),
 ];
 
+/// Reads the fields an RTP session reads of every packet, and the payload.
+fn read_session_fields(packet: &Packet<'_>) {
+    black_box((
+        packet.sequence_number(),
+        packet.timestamp(),
+        packet.ssrc(),
+        packet.payload_type(),
+        packet.marker(),
+        packet.payload(),
+    ));
+}
+
 fn main() {
     let mut criterion = Criterion::default().configure_from_args();
 
@@ -52,14 +64,7 @@ fn main() {
                     let Ok(packet) = Packet::parse(black_box(input)) else {
                         return;
                     };
-                    black_box((
-                        packet.sequence_number(),
-                        packet.timestamp(),
-                        packet.ssrc(),
-                        packet.payload_type(),
-                        packet.marker(),
-                        packet.payload(),
-                    ));
+                    read_session_fields(&packet);
                 });
             },
         );
@@ -76,15 +81,8 @@ fn main() {
                     let Ok(packet) = Packet::parse(black_box(input)) else {
                         return;
                     };
-                    black_box((
-                        packet.sequence_number(),
-                        packet.timestamp(),
-                        packet.ssrc(),
-                        packet.payload_type(),
-                        packet.marker(),
-                        packet.payload(),
-                        packet.as_bytes(),
-                    ));
+                    read_session_fields(&packet);
+                    black_box(packet.as_bytes());
                     for csrc in packet.csrc_list() {
                         black_box(csrc);
                     }
