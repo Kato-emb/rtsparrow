@@ -1,3 +1,5 @@
 * text=auto eol=lf
 
 *.rs diff=rust
+
+*.bin binary
