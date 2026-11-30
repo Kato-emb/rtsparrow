@@ -1,0 +1,70 @@
+name: PR
+
+# `edited` re-validates on title and description edits, which fire no new
+# commit.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@2252a14e810aa9b85c2d560bd7070c802206ecf6 # v6.1.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # The convention, and what each type means for the CHANGELOG and the
+          # version, is CONTRIBUTING.md "Pull request titles"; keep the two in step.
+          types: |
+            feat
+            fix
+            perf
+            refactor
+            docs
+            test
+            build
+            ci
+            chore
+            revert
+          # A scope is optional, but one that is given must be listed here, so
+          # one part of the code is not named two ways in the CHANGELOG.
+          scopes: |
+            rtp
+            rtsp
+            sdp
+            payload
+            xtask
+            deps
+          # Imperative, starting lower-case (or with a backticked identifier),
+          # with no trailing period: it becomes a CHANGELOG bullet as written.
+          subjectPattern: '^[a-z`].*[^.]$'
+          subjectPatternError: >-
+            The subject "{subject}" must start with a lower-case imperative verb
+            (or a backticked identifier) and must not end with a period.
+
+  # The description becomes the body of the squashed commit on main. Dependabot
+  # writes descriptions of its own, without the template's sections; a skipped
+  # job passes a required check.
+  pr-body:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Through the environment, not interpolated into the command: the
+      # description is text anyone opening a pull request writes.
+      - run: cargo xtask check pr-body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}

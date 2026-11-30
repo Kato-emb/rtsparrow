@@ -1,0 +1,34 @@
+name: Bug report
+description: A packet or message that is read or written wrongly, or an API that does not do what its documentation states
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead, with any error value.
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input
+      description: >-
+        The smallest packet, message or capture that reproduces it — attached,
+        linked, or as a hex dump. Say if it may be added to the test suite.
+        Do not attach a capture that holds a real credential, the address or
+        serial number of a real device, or media of a real scene: reproduce it
+        against a test setup instead.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The code that drives the library.
+      render: rust
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The crate version or commit, and `rustc -V`.
+    validations:
+      required: true
