@@ -314,24 +314,18 @@ impl TryFrom<u32> for ClockRate {
     ///
     /// Returns [`ClockRateZero`] for 0.
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        NonZeroU32::new(value).map(Self).ok_or(ClockRateZero(value))
+        NonZeroU32::new(value).map(Self).ok_or(ClockRateZero)
     }
 }
 
 /// A clock rate of 0 Hz, which no time converts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClockRateZero(u32);
-
-impl ClockRateZero {
-    /// The value that was given.
-    pub fn value(self) -> u32 {
-        self.0
-    }
-}
+#[non_exhaustive]
+pub struct ClockRateZero;
 
 impl fmt::Display for ClockRateZero {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "clock rate {} is not above 0", self.0)
+        formatter.write_str("clock rate 0 is not above 0")
     }
 }
 
@@ -941,7 +935,7 @@ mod tests {
     fn a_clock_rate_of_zero_is_out_of_range() {
         assert_eq!(
             [ClockRate::try_from(1), ClockRate::try_from(0)],
-            [Ok(ClockRate(NonZeroU32::MIN)), Err(ClockRateZero(0))]
+            [Ok(ClockRate(NonZeroU32::MIN)), Err(ClockRateZero)]
         );
     }
 
