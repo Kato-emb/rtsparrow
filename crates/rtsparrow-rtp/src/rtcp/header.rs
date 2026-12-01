@@ -20,6 +20,11 @@ pub(super) struct Header {
     pub(super) count: u8,
 }
 
+/// The count of `len` elements, when it fits the 5 bits after the padding bit.
+pub(super) fn count(len: usize) -> Option<u8> {
+    u8::try_from(len).ok().filter(|count| *count <= MAX_COUNT)
+}
+
 /// Reads the RTCP header `bytes` starts with, and returns it with the
 /// contents of the packet, without padding, and the octets after the packet.
 pub(super) fn decode(bytes: &[u8]) -> Result<(Header, &[u8], &[u8]), Error> {

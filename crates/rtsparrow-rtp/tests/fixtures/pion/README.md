@@ -11,6 +11,9 @@ independent of this repository, and read back by it.
   `ApplicationDefined.Marshal` wrote it.
 - `rtcp/0004.bin` to `0007.bin`: sender and receiver reports, written later
   the same day; see [Sender and receiver reports](#sender-and-receiver-reports).
+- `rtcp/0008.bin` to `0014.bin`: source descriptions, goodbyes and a receiver
+  report with profile-specific extensions, written later the same day; see
+  [Source descriptions and goodbyes](#source-descriptions-and-goodbyes).
 
 Pion pads data whose length is not a multiple of four with the padding of the
 RTCP header, every padding octet holding the padding length, where RFC 3550
@@ -267,4 +270,277 @@ sequence number received:
 	Profile Extension Data: []
 
   RawPacket: [135 210 0 2 1 2 3 4 5 6 7 8]
+```
+
+## Source descriptions and goodbyes
+
+`rtcp/0008.bin` to `0014.bin` hold one series of packets each, as
+`rtcp.Marshal` wrote them from values. Pion ends the list of items of a chunk,
+and pads a reason for leaving, with null octets up to the next 32-bit boundary,
+as RFC 3550 §6.5 and §6.6 have it.
+
+| File | Contents |
+|---|---|
+| `0008` | the values webrtc-rs wrote into `../webrtc-rs/rtcp/0000.bin`: empty receiver report; source description of 3 chunks |
+| `0009` | the values of `../webrtc-rs/rtcp/0001.bin`: empty receiver report; goodbye of 2 sources with a reason for leaving of 18 octets |
+| `0010` | the values of `../webrtc-rs/rtcp/0002.bin`: empty receiver report; goodbye of 1 source with a reason for leaving of 3 octets |
+| `0011` | source description of 7 chunks: no item; items of texts of 0 to 3 octets; 5 items of types 2, 4, 5, 8 and 9, one of them UTF-8 beyond ASCII; an item of 255 octets |
+| `0012` | source description of 31 chunks |
+| `0013` | 7 goodbyes: no source and no reason; reasons of 1 to 4 octets; a reason of UTF-8 beyond ASCII; 31 sources and a reason of 255 octets |
+| `0014` | receiver report with 1 report block, of cumulative number of packets lost -2, and 12 octets of profile-specific extensions |
+
+The unit tests check that `encode` of the same values gives these octets, that
+they read as those values, and that the packets of `../webrtc-rs/rtcp/` read
+as the values of `0008` to `0010` and encode to their octets. `0008` and
+`0009` differ from the octets webrtc-rs wrote only where webrtc-rs deviates
+from RFC 3550: the last octet that ends a chunk (`02` where Pion writes `00`),
+and the padding bit of the goodbye, which webrtc-rs sets to pad the reason
+with one octet of padding where Pion writes a null octet. `0010` is the same
+octets as `../webrtc-rs/rtcp/0002.bin`.
+
+Pion writes no reason for leaving when the reason is empty, so no packet here
+has an empty reason; see `../encode/README.md`.
+
+A module of its own, as above:
+
+```
+module pion-value-writer
+
+go 1.27.4
+
+require github.com/pion/rtcp v1.2.20 // indirect
+```
+
+```go
+// Writes source descriptions, goodbyes and a receiver report with
+// profile-specific extensions with pion/rtcp, one series of packets a file,
+// reads each file back with the same package, and prints what it reads.
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/pion/rtcp"
+)
+
+func item(itemType rtcp.SDESType, text string) rtcp.SourceDescriptionItem {
+	return rtcp.SourceDescriptionItem{Type: itemType, Text: text}
+}
+
+func chunk(source uint32, items ...rtcp.SourceDescriptionItem) rtcp.SourceDescriptionChunk {
+	return rtcp.SourceDescriptionChunk{Source: source, Items: items}
+}
+
+func main() {
+	out := os.Args[1]
+	receiverReport := &rtcp.ReceiverReport{SSRC: 0x0a0b0c0d}
+	var note strings.Builder
+	for i := 0; i < 255; i++ {
+		note.WriteByte(byte('a' + i%26))
+	}
+	var thirtyOneChunks []rtcp.SourceDescriptionChunk
+	var thirtyOneSources []uint32
+	for i := uint32(0); i < 31; i++ {
+		thirtyOneChunks = append(thirtyOneChunks, chunk(0x03000000|i, item(rtcp.SDESCNAME, fmt.Sprintf("source-%02d", i))))
+		thirtyOneSources = append(thirtyOneSources, 0x04000000|i)
+	}
+	files := [][]rtcp.Packet{
+		// The values webrtc-rs wrote into ../webrtc-rs/rtcp/0000.bin to 0002.bin.
+		{receiverReport, &rtcp.SourceDescription{Chunks: []rtcp.SourceDescriptionChunk{
+			chunk(0x0a0b0c0d, item(rtcp.SDESCNAME, "receiver@example.test"), item(rtcp.SDESName, "Receiver"),
+				item(rtcp.SDESTool, "webrtc-rs rtcp")),
+			chunk(0x12345678, item(rtcp.SDESCNAME, "a")),
+			chunk(0x87654321, item(rtcp.SDESNote, note.String()), item(rtcp.SDESEmail, "")),
+		}}},
+		{receiverReport, &rtcp.Goodbye{Sources: []uint32{0x0a0b0c0d, 0x12345678}, Reason: "camera malfunction"}},
+		{receiverReport, &rtcp.Goodbye{Sources: []uint32{0x0a0b0c0d}, Reason: "bye"}},
+		// Source descriptions built from values.
+		{&rtcp.SourceDescription{Chunks: []rtcp.SourceDescriptionChunk{
+			chunk(1),
+			chunk(2, item(rtcp.SDESCNAME, "")),
+			chunk(3, item(rtcp.SDESCNAME, "a")),
+			chunk(4, item(rtcp.SDESCNAME, "ab")),
+			chunk(5, item(rtcp.SDESCNAME, "abc")),
+			chunk(6, item(rtcp.SDESName, "Tōkyō 東京"), item(rtcp.SDESPhone, "+81 3 0000 0000"),
+				item(rtcp.SDESLocation, "Tokyo"), item(rtcp.SDESPrivate, "\x03abcxyz"), item(rtcp.SDESType(9), "unregistered")),
+			chunk(7, item(rtcp.SDESTool, strings.Repeat("x", 255))),
+		}}},
+		{&rtcp.SourceDescription{Chunks: thirtyOneChunks}},
+		// Goodbyes built from values.
+		{
+			&rtcp.Goodbye{},
+			&rtcp.Goodbye{Sources: []uint32{1}, Reason: "a"},
+			&rtcp.Goodbye{Sources: []uint32{2}, Reason: "ab"},
+			&rtcp.Goodbye{Sources: []uint32{3}, Reason: "abc"},
+			&rtcp.Goodbye{Sources: []uint32{4}, Reason: "abcd"},
+			&rtcp.Goodbye{Sources: []uint32{5}, Reason: "さようなら"},
+			&rtcp.Goodbye{Sources: thirtyOneSources, Reason: strings.Repeat("y", 255)},
+		},
+		// A receiver report with profile-specific extensions.
+		{&rtcp.ReceiverReport{SSRC: 0x0a0b0c0d, Reports: []rtcp.ReceptionReport{
+			{SSRC: 0x12345678, FractionLost: 64, TotalLost: 0xfffffe, LastSequenceNumber: 0x00010203, Jitter: 99,
+				LastSenderReport: 0x0da00123, Delay: 0x00010000},
+		}, ProfileExtensions: []byte{0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb}}},
+	}
+	for index, packets := range files {
+		data, err := rtcp.Marshal(packets)
+		if err != nil {
+			panic(err)
+		}
+		name := fmt.Sprintf("%04d.bin", index+8)
+		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
+			panic(err)
+		}
+		read, err := rtcp.Unmarshal(data)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s (%d octets):\n", name, len(data))
+		for _, packet := range read {
+			switch p := packet.(type) {
+			case *rtcp.SourceDescription:
+				fmt.Printf(" SDES chunks %d\n", len(p.Chunks))
+				for _, c := range p.Chunks {
+					fmt.Printf("  chunk 0x%08x items %d\n", c.Source, len(c.Items))
+					for _, i := range c.Items {
+						fmt.Printf("   item %d len %d %q\n", i.Type, len(i.Text), i.Text)
+					}
+				}
+			case *rtcp.Goodbye:
+				fmt.Printf(" BYE sources %d %x reason len %d %q\n", len(p.Sources), p.Sources, len(p.Reason), p.Reason)
+			case *rtcp.ReceiverReport:
+				fmt.Printf(" RR ssrc 0x%08x blocks %d extensions %x\n", p.SSRC, len(p.Reports), p.ProfileExtensions)
+				for _, r := range p.Reports {
+					fmt.Printf("  block ssrc 0x%08x fraction %d lost %d highest 0x%08x jitter %d lsr 0x%08x dlsr 0x%08x\n",
+						r.SSRC, r.FractionLost, r.TotalLost, r.LastSequenceNumber, r.Jitter, r.LastSenderReport, r.Delay)
+				}
+			default:
+				fmt.Printf(" other %T\n", p)
+			}
+		}
+	}
+}
+```
+
+`go run . rtcp` writes the files and prints what Pion reads back from each.
+For a source description, each item is its type, its length and its text; for
+a goodbye, the sources and the reason for leaving; a report block is printed
+as in [Sender and receiver reports](#sender-and-receiver-reports):
+
+```
+0008.bin (340 octets):
+ RR ssrc 0x0a0b0c0d blocks 0 extensions 
+ SDES chunks 3
+  chunk 0x0a0b0c0d items 3
+   item 1 len 21 "receiver@example.test"
+   item 2 len 8 "Receiver"
+   item 6 len 14 "webrtc-rs rtcp"
+  chunk 0x12345678 items 1
+   item 1 len 1 "a"
+  chunk 0x87654321 items 2
+   item 7 len 255 "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu"
+   item 3 len 0 ""
+0009.bin (40 octets):
+ RR ssrc 0x0a0b0c0d blocks 0 extensions 
+ BYE sources 2 [a0b0c0d 12345678] reason len 18 "camera malfunction"
+0010.bin (20 octets):
+ RR ssrc 0x0a0b0c0d blocks 0 extensions 
+ BYE sources 1 [a0b0c0d] reason len 3 "bye"
+0011.bin (384 octets):
+ SDES chunks 7
+  chunk 0x00000001 items 0
+  chunk 0x00000002 items 1
+   item 1 len 0 ""
+  chunk 0x00000003 items 1
+   item 1 len 1 "a"
+  chunk 0x00000004 items 1
+   item 1 len 2 "ab"
+  chunk 0x00000005 items 1
+   item 1 len 3 "abc"
+  chunk 0x00000006 items 5
+   item 2 len 14 "Tōkyō 東京"
+   item 4 len 15 "+81 3 0000 0000"
+   item 5 len 5 "Tokyo"
+   item 8 len 7 "\x03abcxyz"
+   item 9 len 12 "unregistered"
+  chunk 0x00000007 items 1
+   item 6 len 255 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+0012.bin (500 octets):
+ SDES chunks 31
+  chunk 0x03000000 items 1
+   item 1 len 9 "source-00"
+  chunk 0x03000001 items 1
+   item 1 len 9 "source-01"
+  chunk 0x03000002 items 1
+   item 1 len 9 "source-02"
+  chunk 0x03000003 items 1
+   item 1 len 9 "source-03"
+  chunk 0x03000004 items 1
+   item 1 len 9 "source-04"
+  chunk 0x03000005 items 1
+   item 1 len 9 "source-05"
+  chunk 0x03000006 items 1
+   item 1 len 9 "source-06"
+  chunk 0x03000007 items 1
+   item 1 len 9 "source-07"
+  chunk 0x03000008 items 1
+   item 1 len 9 "source-08"
+  chunk 0x03000009 items 1
+   item 1 len 9 "source-09"
+  chunk 0x0300000a items 1
+   item 1 len 9 "source-10"
+  chunk 0x0300000b items 1
+   item 1 len 9 "source-11"
+  chunk 0x0300000c items 1
+   item 1 len 9 "source-12"
+  chunk 0x0300000d items 1
+   item 1 len 9 "source-13"
+  chunk 0x0300000e items 1
+   item 1 len 9 "source-14"
+  chunk 0x0300000f items 1
+   item 1 len 9 "source-15"
+  chunk 0x03000010 items 1
+   item 1 len 9 "source-16"
+  chunk 0x03000011 items 1
+   item 1 len 9 "source-17"
+  chunk 0x03000012 items 1
+   item 1 len 9 "source-18"
+  chunk 0x03000013 items 1
+   item 1 len 9 "source-19"
+  chunk 0x03000014 items 1
+   item 1 len 9 "source-20"
+  chunk 0x03000015 items 1
+   item 1 len 9 "source-21"
+  chunk 0x03000016 items 1
+   item 1 len 9 "source-22"
+  chunk 0x03000017 items 1
+   item 1 len 9 "source-23"
+  chunk 0x03000018 items 1
+   item 1 len 9 "source-24"
+  chunk 0x03000019 items 1
+   item 1 len 9 "source-25"
+  chunk 0x0300001a items 1
+   item 1 len 9 "source-26"
+  chunk 0x0300001b items 1
+   item 1 len 9 "source-27"
+  chunk 0x0300001c items 1
+   item 1 len 9 "source-28"
+  chunk 0x0300001d items 1
+   item 1 len 9 "source-29"
+  chunk 0x0300001e items 1
+   item 1 len 9 "source-30"
+0013.bin (464 octets):
+ BYE sources 0 [] reason len 0 ""
+ BYE sources 1 [1] reason len 1 "a"
+ BYE sources 1 [2] reason len 2 "ab"
+ BYE sources 1 [3] reason len 3 "abc"
+ BYE sources 1 [4] reason len 4 "abcd"
+ BYE sources 1 [5] reason len 15 "さようなら"
+ BYE sources 31 [4000000 4000001 4000002 4000003 4000004 4000005 4000006 4000007 4000008 4000009 400000a 400000b 400000c 400000d 400000e 400000f 4000010 4000011 4000012 4000013 4000014 4000015 4000016 4000017 4000018 4000019 400001a 400001b 400001c 400001d 400001e] reason len 255 "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+0014.bin (44 octets):
+ RR ssrc 0x0a0b0c0d blocks 1 extensions e0e1e2e3e4e5e6e7e8e9eaeb
+  block ssrc 0x12345678 fraction 64 lost 16777214 highest 0x00010203 jitter 99 lsr 0x0da00123 dlsr 0x00010000
 ```

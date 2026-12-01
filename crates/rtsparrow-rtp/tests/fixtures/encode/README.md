@@ -1,7 +1,8 @@
-# What aiortc and Pion read from packets this crate wrote
+# What aiortc, Pion and webrtc-rs read from packets this crate wrote
 
-A record of checking what `encode` writes against two readers independent of
-this repository, aiortc and Pion. The values were built in a program, without
+A record of checking what `encode` writes against readers independent of this
+repository: aiortc and Pion for the reports below, and Pion and webrtc-rs for
+[a goodbye with an empty reason for leaving](#a-goodbye-with-an-empty-reason-for-leaving). The values were built in a program, without
 reading anything, and written with `encode` into files outside the repository;
 both readers read every field as the value written. The files are not
 committed: the unit tests compare `encode` with octets that independent
@@ -257,4 +258,116 @@ and 16762216 is -15000:
 0002.bin (20 octets): 2 packets
  RR ssrc 0x0a0b0c0d blocks 0 extensions 
  raw padding false count 7 type 210 length 2 contents 0102030405060708
+```
+
+## A goodbye with an empty reason for leaving
+
+No independent implementation on hand writes a goodbye whose reason for
+leaving is empty: Pion and webrtc-rs write no reason in its place, and aiortc
+writes no reason at all. Every other source description, goodbye and
+application-defined packet the unit tests build from values is compared with
+octets Pion wrote (`../pion/rtcp/`). This one was written with `encode` into
+`0003.bin` outside the repository on 2026-12-01, and read by Pion and
+webrtc-rs. Both read one source, `0x0a0b0c0d`, and an empty reason; neither
+tells an empty reason from none, so the unit test
+`an_empty_reason_for_leaving_encodes_as_its_length_of_zero_padded_with_null_octets`
+checks that the packet reads back as written.
+
+The writer, a Cargo project of its own as above, `cargo run -- <dir>`:
+
+```rust
+//! Writes a goodbye of one source and an empty reason for leaving, from values, into a directory.
+use rtsparrow_rtp::packet::Ssrc;
+use rtsparrow_rtp::rtcp::{Goodbye, Text};
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
+    let mut buffer = [0_u8; 1500];
+    let goodbye = Goodbye { sources: vec![Ssrc::from(0x0a0b_0c0d)], reason_for_leaving: Some(Text::from("")) };
+    let written = goodbye.encode(&mut buffer).unwrap();
+    std::fs::write(out.join("0003.bin"), &buffer[..written]).unwrap();
+}
+```
+
+It wrote `81 cb 00 02 0a 0b 0c 0d 00 00 00 00`.
+
+Pion `rtcp` v1.2.20, in a module of its own as above (`module
+pion-goodbye-reader`), `go run . <dir>`:
+
+```go
+// Reads the RTCP packets of each <dir>/*.bin with pion/rtcp, and prints the
+// goodbyes it reads.
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pion/rtcp"
+)
+
+func main() {
+	paths, err := filepath.Glob(filepath.Join(os.Args[1], "*.bin"))
+	if err != nil {
+		panic(err)
+	}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			panic(err)
+		}
+		packets, err := rtcp.Unmarshal(data)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s (%d octets): %d packets\n", filepath.Base(path), len(data), len(packets))
+		for _, packet := range packets {
+			if p, ok := packet.(*rtcp.Goodbye); ok {
+				fmt.Printf(" BYE sources %x reason len %d %q\n", p.Sources, len(p.Reason), p.Reason)
+			} else {
+				fmt.Printf(" other %T\n", p)
+			}
+		}
+	}
+}
+```
+
+```
+0003.bin (12 octets): 1 packets
+ BYE sources [a0b0c0d] reason len 0 ""
+```
+
+The `rtcp` crate of webrtc-rs, version 0.17.3, in a Cargo project of its own
+with the manifest of `../webrtc-rs/README.md`, `cargo run -- <dir>`:
+
+```rust
+//! Reads the compound RTCP packet of each <dir>/*.bin with webrtc-rs `rtcp`,
+//! and prints the goodbyes it reads.
+use rtcp::goodbye::Goodbye;
+use rtcp::packet::unmarshal;
+
+fn main() {
+    let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("input directory"));
+    let mut paths: Vec<_> = std::fs::read_dir(&dir).expect("read_dir").map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "bin")).collect();
+    paths.sort();
+    for path in paths {
+        let data = bytes::Bytes::from(std::fs::read(&path).expect("read"));
+        let mut read = data.clone();
+        let packets = unmarshal(&mut read).expect("unmarshal");
+        println!("{} ({} octets): {} packets", path.file_name().unwrap().to_string_lossy(), data.len(), packets.len());
+        for packet in packets {
+            if let Some(bye) = packet.as_any().downcast_ref::<Goodbye>() {
+                let sources: Vec<String> = bye.sources.iter().map(|s| format!("0x{s:08x}")).collect();
+                println!(" bye sources {sources:?} reason len {} {:?}", bye.reason.len(), String::from_utf8_lossy(&bye.reason));
+            }
+        }
+    }
+}
+```
+
+```
+0003.bin (12 octets): 1 packets
+ bye sources ["0x0a0b0c0d"] reason len 0 ""
 ```

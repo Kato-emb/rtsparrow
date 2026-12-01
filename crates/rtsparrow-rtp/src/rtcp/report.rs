@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::RangeInclusive;
 
-use super::header::{self, Header, MAX_COUNT, WORD_LEN};
+use super::header::{self, Header, WORD_LEN};
 use super::{EncodeError, Error, NtpTimestamp, PacketType};
 use crate::packet::{Ssrc, Timestamp};
 
@@ -377,10 +377,8 @@ fn encode_report(
     report_blocks: &[ReceptionReportBlock],
     profile_specific_extensions: &[u8],
 ) -> Result<usize, EncodeError> {
-    let reception_report_count = u8::try_from(report_blocks.len())
-        .ok()
-        .filter(|count| *count <= MAX_COUNT)
-        .ok_or(EncodeError::TooManyReportBlocks {
+    let reception_report_count =
+        header::count(report_blocks.len()).ok_or(EncodeError::TooManyReportBlocks {
             count: report_blocks.len(),
         })?;
     if let Some(block) = report_blocks.iter().find(|block| {
