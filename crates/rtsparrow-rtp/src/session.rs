@@ -290,7 +290,7 @@ impl Default for Config {
 
 /// The rate of the clock of the RTP timestamps of a payload type, in Hz.
 ///
-/// RTP timestamp clock rate, RFC 3550 §5.1
+/// RTP timestamp clock rate, RFC 3550 §13
 #[doc(alias = "RTP timestamp clock rate")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClockRate(NonZeroU32);
