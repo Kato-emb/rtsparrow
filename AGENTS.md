@@ -29,6 +29,7 @@ catch is left to them.
 # Input
 
 * Interpret each piece of input once, at the boundary, into a type; a validated view over the bytes counts as one. Pass that type onward, and do not interpret the same bytes a second time.
+* A value that lives only for the call that takes the input borrows the input, whether it is a view over the bytes or a value decoded from them: what `decode` returns, and what a `handle_*` method returns directly. What outlives the call — the state of a state machine, and what a `poll_*` method returns later — owns its data, copying only what it keeps, at the point where it keeps it.
 * Do not size an allocation, or bound a loop, by a value read from the input without a limit, by count and by bytes. Where the syntax bounds the value, use that bound (an interleaved frame is at most 65535 bytes). Make the limit a setting only where the syntax does not bound it (`Content-Length`, the number of sources in a session).
 * Accept input the specification forbids only as a deviation that has a test named for it, and keep the value as found. A length or count that contradicts the bytes present is always an error. Construct and write only what the specification allows.
 * Do not write what this crate's own reader would refuse.
@@ -97,7 +98,7 @@ without translation.
 * Where the specification has no term, or its term collides with Rust, build the closest compound from the specification's vocabulary. Never rename a concept of the specification with a synonym.
 * Do not abbreviate variable names: `queue`, not `q`. The exceptions are the initialisms the specification uses as the name itself, such as SSRC, CSRC, CNAME, SDES, and NAL. Where the specification gives both a name and an abbreviation, as in "payload type (PT)", use the name.
 * A method the specification does not name follows the Rust API Guidelines: `as_`/`to_`/`into_` by cost and ownership (C-CONV), getters without `get_` (C-GETTER), `iter`/`iter_mut`/`into_iter` (C-ITER).
-* The same operation has the same name in every crate: `encoded_len` and `encode` to serialize into the caller's buffer, `into_owned` to detach a borrowed value from its input, `with_*` taking and returning `self` to change a setting.
+* The same operation has the same name in every crate: `decode` to read a wire format from bytes, and `encoded_len` and `encode` to write it into the caller's buffer; `parse` to read text from a `&str`, with `Display` as its inverse; `into_owned` to detach a borrowed value from its input; `with_*` taking and returning `self` to change a setting.
 * The doc comment of a type that models a structure in a specification says in its summary line what the structure is, for a reader who does not know the specification. The next paragraph gives the specification's term and the section, as `RFC 3550 §6.4.1`. The module doc does not repeat the citation, and a `//` comment inside the same item gives the section number alone.
 
 ```rust
