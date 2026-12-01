@@ -72,7 +72,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// - [`Rejected::Malformed`]: the datagram is not an RTP packet.
+    /// - [`Rejected::InvalidHeader`]: the datagram fails the validity check of
+    ///   the RTP header that [`Packet::decode`] makes.
     /// - [`Rejected::SourceIdentifierTableFull`]: the packet is of a new source, and the
     ///   session tracks as many sources as it may.
     /// - [`Rejected::InvalidSequenceNumber`]: the source is valid, and the
@@ -82,7 +83,7 @@ impl Session {
     ///   restart of the source: that packet is accepted, and the source is
     ///   tracked from it.
     pub fn handle_rtp<'a>(&mut self, bytes: &'a [u8]) -> Result<Received<'a>, Rejected> {
-        let packet = Packet::decode(bytes).map_err(Rejected::Malformed)?;
+        let packet = Packet::decode(bytes).map_err(Rejected::InvalidHeader)?;
         let ssrc = packet.ssrc();
         let sequence_number = packet.sequence_number();
         let is_full = self.sources.len() >= self.max_sources;
@@ -194,8 +195,9 @@ impl From<u64> for ExtendedSequenceNumber {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Rejected {
-    /// The datagram is not an RTP packet.
-    Malformed(packet::Error),
+    /// The datagram fails the validity check of the RTP header that
+    /// [`Packet::decode`] makes.
+    InvalidHeader(packet::Error),
     /// The source identifier table holds as many sources as the session
     /// tracks, and the packet is of a new one.
     #[non_exhaustive]
@@ -218,7 +220,10 @@ pub enum Rejected {
 impl fmt::Display for Rejected {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::Malformed(_) => write!(formatter, "the datagram is not an RTP packet"),
+            Self::InvalidHeader(_) => write!(
+                formatter,
+                "the datagram fails the validity check of the RTP header"
+            ),
             Self::SourceIdentifierTableFull { ssrc } => write!(
                 formatter,
                 "SSRC {:#010x} is new, and the source identifier table is full",
@@ -239,7 +244,7 @@ impl fmt::Display for Rejected {
 impl core::error::Error for Rejected {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Malformed(error) => Some(error),
+            Self::InvalidHeader(error) => Some(error),
             Self::SourceIdentifierTableFull { .. } | Self::InvalidSequenceNumber { .. } => None,
         }
     }
@@ -795,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn a_datagram_that_is_not_an_rtp_packet_is_rejected_and_changes_nothing() {
+    fn a_datagram_that_fails_the_header_validity_check_is_rejected_and_changes_nothing() {
         let [first, second] = [1000, 1001].map(|sequence_number| packet(SSRC, sequence_number));
         assert_eq!(
             handle_all(
@@ -804,9 +809,9 @@ mod tests {
             ),
             [
                 Ok(received(&first, 0x1_03e8)),
-                Err(Rejected::Malformed(packet::Error::FixedHeaderTruncated {
-                    length: 1
-                })),
+                Err(Rejected::InvalidHeader(
+                    packet::Error::FixedHeaderTruncated { length: 1 }
+                )),
                 Ok(received(&second, 0x1_03e9)),
             ]
         );
