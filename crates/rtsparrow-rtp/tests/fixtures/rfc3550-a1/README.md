@@ -92,6 +92,7 @@ restarted: 1000 1001 20000 20001 20002 1002
 restarted_after_a_packet_in_range: 1000 1001 20000 1002 20001 20002
 first_sequence_number_zero: 0 1 2
 out_of_range_before_valid: 1000 20000 20001 40000
+out_of_sequence_in_range_before_valid: 1000 1002 5002 5003 9000
 wrapped_before_valid: 65535 0 20000
 ffmpeg_pcmu_in_order: 65534 65535 0
 ffmpeg_pcmu_first_two_swapped: 65535 65534 0
@@ -173,6 +174,12 @@ ffmpeg_pcmu_last_two_swapped: 65534 0 65535
 20000 0 20000 0 1 0
 20001 1 20001 0 0 0
 40000 0 20001 0 0 0
+== out_of_sequence_in_range_before_valid
+1000 0 1000 0 1 0
+1002 0 1002 0 1 0
+5002 0 5002 0 1 0
+5003 1 5003 0 0 0
+9000 0 5003 0 0 0
 == wrapped_before_valid
 65535 0 65535 0 1 0
 0 0 0 0 1 0
@@ -202,12 +209,19 @@ The `ffmpeg_pcmu_*` series are the sequence numbers of the three PCMU packets in
   number, one cycle less for a packet behind `max_seq` from before a wrap. It
   starts one cycle up, so that a packet from before the first one received is
   not below zero.
+- Before the source is valid, the code keeps `cycles` at 0. The session gives
+  each packet the cycle of the packet before, moved as a valid source moves
+  it: to the next cycle where the packet is less than 3000 ahead and wrapped,
+  or neither ahead nor behind; to the cycle before where it is less than 100
+  behind and from before a wrap. The packets order as they would once the
+  source is valid.
 - Where `update_seq` takes a packet as the valid start of a new packet
   sequence and sets `cycles` back to 0, the session moves on to the cycle after
   the one it was in, so that the packets of the new sequence order after all
   the packets before it.
 - Before a source is valid, the sequence number after 65535 is 0. In the code,
   `seq == s->max_seq + 1` promotes `max_seq` to `int`, compares 0 with 65536,
-  and starts the count over. The series `wrapped_before_valid` shows it: the
-  code makes the source valid one packet later than the session does, so it
-  still takes 20000 where the session finds it out of the acceptable range.
+  and starts the count over. The series `wrapped_before_valid` shows it:
+  `probation` stays 1 on all three lines, so the code takes 20000 while the
+  source is still not valid, where the session, which 0 made valid, finds 20000
+  out of the acceptable range.

@@ -1,7 +1,7 @@
 # Series of RTP datagrams
 
-The seeds of the `rtp_session` fuzz target. Each file under `streams/` is one
-input of the target: the number of sources the session tracks, in one octet,
+The seeds of the `rtp_session` fuzz target, which the session unit tests also
+read. Each file under `streams/` is one input of the target: the number of sources the session tracks, in one octet,
 then datagrams, each after two octets that give its length in network byte
 order.
 

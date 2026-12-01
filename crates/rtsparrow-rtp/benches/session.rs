@@ -1,7 +1,7 @@
 //! Taking series of RTP packets into a new session, as a receiver does: the
 //! packets of one source in order, and of several sources taking turns. Each is
-//! measured per packet, and includes creating the session and its sources;
-//! over the long series, that is a small share.
+//! measured per packet. The session is created before the measurement; adding
+//! its sources is measured, and over the long series it is a small share.
 //!
 //! The short series are the unit tests' test data: the H.264 packets `FFmpeg`
 //! sent, and those taking turns with its PCMU packets. The long series are
@@ -32,19 +32,18 @@ const PCMU: [&[u8]; 3] = [
 /// Packets of each source in the series built here.
 const PACKETS_PER_SOURCE: u16 = 1024;
 
-/// The fixed header of a packet of payload type 96 from `ssrc`.
-fn header(ssrc: u32, sequence_number: u16) -> Vec<u8> {
-    let [sequence_high, sequence_low] = sequence_number.to_be_bytes();
-    let mut bytes = vec![0x80, 96, sequence_high, sequence_low, 0, 0, 0, 0];
-    bytes.extend_from_slice(&ssrc.to_be_bytes());
-    bytes
-}
-
-/// The headers of `sources` sources taking turns, each from sequence number 0
-/// on.
+/// The fixed headers of packets of payload type 96 from `sources` sources
+/// taking turns, each from sequence number 0 on.
 fn series_of(sources: u32) -> Vec<Vec<u8>> {
     (0..PACKETS_PER_SOURCE)
-        .flat_map(|sequence_number| (0..sources).map(move |ssrc| header(ssrc, sequence_number)))
+        .flat_map(|sequence_number| {
+            (0..sources).map(move |ssrc| {
+                let [sequence_high, sequence_low] = sequence_number.to_be_bytes();
+                let mut bytes = vec![0x80, 96, sequence_high, sequence_low, 0, 0, 0, 0];
+                bytes.extend_from_slice(&ssrc.to_be_bytes());
+                bytes
+            })
+        })
         .collect()
 }
 

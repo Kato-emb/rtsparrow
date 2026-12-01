@@ -65,9 +65,8 @@ impl Session {
     /// second packet in sequence. Until then, its packets are returned from the
     /// first, and their sequence numbers are not checked against a range; a
     /// packet out of sequence starts the count over. Once the source is valid,
-    /// a sequence number is valid if it
-    /// is less than 3000 ahead of the highest one received, or less than 100
-    /// behind it: the acceptable range. A packet behind is a duplicate or a
+    /// a sequence number is valid if it is less than 3000 ahead of the highest
+    /// one received, or less than 100 behind it: the acceptable range. A packet behind is a duplicate or a
     /// packet reordered; both are accepted, and duplicates are not detected.
     ///
     /// # Errors
@@ -78,10 +77,10 @@ impl Session {
     ///   session tracks as many sources as it may.
     /// - [`Rejected::InvalidSequenceNumber`]: the source is valid, and the
     ///   sequence number is out of the acceptable range. If the next packet of
-    ///   the source carries the next higher sequence number, it is taken as the
-    ///   valid start of a new packet sequence, after an extended dropout or a
-    ///   restart of the source: that packet is accepted, and the source is
-    ///   tracked from it.
+    ///   the source carries the next higher sequence number, and that is out of
+    ///   the acceptable range too, it is taken as the valid start of a new
+    ///   packet sequence, after an extended dropout or a restart of the source:
+    ///   that packet is accepted, and the source is tracked from it.
     pub fn handle_rtp<'a>(&mut self, bytes: &'a [u8]) -> Result<Received<'a>, Rejected> {
         let packet = Packet::decode(bytes).map_err(Rejected::InvalidHeader)?;
         let ssrc = packet.ssrc();
@@ -168,8 +167,8 @@ impl<'a> Received<'a> {
 ///
 /// Only comparisons and differences of the value mean anything. Its lower 16
 /// bits are the sequence number. A packet that comes late across a wrap of
-/// the sequence number counts in the cycle before. When the sender restarts
-/// its sequence numbers, the value moves on by at least one cycle.
+/// the sequence number counts in the cycle before. When a new packet sequence
+/// starts, the value moves into the next cycle.
 ///
 /// So its bits above the lower 16 are not the count of sequence number cycles
 /// of the extended highest sequence number received of a reception report
@@ -226,7 +225,7 @@ impl fmt::Display for Rejected {
             ),
             Self::SourceIdentifierTableFull { ssrc } => write!(
                 formatter,
-                "SSRC {:#010x} is new, and the source identifier table is full",
+                "new SSRC {:#010x} was rejected because the source identifier table is full",
                 ssrc.get()
             ),
             Self::InvalidSequenceNumber {
@@ -332,29 +331,32 @@ impl Source {
                 };
                 Outcome::Accepted(extended)
             }
-            (State::NotValid { .. }, _) => {
+            (State::NotValid { .. }, Observation::Ahead) => {
+                let extended = self.advance(sequence_number);
+                self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
+                Outcome::Accepted(extended)
+            }
+            (State::NotValid { .. }, Observation::Behind) => {
+                self.cycles = self.cycles_behind(sequence_number);
                 self.highest_sequence_number = sequence_number;
                 self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
                 Outcome::Accepted(extend(self.cycles, sequence_number))
+            }
+            (State::NotValid { .. }, Observation::OutOfRange | Observation::NewPacketSequence) => {
+                let extended = self.start_new_packet_sequence(sequence_number);
+                self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
+                Outcome::Accepted(extended)
             }
             (_, Observation::Next | Observation::Ahead) => {
                 Outcome::Accepted(self.advance(sequence_number))
             }
             (_, Observation::Behind) => {
-                let cycles = if sequence_number > self.highest_sequence_number {
-                    // `cycles` is never below one cycle, so this never
-                    // saturates.
-                    self.cycles.saturating_sub(SEQUENCE_NUMBER_CYCLE)
-                } else {
-                    self.cycles
-                };
-                Outcome::Accepted(extend(cycles, sequence_number))
+                Outcome::Accepted(extend(self.cycles_behind(sequence_number), sequence_number))
             }
             (_, Observation::NewPacketSequence) => {
-                self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
-                self.highest_sequence_number = sequence_number;
+                let extended = self.start_new_packet_sequence(sequence_number);
                 self.state = State::Valid;
-                Outcome::Accepted(extend(self.cycles, sequence_number))
+                Outcome::Accepted(extended)
             }
             (_, Observation::OutOfRange) => {
                 self.state = State::ValidAfterBadSequenceNumber {
@@ -365,10 +367,35 @@ impl Source {
         }
     }
 
+    /// The cycle of `sequence_number`, behind the highest one: the cycle before
+    /// where it is from before a wrap.
+    fn cycles_behind(&self, sequence_number: u16) -> u64 {
+        if sequence_number > self.highest_sequence_number {
+            // `cycles` is at least one cycle while the highest sequence number
+            // is less than `MAX_MISORDER`, so this never saturates: it starts
+            // there, and falls a cycle only here, leaving the highest sequence
+            // number at least `MAX_MISORDER` behind 0, from where only a wrap
+            // or a new packet sequence, which add a cycle, lead back.
+            self.cycles.saturating_sub(SEQUENCE_NUMBER_CYCLE)
+        } else {
+            self.cycles
+        }
+    }
+
+    /// Makes `sequence_number`, out of the acceptable range, the highest one,
+    /// in the next cycle, and returns its extended sequence number.
+    fn start_new_packet_sequence(&mut self, sequence_number: u16) -> ExtendedSequenceNumber {
+        self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
+        self.highest_sequence_number = sequence_number;
+        extend(self.cycles, sequence_number)
+    }
+
     /// Makes `sequence_number`, ahead of the highest one, the highest one,
     /// counting a cycle where it wrapped, and returns its extended sequence
     /// number.
     fn advance(&mut self, sequence_number: u16) -> ExtendedSequenceNumber {
+        // `classify` found `sequence_number` less than `MAX_DROPOUT` ahead of
+        // the highest one, so a smaller value means it wrapped.
         if sequence_number < self.highest_sequence_number {
             self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
         }
@@ -458,6 +485,13 @@ mod tests {
         A1Step::new(1002, 0, 1002, 0, 1, 0),
         A1Step::new(1003, 1, 1003, 0, 0, 0),
         A1Step::new(1004, 1, 1004, 0, 0, 0),
+    ];
+    const OUT_OF_SEQUENCE_IN_RANGE_BEFORE_VALID: [A1Step; 5] = [
+        A1Step::new(1000, 0, 1000, 0, 1, 0),
+        A1Step::new(1002, 0, 1002, 0, 1, 0),
+        A1Step::new(5002, 0, 5002, 0, 1, 0),
+        A1Step::new(5003, 1, 5003, 0, 0, 0),
+        A1Step::new(9000, 0, 5003, 0, 0, 0),
     ];
     const OUT_OF_RANGE_BEFORE_VALID: [A1Step; 4] = [
         A1Step::new(1000, 0, 1000, 0, 1, 0),
@@ -587,6 +621,12 @@ mod tests {
     /// cycle less for a packet behind `max_seq` from before it wrapped. It
     /// starts one cycle up; and where A.1 sets `cycles` back to 0 at a
     /// restart, it moves on to the cycle after the one it was in.
+    ///
+    /// Before the source is valid, where A.1 keeps `cycles` at 0, each packet
+    /// takes its cycle from the packet before: the next cycle where it is less
+    /// than 3000 ahead and wrapped, the cycle before where it is less than 100
+    /// behind from before a wrap, the next cycle where it is neither, and the
+    /// same cycle otherwise.
     #[expect(
         clippy::arithmetic_side_effects,
         reason = "the cycles of a few test packets are far from overflowing"
@@ -597,11 +637,28 @@ mod tests {
     ) -> Vec<Result<Received<'a>, Rejected>> {
         let mut offset = SEQUENCE_NUMBER_CYCLE;
         let mut cycles_before = 0;
+        let mut step_before: Option<&A1Step> = None;
         packets
             .iter()
             .zip(steps)
             .map(|(bytes, step)| {
                 let bytes = bytes.as_ref();
+                if let Some(before) = step_before.filter(|before| before.probation > 0) {
+                    let (from, to) = (before.sequence_number, step.sequence_number);
+                    let ahead = to.wrapping_sub(from);
+                    if ahead < 3000 {
+                        if to < from {
+                            offset += SEQUENCE_NUMBER_CYCLE;
+                        }
+                    } else if ahead.wrapping_neg() < 100 {
+                        if to > from {
+                            offset -= SEQUENCE_NUMBER_CYCLE;
+                        }
+                    } else {
+                        offset += SEQUENCE_NUMBER_CYCLE;
+                    }
+                }
+                step_before = Some(step);
                 if step.restart {
                     offset += cycles_before + SEQUENCE_NUMBER_CYCLE;
                 }
@@ -645,6 +702,7 @@ mod tests {
     #[test]
     fn a_packet_out_of_sequence_before_the_source_is_valid_starts_the_count_over() {
         assert_reads_as_a1(&OUT_OF_SEQUENCE_BEFORE_VALID);
+        assert_reads_as_a1(&OUT_OF_SEQUENCE_IN_RANGE_BEFORE_VALID);
     }
 
     #[test]
@@ -699,6 +757,77 @@ mod tests {
         }
     }
 
+    /// The number of sources and the datagrams of a series of the
+    /// `rtp_session` fuzz target; see tests/fixtures/session/README.md.
+    fn split_series(bytes: &[u8]) -> (usize, Vec<&[u8]>) {
+        let (&max_sources, mut rest) = bytes.split_first().unwrap();
+        let mut datagrams = vec![];
+        while let Some((&[high, low], after_length)) = rest.split_first_chunk::<2>() {
+            let (datagram, after) = after_length
+                .split_at_checked(usize::from(u16::from_be_bytes([high, low])))
+                .unwrap();
+            datagrams.push(datagram);
+            rest = after;
+        }
+        (usize::from(max_sources), datagrams)
+    }
+
+    #[test]
+    fn series_of_the_packets_ffmpeg_sent_are_tracked_by_source() {
+        // Framed from the packets FFmpeg sent; see
+        // tests/fixtures/session/README.md.
+        const SERIES: [&[u8]; 5] = [
+            include_bytes!("../tests/fixtures/session/streams/0000.bin"),
+            include_bytes!("../tests/fixtures/session/streams/0001.bin"),
+            include_bytes!("../tests/fixtures/session/streams/0002.bin"),
+            include_bytes!("../tests/fixtures/session/streams/0003.bin"),
+            include_bytes!("../tests/fixtures/session/streams/0004.bin"),
+        ];
+        let h264 = (0x1_03e8..=0x1_03f0).map(Ok);
+        let pcmu = vec![Ok(0x1_fffe), Ok(0x1_ffff), Ok(0x2_0000)];
+        let pcmu_rejected = vec![
+            Err(Rejected::SourceIdentifierTableFull {
+                ssrc: Ssrc::from(0x8765_4321),
+            });
+            3
+        ];
+        let taking_turns = |second: Vec<Result<u64, Rejected>>| -> Vec<Result<u64, Rejected>> {
+            let mut h264 = h264.clone();
+            let mut turns: Vec<_> = second
+                .into_iter()
+                .flat_map(|result| [h264.next().unwrap(), result])
+                .collect();
+            turns.extend(h264);
+            turns
+        };
+        let expected: [(usize, Vec<Result<u64, Rejected>>); 5] = [
+            (64, pcmu.clone()),
+            (64, h264.clone().collect()),
+            (64, vec![Ok(0x1_ffff), Ok(0x1_fffe), Ok(0x2_0000)]),
+            (64, taking_turns(pcmu)),
+            (1, taking_turns(pcmu_rejected)),
+        ];
+        for (bytes, (expected_max_sources, expected)) in SERIES.into_iter().zip(expected) {
+            let (max_sources, datagrams) = split_series(bytes);
+            let read = handle_all(
+                &mut Session::new(Config::new().with_max_sources(max_sources)),
+                &datagrams,
+            );
+            let expected_len = expected.len();
+            let expected: Vec<_> = datagrams
+                .iter()
+                .zip(&expected)
+                .map(|(datagram, result)| {
+                    result.clone().map(|extended| received(datagram, extended))
+                })
+                .collect();
+            assert_eq!(
+                (max_sources, datagrams.len(), read),
+                (expected_max_sources, expected_len, expected)
+            );
+        }
+    }
+
     #[test]
     fn a_sequence_number_that_wraps_before_the_source_is_valid_is_in_sequence() {
         let [first, second, third] =
@@ -717,24 +846,49 @@ mod tests {
     }
 
     #[test]
+    fn packets_before_the_source_is_valid_take_their_cycle_from_the_packet_before() {
+        let series = [[65535, 1, 2], [0, 65535, 0], [1000, 20000, 20001]].map(|sequence_numbers| {
+            sequence_numbers.map(|sequence_number| packet(SSRC, sequence_number))
+        });
+        let [ahead_across_the_wrap, behind_across_the_wrap, out_of_range] = &series;
+        let expected = [
+            (ahead_across_the_wrap, [0x1_ffff, 0x2_0001, 0x2_0002]),
+            (behind_across_the_wrap, [0x1_0000, 0x0_ffff, 0x1_0000]),
+            (out_of_range, [0x1_03e8, 0x2_4e20, 0x2_4e21]),
+        ]
+        .map(|(packets, extended)| {
+            let [first, second, third] = packets;
+            let [first_extended, second_extended, third_extended] = extended;
+            [
+                Ok(received(first, first_extended)),
+                Ok(received(second, second_extended)),
+                Ok(received(third, third_extended)),
+            ]
+        });
+        assert_eq!(
+            series
+                .each_ref()
+                .map(|packets| handle_all(&mut Session::new(Config::new()), packets)),
+            expected.map(Vec::from)
+        );
+    }
+
+    #[test]
     fn a_restart_orders_its_packets_after_every_packet_before_it() {
         let packets = [50000, 50001, 10000, 10001, 10002]
             .map(|sequence_number| packet(SSRC, sequence_number));
-        let extended: Vec<_> = handle_all(&mut Session::new(Config::new()), &packets)
-            .into_iter()
-            .map(|result| result.map(|received| received.extended_sequence_number().get()))
-            .collect();
+        let [first, second, _, fourth, fifth] = &packets;
         assert_eq!(
-            extended,
+            handle_all(&mut Session::new(Config::new()), &packets),
             [
-                Ok(0x1_c350),
-                Ok(0x1_c351),
+                Ok(received(first, 0x1_c350)),
+                Ok(received(second, 0x1_c351)),
                 Err(Rejected::InvalidSequenceNumber {
                     ssrc: Ssrc::from(SSRC),
                     sequence_number: 10000
                 }),
-                Ok(0x2_2711),
-                Ok(0x2_2712),
+                Ok(received(fourth, 0x2_2711)),
+                Ok(received(fifth, 0x2_2712)),
             ]
         );
     }
