@@ -175,7 +175,6 @@ impl<'a> Received<'a> {
 #[non_exhaustive]
 pub enum Validity {
     /// Not valid yet: the session waits for packets in sequence.
-    #[doc(alias = "probation")]
     NotValid,
     /// Valid.
     Valid,
