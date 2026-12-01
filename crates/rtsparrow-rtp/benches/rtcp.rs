@@ -1,6 +1,7 @@
 //! Reading compound RTCP packets as a receiver does: every packet of a
 //! compound packet; the sender info of a sender report; every reception report
-//! block; and every item of a source description.
+//! block; and every item of a source description. And writing a sender report
+//! and a receiver report of 31 report blocks.
 //!
 //! The inputs are the unit tests' test data: a sender report and a source
 //! description from `FFmpeg`, receiver reports from `aiortc` with 1, 0 and 31
@@ -57,11 +58,11 @@ fn read_sender_info(bytes: &[u8]) {
             continue;
         };
         black_box((
-            report.ssrc(),
-            report.ntp_timestamp(),
-            report.rtp_timestamp(),
-            report.sender_packet_count(),
-            report.sender_octet_count(),
+            report.ssrc,
+            report.ntp_timestamp,
+            report.rtp_timestamp,
+            report.sender_packet_count,
+            report.sender_octet_count,
         ));
     }
 }
@@ -70,8 +71,8 @@ fn read_sender_info(bytes: &[u8]) {
 fn read_report_blocks(bytes: &[u8]) {
     for packet in CompoundPacket::new(bytes).iter() {
         match packet {
-            Ok(Packet::SenderReport(report)) => read_blocks(report.report_blocks()),
-            Ok(Packet::ReceiverReport(report)) => read_blocks(report.report_blocks()),
+            Ok(Packet::SenderReport(report)) => read_blocks(&report.report_blocks),
+            Ok(Packet::ReceiverReport(report)) => read_blocks(&report.report_blocks),
             Ok(_) | Err(_) => {}
         }
     }
@@ -93,16 +94,16 @@ fn read_items(bytes: &[u8]) {
 }
 
 /// Reads every field of `blocks`.
-fn read_blocks<'a>(blocks: impl Iterator<Item = ReceptionReportBlock<'a>>) {
+fn read_blocks(blocks: &[ReceptionReportBlock]) {
     for block in blocks {
         black_box((
-            block.ssrc(),
-            block.fraction_lost(),
-            block.cumulative_number_of_packets_lost(),
-            block.extended_highest_sequence_number_received(),
-            block.interarrival_jitter(),
-            block.last_sr_timestamp(),
-            block.delay_since_last_sr(),
+            block.ssrc,
+            block.fraction_lost,
+            block.cumulative_number_of_packets_lost,
+            block.extended_highest_sequence_number_received,
+            block.interarrival_jitter,
+            block.last_sr_timestamp,
+            block.delay_since_last_sr,
         ));
     }
 }
@@ -128,5 +129,31 @@ fn main() {
         }
         group.finish();
     }
+
+    // The values to write are read from the same inputs, outside the
+    // measurement.
+    let [
+        (sender_report_name, sender_report),
+        _,
+        _,
+        (receiver_report_name, receiver_report),
+        ..,
+    ] = INPUTS;
+    let mut group = criterion.benchmark_group("encode");
+    let mut dst = [0_u8; 1500];
+    if let Ok((Packet::SenderReport(report), _)) = Packet::decode(sender_report) {
+        group.bench_function(BenchmarkId::from_parameter(sender_report_name), |bencher| {
+            bencher.iter(|| black_box(&report).encode(black_box(&mut dst)));
+        });
+    }
+    if let Ok((Packet::ReceiverReport(report), _)) = Packet::decode(receiver_report) {
+        group.bench_function(
+            BenchmarkId::from_parameter(receiver_report_name),
+            |bencher| {
+                bencher.iter(|| black_box(&report).encode(black_box(&mut dst)));
+            },
+        );
+    }
+    group.finish();
     criterion.final_summary();
 }
