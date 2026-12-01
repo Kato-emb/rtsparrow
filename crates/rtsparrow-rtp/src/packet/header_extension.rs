@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use crate::List;
+use super::List;
 
 /// The octets that start the header extension: "defined by profile" and the
 /// length.

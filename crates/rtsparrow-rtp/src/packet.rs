@@ -7,8 +7,6 @@ use core::fmt;
 
 use header_extension::HeaderExtension;
 
-use crate::List;
-
 /// The octets of the fixed header, before the CSRC list.
 const FIXED_HEADER_LEN: usize = 12;
 /// The octets of one CSRC identifier.
@@ -190,6 +188,19 @@ impl fmt::Debug for Packet<'_> {
             .field("header_extension", &self.header_extension())
             .field("payload_len", &self.payload().len())
             .finish()
+    }
+}
+
+/// The items a function yields, formatted as a list by `Debug`.
+struct List<F>(F);
+
+impl<F, I> fmt::Debug for List<F>
+where
+    F: Fn() -> I,
+    I: IntoIterator<Item: fmt::Debug>,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_list().entries((self.0)()).finish()
     }
 }
 
@@ -386,7 +397,6 @@ mod tests {
     extern crate alloc;
 
     use alloc::format;
-    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -963,50 +973,36 @@ mod tests {
         );
     }
 
-    /// The fields that `printed` does not contain.
-    fn missing_from<'a>(printed: &str, fields: &'a [String]) -> Vec<&'a str> {
-        fields
-            .iter()
-            .map(String::as_str)
-            .filter(|field| !printed.contains(field))
-            .collect()
-    }
-
     #[test]
-    fn debug_prints_the_header_fields_and_the_length_of_the_payload_not_its_bytes() {
-        let [_, bytes, ..] = H264;
-        let packet = Packet::decode(bytes).unwrap();
-        let printed = format!("{packet:?}");
-        let fields = [
-            format!("marker: {}", packet.marker()),
-            format!("payload_type: {:?}", packet.payload_type()),
-            format!("sequence_number: {}", packet.sequence_number()),
-            format!("timestamp: {:?}", packet.timestamp()),
-            format!("ssrc: {:?}", packet.ssrc()),
-            format!("payload_len: {}", packet.payload().len()),
-        ];
-        assert_eq!(missing_from(&printed, &fields), [""; 0], "{printed}");
-        // Why not search for the payload's bytes: any one of them may appear
-        // in another field. The bytes, printed, would be longer than the whole.
-        assert!(printed.len() < packet.payload().len(), "{printed}");
-    }
-
-    #[test]
-    fn debug_prints_the_csrc_identifiers_and_the_extension_elements() {
-        let [bytes, ..] = AIORTC;
-        let packet = Packet::decode(bytes).unwrap();
-        let printed = format!("{packet:?}");
-        let header_extension = packet.header_extension().unwrap();
-        let mut fields: Vec<String> = packet.csrc_list().map(|csrc| format!("{csrc:?}")).collect();
-        fields.push(format!("data_len: {}", header_extension.data().len()));
-        fields.extend(header_extension.elements().unwrap().iter().map(|element| {
-            let element = element.unwrap();
-            format!(
-                "Element {{ id: {}, data_len: {} }}",
-                element.id(),
-                element.data().len()
-            )
-        }));
-        assert_eq!(missing_from(&printed, &fields), [""; 0], "{printed}");
+    fn debug_prints_what_the_accessors_return_and_lengths_in_place_of_bytes() {
+        let [with_csrc_list_and_header_extension, ..] = AIORTC;
+        let element_past_the_end = packet(0x10, &[0xbe, 0xde, 0, 1, 0x1f, 1, 2, 3]);
+        let other_profile = packet(0x10, &[0x12, 0x34, 0, 1, 9, 9, 9, 9, 0xff]);
+        assert_eq!(
+            [
+                with_csrc_list_and_header_extension,
+                &element_past_the_end,
+                &other_profile,
+            ]
+            .map(|bytes| format!("{:?}", Packet::decode(bytes).unwrap())),
+            [
+                "Packet { marker: false, payload_type: PayloadType(96), sequence_number: 0, \
+                 timestamp: Timestamp(16909060), ssrc: Ssrc(168496141), \
+                 csrc_list: [Ssrc(16909060), Ssrc(4275878552)], \
+                 header_extension: Some(HeaderExtension { defined_by_profile: 0xbede, data_len: 24, \
+                 elements: Some(Elements { form: OneByte, appbits: None, elements: [\
+                 Ok(Element { id: 1, data_len: 1 }), Ok(Element { id: 14, data_len: 16 }), \
+                 Ok(Element { id: 7, data_len: 2 })] }) }), payload_len: 2 }",
+                "Packet { marker: false, payload_type: PayloadType(96), sequence_number: 4660, \
+                 timestamp: Timestamp(16909060), ssrc: Ssrc(168496141), csrc_list: [], \
+                 header_extension: Some(HeaderExtension { defined_by_profile: 0xbede, data_len: 4, \
+                 elements: Some(Elements { form: OneByte, appbits: None, elements: [\
+                 Err(ElementOverrun { id: 1, data_len: 16, remaining: 3 })] }) }), payload_len: 0 }",
+                "Packet { marker: false, payload_type: PayloadType(96), sequence_number: 4660, \
+                 timestamp: Timestamp(16909060), ssrc: Ssrc(168496141), csrc_list: [], \
+                 header_extension: Some(HeaderExtension { defined_by_profile: 0x1234, data_len: 4, \
+                 elements: None }), payload_len: 1 }",
+            ]
+        );
     }
 }
