@@ -18,6 +18,11 @@ const MAX_DROPOUT: u16 = 3000;
 const MAX_MISORDER: u16 = 100;
 /// One cycle of the 16-bit sequence number.
 const SEQUENCE_NUMBER_CYCLE: u64 = 1 << 16;
+/// The cycles of a source at its first packet, shifted left by 16 bits: far
+/// above 0, because packets before the source is valid can cross a wrap
+/// backward, each crossing a cycle down, with nothing moving the count back up
+/// in between.
+const FIRST_CYCLES: u64 = SEQUENCE_NUMBER_CYCLE << 32;
 /// The state of a source that is not valid after a packet that starts the
 /// count of packets in sequence, and counts as the first of them.
 const NOT_VALID_AFTER_ONE_IN_SEQUENCE: State = State::NotValid {
@@ -253,7 +258,7 @@ impl core::error::Error for Rejected {
 #[derive(Debug, Clone)]
 struct Source {
     /// The cycles of the sequence number counted so far, shifted left by 16
-    /// bits, from one cycle up.
+    /// bits, from [`FIRST_CYCLES`].
     cycles: u64,
     /// The highest sequence number received; before the source is valid, the
     /// last one.
@@ -307,7 +312,7 @@ impl Source {
     /// of that packet.
     fn new(sequence_number: u16) -> (Self, Outcome) {
         let source = Self {
-            cycles: SEQUENCE_NUMBER_CYCLE,
+            cycles: FIRST_CYCLES,
             highest_sequence_number: sequence_number,
             state: NOT_VALID_AFTER_ONE_IN_SEQUENCE,
         };
@@ -371,11 +376,10 @@ impl Source {
     /// where it is from before a wrap.
     fn cycles_behind(&self, sequence_number: u16) -> u64 {
         if sequence_number > self.highest_sequence_number {
-            // `cycles` is at least one cycle while the highest sequence number
-            // is less than `MAX_MISORDER`, so this never saturates: it starts
-            // there, and falls a cycle only here, leaving the highest sequence
-            // number at least `MAX_MISORDER` behind 0, from where only a wrap
-            // or a new packet sequence, which add a cycle, lead back.
+            // `cycles` falls a cycle only here, where a packet before the
+            // source is valid crosses a wrap backward. Should it reach 0,
+            // extended sequence numbers stop ordering those packets, and keep
+            // the sequence number in their lower 16 bits.
             self.cycles.saturating_sub(SEQUENCE_NUMBER_CYCLE)
         } else {
             self.cycles
@@ -592,6 +596,15 @@ mod tests {
         bytes
     }
 
+    /// The extended sequence number of `sequence_number` in the cycle `cycle`,
+    /// counted from that of the first packet of a source.
+    fn extended(cycle: i32, sequence_number: u16) -> u64 {
+        let cycles = FIRST_CYCLES
+            .checked_add_signed(i64::from(cycle).checked_mul(1 << 16).unwrap())
+            .unwrap();
+        cycles | u64::from(sequence_number)
+    }
+
     fn received(bytes: &[u8], extended_sequence_number: u64) -> Received<'_> {
         Received {
             packet: Packet::decode(bytes).unwrap(),
@@ -619,7 +632,7 @@ mod tests {
     ///
     /// The extended sequence number is `cycles` plus the sequence number, one
     /// cycle less for a packet behind `max_seq` from before it wrapped. It
-    /// starts one cycle up; and where A.1 sets `cycles` back to 0 at a
+    /// starts at `FIRST_CYCLES`; and where A.1 sets `cycles` back to 0 at a
     /// restart, it moves on to the cycle after the one it was in.
     ///
     /// Before the source is valid, where A.1 keeps `cycles` at 0, each packet
@@ -635,7 +648,7 @@ mod tests {
         packets: &'a [B],
         steps: &[A1Step],
     ) -> Vec<Result<Received<'a>, Rejected>> {
-        let mut offset = SEQUENCE_NUMBER_CYCLE;
+        let mut offset = FIRST_CYCLES;
         let mut cycles_before = 0;
         let mut step_before: Option<&A1Step> = None;
         packets
@@ -783,8 +796,12 @@ mod tests {
             include_bytes!("../tests/fixtures/session/streams/0003.bin"),
             include_bytes!("../tests/fixtures/session/streams/0004.bin"),
         ];
-        let h264 = (0x1_03e8..=0x1_03f0).map(Ok);
-        let pcmu = vec![Ok(0x1_fffe), Ok(0x1_ffff), Ok(0x2_0000)];
+        let h264 = (0x03e8..=0x03f0).map(|sequence_number| Ok(extended(0, sequence_number)));
+        let pcmu = vec![
+            Ok(extended(0, 0xfffe)),
+            Ok(extended(0, 0xffff)),
+            Ok(extended(1, 0x0000)),
+        ];
         let pcmu_rejected = vec![
             Err(Rejected::SourceIdentifierTableFull {
                 ssrc: Ssrc::from(0x8765_4321),
@@ -803,7 +820,14 @@ mod tests {
         let expected: [(usize, Vec<Result<u64, Rejected>>); 5] = [
             (64, pcmu.clone()),
             (64, h264.clone().collect()),
-            (64, vec![Ok(0x1_ffff), Ok(0x1_fffe), Ok(0x2_0000)]),
+            (
+                64,
+                vec![
+                    Ok(extended(0, 0xffff)),
+                    Ok(extended(0, 0xfffe)),
+                    Ok(extended(1, 0x0000)),
+                ],
+            ),
             (64, taking_turns(pcmu)),
             (1, taking_turns(pcmu_rejected)),
         ];
@@ -835,8 +859,8 @@ mod tests {
         assert_eq!(
             handle_all(&mut Session::new(Config::new()), &[&first, &second, &third]),
             [
-                Ok(received(&first, 0x1_ffff)),
-                Ok(received(&second, 0x2_0000)),
+                Ok(received(&first, extended(0, 0xffff))),
+                Ok(received(&second, extended(1, 0x0000))),
                 Err(Rejected::InvalidSequenceNumber {
                     ssrc: Ssrc::from(SSRC),
                     sequence_number: 20000
@@ -852,9 +876,30 @@ mod tests {
         });
         let [ahead_across_the_wrap, behind_across_the_wrap, out_of_range] = &series;
         let expected = [
-            (ahead_across_the_wrap, [0x1_ffff, 0x2_0001, 0x2_0002]),
-            (behind_across_the_wrap, [0x1_0000, 0x0_ffff, 0x1_0000]),
-            (out_of_range, [0x1_03e8, 0x2_4e20, 0x2_4e21]),
+            (
+                ahead_across_the_wrap,
+                [
+                    extended(0, 0xffff),
+                    extended(1, 0x0001),
+                    extended(1, 0x0002),
+                ],
+            ),
+            (
+                behind_across_the_wrap,
+                [
+                    extended(0, 0x0000),
+                    extended(-1, 0xffff),
+                    extended(0, 0x0000),
+                ],
+            ),
+            (
+                out_of_range,
+                [
+                    extended(0, 0x03e8),
+                    extended(1, 0x4e20),
+                    extended(1, 0x4e21),
+                ],
+            ),
         ]
         .map(|(packets, extended)| {
             let [first, second, third] = packets;
@@ -874,6 +919,36 @@ mod tests {
     }
 
     #[test]
+    fn each_crossing_back_over_the_wrap_before_the_source_is_valid_is_a_cycle_down() {
+        let mut sequence_numbers = vec![(0, 5), (-1, 65500)];
+        while let Some(next) = sequence_numbers
+            .last()
+            .and_then(|&(_, sequence_number): &(i32, u16)| sequence_number.checked_sub(98))
+        {
+            sequence_numbers.push((-1, next));
+        }
+        sequence_numbers.push((-2, 36_u16.wrapping_sub(50)));
+        let packets: Vec<_> = sequence_numbers
+            .iter()
+            .map(|&(_, sequence_number)| packet(SSRC, sequence_number))
+            .collect();
+        let expected: Vec<_> = packets
+            .iter()
+            .zip(&sequence_numbers)
+            .map(|(bytes, &(cycle, sequence_number))| {
+                Ok(received(bytes, extended(cycle, sequence_number)))
+            })
+            .collect();
+        assert_eq!(
+            (
+                sequence_numbers.last(),
+                handle_all(&mut Session::new(Config::new()), &packets)
+            ),
+            (Some(&(-2, 65522)), expected)
+        );
+    }
+
+    #[test]
     fn a_restart_orders_its_packets_after_every_packet_before_it() {
         let packets = [50000, 50001, 10000, 10001, 10002]
             .map(|sequence_number| packet(SSRC, sequence_number));
@@ -881,14 +956,14 @@ mod tests {
         assert_eq!(
             handle_all(&mut Session::new(Config::new()), &packets),
             [
-                Ok(received(first, 0x1_c350)),
-                Ok(received(second, 0x1_c351)),
+                Ok(received(first, extended(0, 0xc350))),
+                Ok(received(second, extended(0, 0xc351))),
                 Err(Rejected::InvalidSequenceNumber {
                     ssrc: Ssrc::from(SSRC),
                     sequence_number: 10000
                 }),
-                Ok(received(fourth, 0x2_2711)),
-                Ok(received(fifth, 0x2_2712)),
+                Ok(received(fourth, extended(1, 0x2711))),
+                Ok(received(fifth, extended(1, 0x2712))),
             ]
         );
     }
@@ -901,11 +976,11 @@ mod tests {
         assert_eq!(
             handle_all(&mut Session::new(Config::new()), &packets),
             [
-                Ok(received(first, 0x1_03e8)),
-                Ok(received(second, 0x1_1388)),
-                Ok(received(third, 0x1_03e9)),
-                Ok(received(fourth, 0x1_1389)),
-                Ok(received(fifth, 0x1_03ea)),
+                Ok(received(first, extended(0, 0x03e8))),
+                Ok(received(second, extended(0, 0x1388))),
+                Ok(received(third, extended(0, 0x03e9))),
+                Ok(received(fourth, extended(0, 0x1389))),
+                Ok(received(fifth, extended(0, 0x03ea))),
             ]
         );
     }
@@ -928,13 +1003,13 @@ mod tests {
                 &packets
             ),
             [
-                Ok(received(first, 0x1_03e8)),
-                Ok(received(second, 0x1_1388)),
+                Ok(received(first, extended(0, 0x03e8))),
+                Ok(received(second, extended(0, 0x1388))),
                 Err(Rejected::SourceIdentifierTableFull {
                     ssrc: Ssrc::from(3)
                 }),
-                Ok(received(fourth, 0x1_03e9)),
-                Ok(received(fifth, 0x1_1389)),
+                Ok(received(fourth, extended(0, 0x03e9))),
+                Ok(received(fifth, extended(0, 0x1389))),
                 Err(Rejected::SourceIdentifierTableFull {
                     ssrc: Ssrc::from(3)
                 }),
@@ -962,11 +1037,11 @@ mod tests {
                 &[first.as_slice(), &[0x80], &second]
             ),
             [
-                Ok(received(&first, 0x1_03e8)),
+                Ok(received(&first, extended(0, 0x03e8))),
                 Err(Rejected::InvalidHeader(
                     packet::Error::FixedHeaderTruncated { length: 1 }
                 )),
-                Ok(received(&second, 0x1_03e9)),
+                Ok(received(&second, extended(0, 0x03e9))),
             ]
         );
     }
@@ -977,7 +1052,7 @@ mod tests {
         let mut expected: Vec<_> = packets
             .iter()
             .take(64)
-            .map(|bytes| Ok(received(bytes, 0x1_03e8)))
+            .map(|bytes| Ok(received(bytes, extended(0, 0x03e8))))
             .collect();
         expected.push(Err(Rejected::SourceIdentifierTableFull {
             ssrc: Ssrc::from(64),

@@ -207,8 +207,8 @@ The `ffmpeg_pcmu_*` series are the sequence numbers of the three PCMU packets in
   returned as any other, not discarded.
 - The extended sequence number of a packet is `cycles` plus its sequence
   number, one cycle less for a packet behind `max_seq` from before a wrap. It
-  starts one cycle up, so that a packet from before the first one received is
-  not below zero.
+  starts far above 0, so that packets from before the first one received, a
+  cycle down each time one crosses a wrap backward, stay above 0.
 - Before the source is valid, the code keeps `cycles` at 0. The session gives
   each packet the cycle of the packet before, moved as a valid source moves
   it: to the next cycle where the packet is less than 3000 ahead and wrapped,
