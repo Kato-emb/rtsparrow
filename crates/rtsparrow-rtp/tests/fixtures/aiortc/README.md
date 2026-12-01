@@ -215,3 +215,63 @@ tcpdump read it as:
 ```
 rr 168496141 sdes 68 168496141 bye 16 168496141
 ```
+
+## Sender and receiver reports: `0005` and `0006`
+
+`0005.bin` and `0006.bin` were written later, on 2026-12-01, with the same
+aiortc, from values that the unit tests build in the same way: a sender report
+with 3 report blocks, of cumulative numbers of packets lost -1, -8388608 and
+8388607, and a receiver report with 31 report blocks. The unit tests check that
+`encode` of those values gives these octets. aiortc writes neither
+profile-specific extensions nor packets of a type it has no type for; Pion
+wrote those, in `../pion/rtcp/`. Pion wrote these two values as the same octets
+(`../pion/rtcp/0004.bin` and `0005.bin`).
+
+`python aiortc_reports.py rtcp` writes the files and prints what aiortc reads
+back from each:
+
+```python
+"""Write a sender report and a receiver report of 31 report blocks with aiortc, one
+packet a file, to <dir>/0005.bin and 0006.bin, read each back, and print what it reads."""
+import json, pathlib, sys
+from aiortc import rtp
+
+out = pathlib.Path(sys.argv[1])
+
+def block(ssrc, fraction_lost, packets_lost, highest_sequence, jitter, lsr, dlsr):
+    return rtp.RtcpReceiverInfo(ssrc=ssrc, fraction_lost=fraction_lost, packets_lost=packets_lost,
+                                highest_sequence=highest_sequence, jitter=jitter, lsr=lsr, dlsr=dlsr)
+
+sender_info = rtp.RtcpSenderInfo(ntp_timestamp=0xEEB80DA001234567, rtp_timestamp=0x80000001,
+                                 packet_count=0xFFFFFFFF, octet_count=0x01020304)
+packets = [
+    rtp.RtcpSrPacket(ssrc=0x12345678, sender_info=sender_info, reports=[
+        block(0x0A0B0C0D, 128, -1, 0x00030005, 42, 0x0DA00123, 0x00028000),
+        block(0x87654321, 0, -8388608, 0, 0xFFFFFFFF, 0, 0),
+        block(0x11111111, 255, 8388607, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0xFFFFFFFF)]),
+    rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[
+        block(0x02000000 + i, 8 * i, 1000 * i - 15000, 0x00050000 + i, i, i << 16, i) for i in range(31)]),
+]
+
+def describe(packet):
+    info = {"type": type(packet).__name__, "ssrc": f"0x{packet.ssrc:08x}",
+            "reports": [[f"0x{r.ssrc:08x}", r.fraction_lost, r.packets_lost, f"0x{r.highest_sequence:08x}",
+                         r.jitter, f"0x{r.lsr:08x}", f"0x{r.dlsr:08x}"] for r in packet.reports]}
+    if isinstance(packet, rtp.RtcpSrPacket):
+        s = packet.sender_info
+        info["sender_info"] = [f"0x{s.ntp_timestamp:016x}", f"0x{s.rtp_timestamp:08x}", s.packet_count, s.octet_count]
+    return info
+
+for index, packet in enumerate(packets, start=5):
+    data = bytes(packet)
+    (out / f"{index:04}.bin").write_bytes(data)
+    print(json.dumps({"file": f"{index:04}.bin", "length": len(data),
+                      "packets": [describe(p) for p in rtp.RtcpPacket.parse(data)]}))
+```
+
+What aiortc read, in the form of the table above:
+
+```
+{"file": "0005.bin", "length": 100, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "reports": [["0x0a0b0c0d", 128, -1, "0x00030005", 42, "0x0da00123", "0x00028000"], ["0x87654321", 0, -8388608, "0x00000000", 4294967295, "0x00000000", "0x00000000"], ["0x11111111", 255, 8388607, "0xffffffff", 0, "0xffffffff", "0xffffffff"]], "sender_info": ["0xeeb80da001234567", "0x80000001", 4294967295, 16909060]}]}
+{"file": "0006.bin", "length": 752, "packets": [{"type": "RtcpRrPacket", "ssrc": "0x0a0b0c0d", "reports": [["0x02000000", 0, -15000, "0x00050000", 0, "0x00000000", "0x00000000"], ["0x02000001", 8, -14000, "0x00050001", 1, "0x00010000", "0x00000001"], ["0x02000002", 16, -13000, "0x00050002", 2, "0x00020000", "0x00000002"], ["0x02000003", 24, -12000, "0x00050003", 3, "0x00030000", "0x00000003"], ["0x02000004", 32, -11000, "0x00050004", 4, "0x00040000", "0x00000004"], ["0x02000005", 40, -10000, "0x00050005", 5, "0x00050000", "0x00000005"], ["0x02000006", 48, -9000, "0x00050006", 6, "0x00060000", "0x00000006"], ["0x02000007", 56, -8000, "0x00050007", 7, "0x00070000", "0x00000007"], ["0x02000008", 64, -7000, "0x00050008", 8, "0x00080000", "0x00000008"], ["0x02000009", 72, -6000, "0x00050009", 9, "0x00090000", "0x00000009"], ["0x0200000a", 80, -5000, "0x0005000a", 10, "0x000a0000", "0x0000000a"], ["0x0200000b", 88, -4000, "0x0005000b", 11, "0x000b0000", "0x0000000b"], ["0x0200000c", 96, -3000, "0x0005000c", 12, "0x000c0000", "0x0000000c"], ["0x0200000d", 104, -2000, "0x0005000d", 13, "0x000d0000", "0x0000000d"], ["0x0200000e", 112, -1000, "0x0005000e", 14, "0x000e0000", "0x0000000e"], ["0x0200000f", 120, 0, "0x0005000f", 15, "0x000f0000", "0x0000000f"], ["0x02000010", 128, 1000, "0x00050010", 16, "0x00100000", "0x00000010"], ["0x02000011", 136, 2000, "0x00050011", 17, "0x00110000", "0x00000011"], ["0x02000012", 144, 3000, "0x00050012", 18, "0x00120000", "0x00000012"], ["0x02000013", 152, 4000, "0x00050013", 19, "0x00130000", "0x00000013"], ["0x02000014", 160, 5000, "0x00050014", 20, "0x00140000", "0x00000014"], ["0x02000015", 168, 6000, "0x00050015", 21, "0x00150000", "0x00000015"], ["0x02000016", 176, 7000, "0x00050016", 22, "0x00160000", "0x00000016"], ["0x02000017", 184, 8000, "0x00050017", 23, "0x00170000", "0x00000017"], ["0x02000018", 192, 9000, "0x00050018", 24, "0x00180000", "0x00000018"], ["0x02000019", 200, 10000, "0x00050019", 25, "0x00190000", "0x00000019"], ["0x0200001a", 208, 11000, "0x0005001a", 26, "0x001a0000", "0x0000001a"], ["0x0200001b", 216, 12000, "0x0005001b", 27, "0x001b0000", "0x0000001b"], ["0x0200001c", 224, 13000, "0x0005001c", 28, "0x001c0000", "0x0000001c"], ["0x0200001d", 232, 14000, "0x0005001d", 29, "0x001d0000", "0x0000001d"], ["0x0200001e", 240, 15000, "0x0005001e", 30, "0x001e0000", "0x0000001e"]]}]}
+```
