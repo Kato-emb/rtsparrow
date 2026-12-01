@@ -1,5 +1,5 @@
-//! Reading an RTP packet as a receiver does: parsing alone; parsing and the
-//! fields an RTP session reads; parsing and every accessor; and comparing and
+//! Reading an RTP packet as a receiver does: decoding alone; decoding and the
+//! fields an RTP session reads; decoding and every accessor; and comparing and
 //! hashing two packets read from equal bytes.
 //!
 //! The inputs are the unit tests' test data: an H.264 fragmentation unit of
@@ -42,26 +42,26 @@ fn read_session_fields(packet: &Packet<'_>) {
 fn main() {
     let mut criterion = Criterion::default().configure_from_args();
 
-    let mut group = criterion.benchmark_group("parse");
+    let mut group = criterion.benchmark_group("decode");
     for (name, input) in INPUTS {
         group.bench_with_input(
             BenchmarkId::from_parameter(name),
             input,
             |bencher, input| {
-                bencher.iter(|| black_box(Packet::parse(black_box(input))));
+                bencher.iter(|| black_box(Packet::decode(black_box(input))));
             },
         );
     }
     group.finish();
 
-    let mut group = criterion.benchmark_group("parse_and_session_fields");
+    let mut group = criterion.benchmark_group("decode_and_session_fields");
     for (name, input) in INPUTS {
         group.bench_with_input(
             BenchmarkId::from_parameter(name),
             input,
             |bencher, input| {
                 bencher.iter(|| {
-                    let Ok(packet) = Packet::parse(black_box(input)) else {
+                    let Ok(packet) = Packet::decode(black_box(input)) else {
                         return;
                     };
                     read_session_fields(&packet);
@@ -71,14 +71,14 @@ fn main() {
     }
     group.finish();
 
-    let mut group = criterion.benchmark_group("parse_and_every_accessor");
+    let mut group = criterion.benchmark_group("decode_and_every_accessor");
     for (name, input) in INPUTS {
         group.bench_with_input(
             BenchmarkId::from_parameter(name),
             input,
             |bencher, input| {
                 bencher.iter(|| {
-                    let Ok(packet) = Packet::parse(black_box(input)) else {
+                    let Ok(packet) = Packet::decode(black_box(input)) else {
                         return;
                     };
                     read_session_fields(&packet);
@@ -112,10 +112,10 @@ fn main() {
     let mut group = criterion.benchmark_group("eq_and_hash");
     let hasher = RandomState::new();
     for (name, input) in INPUTS {
-        // Why not parse `input` twice: a receiver compares packets read from
+        // Why not decode `input` twice: a receiver compares packets read from
         // different datagrams, not one buffer with itself.
         let copy = input.to_vec();
-        let (Ok(packet), Ok(other)) = (Packet::parse(input), Packet::parse(&copy)) else {
+        let (Ok(packet), Ok(other)) = (Packet::decode(input), Packet::decode(&copy)) else {
             continue;
         };
         group.bench_function(BenchmarkId::from_parameter(name), |bencher| {

@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+use crate::List;
+
 /// The octets that start the header extension: "defined by profile" and the
 /// length.
 const EXTENSION_HEADER_LEN: usize = 4;
@@ -20,7 +22,7 @@ const ONE_BYTE_TERMINATOR: u8 = 15;
 /// profile defines.
 ///
 /// header extension, RFC 3550 §5.3.1
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeaderExtension<'a> {
     defined_by_profile: u16,
     data: &'a [u8],
@@ -85,11 +87,25 @@ impl<'a> HeaderExtension<'a> {
     }
 }
 
+impl fmt::Debug for HeaderExtension<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HeaderExtension")
+            .field(
+                "defined_by_profile",
+                &format_args!("{:#06x}", self.defined_by_profile()),
+            )
+            .field("data_len", &self.data().len())
+            .field("elements", &self.elements())
+            .finish()
+    }
+}
+
 /// The extension elements of a header extension, in one of the two forms of
 /// RFC 8285.
 ///
 /// extension elements, RFC 8285 §4.1.2
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Elements<'a> {
     form: Form,
     appbits: Option<u8>,
@@ -138,10 +154,21 @@ impl<'a> Elements<'a> {
     }
 }
 
+impl fmt::Debug for Elements<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Elements")
+            .field("form", &self.form())
+            .field("appbits", &self.appbits())
+            .field("elements", &List(|| self.iter()))
+            .finish()
+    }
+}
+
 /// One item of the header extension: a local identifier and its data.
 ///
 /// extension element, RFC 8285 §4.1.2
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Element<'a> {
     id: u8,
     data: &'a [u8],
@@ -159,6 +186,16 @@ impl<'a> Element<'a> {
     /// headers.
     pub fn data(&self) -> &'a [u8] {
         self.data
+    }
+}
+
+impl fmt::Debug for Element<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Element")
+            .field("id", &self.id())
+            .field("data_len", &self.data().len())
+            .finish()
     }
 }
 

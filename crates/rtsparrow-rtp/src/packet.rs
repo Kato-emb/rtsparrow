@@ -7,6 +7,8 @@ use core::fmt;
 
 use header_extension::HeaderExtension;
 
+use crate::List;
+
 /// The octets of the fixed header, before the CSRC list.
 const FIXED_HEADER_LEN: usize = 12;
 /// The octets of one CSRC identifier.
@@ -19,7 +21,7 @@ const VERSION: u8 = 2;
 ///
 /// RTP packet, RFC 3550 §5.1
 #[doc(alias = "RTP packet")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Packet<'a> {
     bytes: &'a [u8],
     fixed_header: &'a [u8; FIXED_HEADER_LEN],
@@ -50,7 +52,7 @@ impl<'a> Packet<'a> {
     ///   data of the header extension runs past the end.
     /// - [`Error::PaddingLength`]: the padding bit is set, and the last octet,
     ///   the padding length, is zero or exceeds the octets after the header.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
         let (fixed_header, rest) =
             bytes
                 .split_first_chunk::<FIXED_HEADER_LEN>()
@@ -172,6 +174,22 @@ impl<'a> Packet<'a> {
     /// The bytes the packet was read from, whole.
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+}
+
+impl fmt::Debug for Packet<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Packet")
+            .field("marker", &self.marker())
+            .field("payload_type", &self.payload_type())
+            .field("sequence_number", &self.sequence_number())
+            .field("timestamp", &self.timestamp())
+            .field("ssrc", &self.ssrc())
+            .field("csrc_list", &List(|| self.csrc_list()))
+            .field("header_extension", &self.header_extension())
+            .field("payload_len", &self.payload().len())
+            .finish()
     }
 }
 
@@ -367,6 +385,8 @@ impl core::error::Error for Error {}
 mod tests {
     extern crate alloc;
 
+    use alloc::format;
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -511,7 +531,7 @@ mod tests {
     fn assert_reads_as_tcpdump(packets: &[&[u8]], tcpdump: &[TcpdumpLine]) {
         let read: Vec<_> = packets
             .iter()
-            .map(|bytes| Fields::of(&Packet::parse(bytes).unwrap()))
+            .map(|bytes| Fields::of(&Packet::decode(bytes).unwrap()))
             .collect();
         let expected: Vec<_> = packets
             .iter()
@@ -639,7 +659,7 @@ mod tests {
     fn csrc_lists_header_extensions_and_padding_leave_the_payload_ffmpeg_reads() {
         let read: Vec<_> = RTPDEC_PACKETS
             .iter()
-            .map(|bytes| Fields::of(&Packet::parse(bytes).unwrap()))
+            .map(|bytes| Fields::of(&Packet::decode(bytes).unwrap()))
             .collect();
         let csrc_lists = [
             vec![Ssrc(1), Ssrc(2)],
@@ -681,7 +701,7 @@ mod tests {
         let read: Vec<_> = AIORTC
             .iter()
             .map(|bytes| {
-                let packet = Packet::parse(bytes).unwrap();
+                let packet = Packet::decode(bytes).unwrap();
                 let header_extension = packet.header_extension().unwrap();
                 AiortcRead {
                     csrc_list: packet.csrc_list().collect(),
@@ -783,7 +803,7 @@ mod tests {
         let read: Vec<_> = AIORTC
             .iter()
             .map(|bytes| {
-                let packet = Packet::parse(bytes).unwrap();
+                let packet = Packet::decode(bytes).unwrap();
                 (packet.csrc_list().len(), packet.csrc_list().count())
             })
             .collect();
@@ -796,8 +816,11 @@ mod tests {
         let [with, ..] = AIORTC;
         assert_eq!(
             [
-                Packet::parse(without).unwrap().header_extension().is_some(),
-                Packet::parse(with).unwrap().header_extension().is_some(),
+                Packet::decode(without)
+                    .unwrap()
+                    .header_extension()
+                    .is_some(),
+                Packet::decode(with).unwrap().header_extension().is_some(),
             ],
             [false, true]
         );
@@ -806,14 +829,14 @@ mod tests {
     #[test]
     fn a_packet_keeps_the_bytes_it_was_read_from() {
         let [bytes, ..] = H264;
-        assert_eq!(Packet::parse(bytes).unwrap().as_bytes(), bytes);
+        assert_eq!(Packet::decode(bytes).unwrap().as_bytes(), bytes);
     }
 
     #[test]
     fn a_packet_without_payload_is_accepted() {
         let bytes = packet(0, &[]);
         assert_eq!(
-            Fields::of(&Packet::parse(&bytes).unwrap()),
+            Fields::of(&Packet::decode(&bytes).unwrap()),
             fields_of_built_packet(vec![], &[])
         );
     }
@@ -825,7 +848,7 @@ mod tests {
             .collect();
         let read: Vec<_> = packets
             .iter()
-            .map(|bytes| Fields::of(&Packet::parse(bytes).unwrap()))
+            .map(|bytes| Fields::of(&Packet::decode(bytes).unwrap()))
             .collect();
         let expected: Vec<_> = (0..=0x7f_u8)
             .map(|payload_type| Fields {
@@ -841,7 +864,7 @@ mod tests {
     fn padding_may_take_the_whole_payload() {
         let bytes = packet(0x20, &[0, 0, 3]);
         assert_eq!(
-            Fields::of(&Packet::parse(&bytes).unwrap()),
+            Fields::of(&Packet::decode(&bytes).unwrap()),
             fields_of_built_packet(vec![], &[])
         );
     }
@@ -850,7 +873,10 @@ mod tests {
     fn bytes_shorter_than_the_fixed_header_are_refused() {
         let bytes = packet(0, &[]);
         assert_eq!(
-            [Packet::parse(&[]), Packet::parse(bytes.get(..11).unwrap()),],
+            [
+                Packet::decode(&[]),
+                Packet::decode(bytes.get(..11).unwrap()),
+            ],
             [
                 Err(Error::FixedHeaderTruncated { length: 0 }),
                 Err(Error::FixedHeaderTruncated { length: 11 }),
@@ -862,7 +888,7 @@ mod tests {
     fn a_version_other_than_2_is_refused() {
         let read: Vec<_> = [0x00, 0x40, 0xc0]
             .into_iter()
-            .map(|first_octet| Packet::parse(&packet_with(first_octet, 96, &[])).err())
+            .map(|first_octet| Packet::decode(&packet_with(first_octet, 96, &[])).err())
             .collect();
         assert_eq!(
             read,
@@ -874,7 +900,7 @@ mod tests {
     fn a_csrc_list_past_the_end_is_refused() {
         let bytes = packet(0x02, &[0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(
-            Packet::parse(&bytes),
+            Packet::decode(&bytes),
             Err(Error::CsrcListOverrun {
                 csrc_count: 2,
                 remaining: 7
@@ -887,7 +913,10 @@ mod tests {
         let without_length = packet(0x10, &[0xbe, 0xde, 0]);
         let with_length = packet(0x10, &[0xbe, 0xde, 0, 2, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(
-            [Packet::parse(&without_length), Packet::parse(&with_length),],
+            [
+                Packet::decode(&without_length),
+                Packet::decode(&with_length),
+            ],
             [
                 Err(Error::HeaderExtensionTruncated { remaining: 3 }),
                 Err(Error::HeaderExtensionOverrun {
@@ -905,9 +934,9 @@ mod tests {
         let in_the_header = packet(0x20, &[]);
         assert_eq!(
             [
-                Packet::parse(&zero),
-                Packet::parse(&past_the_payload),
-                Packet::parse(&in_the_header),
+                Packet::decode(&zero),
+                Packet::decode(&past_the_payload),
+                Packet::decode(&in_the_header),
             ],
             [
                 Err(Error::PaddingLength {
@@ -932,5 +961,52 @@ mod tests {
             [PayloadType::try_from(127), PayloadType::try_from(128)],
             [Ok(PayloadType(127)), Err(PayloadTypeOutOfRange(128))]
         );
+    }
+
+    /// The fields that `printed` does not contain.
+    fn missing_from<'a>(printed: &str, fields: &'a [String]) -> Vec<&'a str> {
+        fields
+            .iter()
+            .map(String::as_str)
+            .filter(|field| !printed.contains(field))
+            .collect()
+    }
+
+    #[test]
+    fn debug_prints_the_header_fields_and_the_length_of_the_payload_not_its_bytes() {
+        let [_, bytes, ..] = H264;
+        let packet = Packet::decode(bytes).unwrap();
+        let printed = format!("{packet:?}");
+        let fields = [
+            format!("marker: {}", packet.marker()),
+            format!("payload_type: {:?}", packet.payload_type()),
+            format!("sequence_number: {}", packet.sequence_number()),
+            format!("timestamp: {:?}", packet.timestamp()),
+            format!("ssrc: {:?}", packet.ssrc()),
+            format!("payload_len: {}", packet.payload().len()),
+        ];
+        assert_eq!(missing_from(&printed, &fields), [""; 0], "{printed}");
+        // Why not search for the payload's bytes: any one of them may appear
+        // in another field. The bytes, printed, would be longer than the whole.
+        assert!(printed.len() < packet.payload().len(), "{printed}");
+    }
+
+    #[test]
+    fn debug_prints_the_csrc_identifiers_and_the_extension_elements() {
+        let [bytes, ..] = AIORTC;
+        let packet = Packet::decode(bytes).unwrap();
+        let printed = format!("{packet:?}");
+        let header_extension = packet.header_extension().unwrap();
+        let mut fields: Vec<String> = packet.csrc_list().map(|csrc| format!("{csrc:?}")).collect();
+        fields.push(format!("data_len: {}", header_extension.data().len()));
+        fields.extend(header_extension.elements().unwrap().iter().map(|element| {
+            let element = element.unwrap();
+            format!(
+                "Element {{ id: {}, data_len: {} }}",
+                element.id(),
+                element.data().len()
+            )
+        }));
+        assert_eq!(missing_from(&printed, &fields), [""; 0], "{printed}");
     }
 }

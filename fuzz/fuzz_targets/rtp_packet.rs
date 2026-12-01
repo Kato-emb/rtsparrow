@@ -1,4 +1,4 @@
-//! Properties of [`Packet::parse`] that RFC 3550 §5.1 and §5.3.1, and RFC 8285
+//! Properties of [`Packet::decode`] that RFC 3550 §5.1 and §5.3.1, and RFC 8285
 //! §4, state for any input.
 //!
 //! The input is one datagram, so a captured RTP packet is a seed as it is. Of
@@ -30,7 +30,7 @@ use rtsparrow_rtp::packet::Packet;
 use rtsparrow_rtp::packet::header_extension::Form;
 
 fuzz_target!(|bytes: &[u8]| {
-    let packet = match Packet::parse(bytes) {
+    let packet = match Packet::decode(bytes) {
         Ok(packet) => packet,
         Err(error) => {
             black_box(error.to_string());
