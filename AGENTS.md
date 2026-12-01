@@ -10,7 +10,7 @@ catch is left to them.
 
 # General
 
-* Prefer clarity to speed. The only exception is code that runs once per packet — RTP and RTCP parsing, `handle_rtp`, the framing decoder — and only when a benchmark in `benches/` shows the gain. Record why the obvious version was not taken in a `//` comment, and put the before-and-after measurements and how they were taken in the PR description.
+* Prefer clarity to speed. The only exception is code that runs once per packet — RTP and RTCP parsing, `handle_rtp_packet`, the framing decoder — and only when a benchmark in `benches/` shows the gain. Record why the obvious version was not taken in a `//` comment, and put the before-and-after measurements and how they were taken in the PR description.
 * Relax a lint at the narrowest site that needs it, and call it out in the PR description. Never copy the workspace lint table into a crate to change one lint.
 * Do not write what `core` or `alloc` already provides.
 * Do not create a new file to add functionality; a new logical component may take a new module.
@@ -43,7 +43,7 @@ catch is left to them.
 * `Debug` of a type that holds a credential does not print it.
 * A field whose value range the specification leaves open or reserves — an RTP payload type, an RTCP packet type, an RTSP method or status code, a NAL unit type — is a newtype over the integer or string, with the known values as associated constants: an enum breaks every `match` when a revision adds a value. A closed set this crate itself defines is an enum.
 * An integer newtype is read with `get` and implements the conversion trait: `From` when every value is valid, `TryFrom` when only some are. Add `const fn new` only when it must be built in a const context, with the same check as `TryFrom`.
-* A value type that can fail to build only on an out-of-range value returns its own error struct holding that value, as `TryFromIntError` does. Parsing returns one `Error` enum per module, read with its path (`rtcp::Error`).
+* A value type that can fail to build only on an out-of-range value returns its own error struct. The struct holds the value that was given, unless only one value is out of range and the name of the struct states it (`ClockRateZero`). Parsing returns one `Error` enum per module, read with its path (`rtcp::Error`).
 * Every error type implements `core::error::Error`. Its `Display` text starts in lowercase, names the field and the value found, and has no trailing punctuation. It does not repeat the text of the error that `source` returns.
 
 # State machines
