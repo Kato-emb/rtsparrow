@@ -80,7 +80,7 @@ restarted a valid source.
 
 ```
 consecutive: 1000 1001 1002 1003 1004
-inconsecutive_in_probation: 1000 1002 1003 1004
+out_of_sequence_before_valid: 1000 1002 1003 1004
 reordered: 1000 1001 1003 1002 1004
 duplicated: 1000 1001 1002 1002 1001 1003
 wrapped: 65533 65534 65535 0 1
@@ -91,7 +91,7 @@ max_misorder: 1000 1001 902 901
 restarted: 1000 1001 20000 20001 20002 1002
 restarted_after_a_packet_in_range: 1000 1001 20000 1002 20001 20002
 first_sequence_number_zero: 0 1 2
-wrapped_in_probation: 65535 0 1
+wrapped_before_valid: 65535 0 1
 ffmpeg_pcmu_in_order: 65534 65535 0
 ffmpeg_pcmu_first_two_swapped: 65535 65534 0
 ffmpeg_pcmu_last_two_swapped: 65534 0 65535
@@ -104,7 +104,7 @@ ffmpeg_pcmu_last_two_swapped: 65534 0 65535
 1002 1 1002 0 0 0
 1003 1 1003 0 0 0
 1004 1 1004 0 0 0
-== inconsecutive_in_probation
+== out_of_sequence_before_valid
 1000 0 1000 0 1 0
 1002 0 1002 0 1 0
 1003 1 1003 0 0 0
@@ -167,7 +167,7 @@ ffmpeg_pcmu_last_two_swapped: 65534 0 65535
 0 0 0 0 1 0
 1 1 1 0 0 0
 2 1 2 0 0 0
-== wrapped_in_probation
+== wrapped_before_valid
 65535 0 65535 0 1 0
 0 0 0 0 1 0
 1 1 1 0 0 0
@@ -190,16 +190,17 @@ The `ffmpeg_pcmu_*` series are the sequence numbers of the three PCMU packets in
 
 ## How the session differs, on purpose
 
-- A packet for which `update_seq` returns 0 in probation is returned, marked as
-  in probation, not discarded.
+- A packet for which `update_seq` returns 0 while `probation` stays above 0 is
+  returned, marked as not valid, not discarded.
 - The extended sequence number of a packet is `cycles` plus its sequence
   number, one cycle less for a packet behind `max_seq` from before a wrap. It
   starts one cycle up, so that a packet from before the first one received is
   not below zero.
-- Where `update_seq` restarts a valid source and sets `cycles` back to 0, the
-  session moves on to the cycle after the one it was in, so that the packets
-  after the restart order after all the packets before it.
-- In probation, the sequence number after 65535 is 0. In the code, `seq ==
-  s->max_seq + 1` promotes `max_seq` to `int`, compares 0 with 65536, and
-  starts the count over. The series `wrapped_in_probation` shows it: the code
-  makes the source valid one packet later than the session does.
+- Where `update_seq` takes a packet as the valid start of a new packet
+  sequence and sets `cycles` back to 0, the session moves on to the cycle after
+  the one it was in, so that the packets of the new sequence order after all
+  the packets before it.
+- Before a source is valid, the sequence number after 65535 is 0. In the code,
+  `seq == s->max_seq + 1` promotes `max_seq` to `int`, compares 0 with 65536,
+  and starts the count over. The series `wrapped_before_valid` shows it: the
+  code makes the source valid one packet later than the session does.
