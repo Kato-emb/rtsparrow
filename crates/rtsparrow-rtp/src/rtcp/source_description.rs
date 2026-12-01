@@ -178,9 +178,9 @@ impl<'a> Chunk<'a> {
         }
     }
 
-    /// The octets of the SSRC or CSRC and the items, without the null octets
-    /// that end the list of items.
-    fn items_len(&self) -> usize {
+    /// The octets of the chunk before the null octets that end its list of
+    /// items: the SSRC or CSRC, and the items.
+    fn len_before_terminator(&self) -> usize {
         self.items.iter().fold(SSRC_LEN, |len, item| {
             len.saturating_add(ITEM_TYPE_LEN)
                 .saturating_add(item.text.encoded_len())
@@ -189,13 +189,13 @@ impl<'a> Chunk<'a> {
 
     /// The octets the chunk takes when it is encoded.
     fn encoded_len(&self) -> usize {
-        let items_len = self.items_len();
-        items_len.saturating_add(end_of_list_len(items_len))
+        let len_before_terminator = self.len_before_terminator();
+        len_before_terminator.saturating_add(end_of_list_len(len_before_terminator))
     }
 
     /// The octets of the chunk, its text unchecked.
     fn octets(&self) -> impl Iterator<Item = u8> + '_ {
-        let nulls = end_of_list_len(self.items_len());
+        let nulls = end_of_list_len(self.len_before_terminator());
         self.ssrc
             .get()
             .to_be_bytes()
@@ -209,11 +209,11 @@ impl<'a> Chunk<'a> {
     }
 }
 
-/// The null octets that end a list of items after `items_len` octets of a
-/// chunk: at least one, and more up to the next 32-bit boundary, so four when
-/// the items end on one.
-fn end_of_list_len(items_len: usize) -> usize {
-    WORD_LEN.saturating_sub(items_len % WORD_LEN)
+/// The null octets that end a list of items after `len_before_terminator`
+/// octets of a chunk: at least one, and more up to the next 32-bit boundary,
+/// so four when the items end on one.
+fn end_of_list_len(len_before_terminator: usize) -> usize {
+    WORD_LEN.saturating_sub(len_before_terminator % WORD_LEN)
 }
 
 /// One piece of information about a source, such as its canonical name.
