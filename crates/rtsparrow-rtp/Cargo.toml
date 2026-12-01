@@ -22,3 +22,7 @@ harness = false
 [[bench]]
 name = "rtcp"
 harness = false
+
+[[bench]]
+name = "session"
+harness = false
