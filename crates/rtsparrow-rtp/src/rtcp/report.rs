@@ -4,10 +4,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::RangeInclusive;
 
-use super::{
-    COMMON_HEADER_LEN, EncodeError, Error, MAX_COUNT, NtpTimestamp, PacketType, WORD_LEN,
-    encode_packet,
-};
+use super::header::{self, Header, MAX_COUNT, WORD_LEN};
+use super::{EncodeError, Error, NtpTimestamp, PacketType};
 use crate::packet::{Ssrc, Timestamp};
 
 /// The octets of the SSRC of the sender of a report.
@@ -58,7 +56,7 @@ pub struct SenderReport<'a> {
 }
 
 impl<'a> SenderReport<'a> {
-    /// Reads the contents of a sender report: the octets after its header,
+    /// Reads the contents of a sender report: the octets after its RTCP header,
     /// without padding.
     pub(super) fn decode(reception_report_count: u8, contents: &'a [u8]) -> Result<Self, Error> {
         let truncated = Error::SenderReportTruncated {
@@ -83,7 +81,7 @@ impl<'a> SenderReport<'a> {
         })
     }
 
-    /// The octets the report takes when it is encoded, its header included.
+    /// The octets the report takes when it is encoded, its RTCP header included.
     ///
     /// It is the length the encoding would have even when
     /// [`SenderReport::encode`] refuses the report.
@@ -95,10 +93,10 @@ impl<'a> SenderReport<'a> {
         )
     }
 
-    /// Writes the report, its header first, to the start of `dst`, and
+    /// Writes the report, its RTCP header first, to the start of `dst`, and
     /// returns the octets written.
     ///
-    /// The header has version 2, the padding bit clear, and the number of
+    /// The RTCP header has version 2, the padding bit clear, and the number of
     /// report blocks as its reception report count.
     ///
     /// # Errors
@@ -181,7 +179,7 @@ pub struct ReceiverReport<'a> {
 }
 
 impl<'a> ReceiverReport<'a> {
-    /// Reads the contents of a receiver report: the octets after its header,
+    /// Reads the contents of a receiver report: the octets after its RTCP header,
     /// without padding.
     pub(super) fn decode(reception_report_count: u8, contents: &'a [u8]) -> Result<Self, Error> {
         let truncated = Error::ReceiverReportTruncated {
@@ -198,7 +196,7 @@ impl<'a> ReceiverReport<'a> {
         })
     }
 
-    /// The octets the report takes when it is encoded, its header included.
+    /// The octets the report takes when it is encoded, its RTCP header included.
     ///
     /// It is the length the encoding would have even when
     /// [`ReceiverReport::encode`] refuses the report.
@@ -210,10 +208,10 @@ impl<'a> ReceiverReport<'a> {
         )
     }
 
-    /// Writes the report, its header first, to the start of `dst`, and
+    /// Writes the report, its RTCP header first, to the start of `dst`, and
     /// returns the octets written.
     ///
-    /// The header has version 2, the padding bit clear, and the number of
+    /// The RTCP header has version 2, the padding bit clear, and the number of
     /// report blocks as its reception report count.
     ///
     /// # Errors
@@ -359,14 +357,14 @@ fn report_encoded_len(
     report_blocks: &[ReceptionReportBlock],
     profile_specific_extensions: &[u8],
 ) -> usize {
-    COMMON_HEADER_LEN
+    header::LEN
         .saturating_add(head_len)
         .saturating_add(report_blocks.len().saturating_mul(REPORT_BLOCK_LEN))
         .saturating_add(profile_specific_extensions.len())
 }
 
 /// Writes a report whose SSRC, and sender info if any, are the `head_len`
-/// octets of `head`, after checking the values its header and fields cannot
+/// octets of `head`, after checking the values its RTCP header and fields cannot
 /// carry.
 fn encode_report(
     dst: &mut [u8],
@@ -396,10 +394,13 @@ fn encode_report(
     let contents = head
         .chain(report_blocks.iter().flat_map(ReceptionReportBlock::octets))
         .chain(profile_specific_extensions.iter().copied());
-    encode_packet(
-        dst,
+    let header = Header {
         packet_type,
-        reception_report_count,
+        count: reception_report_count,
+    };
+    header::encode(
+        dst,
+        header,
         report_encoded_len(head_len, report_blocks, profile_specific_extensions),
         contents,
     )

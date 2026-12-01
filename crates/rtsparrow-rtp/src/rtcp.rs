@@ -2,6 +2,7 @@
 
 mod application_defined;
 mod goodbye;
+mod header;
 mod report;
 mod source_description;
 
@@ -12,16 +13,9 @@ pub use goodbye::Goodbye;
 pub use report::{ReceiverReport, ReceptionReportBlock, SenderReport};
 pub use source_description::{Item, ItemType, SourceDescription};
 
-use crate::packet::Ssrc;
+use header::Header;
 
-/// The octets of the header every RTCP packet starts with.
-const COMMON_HEADER_LEN: usize = 4;
-/// The octets in one unit of the length field.
-const WORD_LEN: usize = 4;
-/// The only version this crate reads and writes.
-const VERSION: u8 = 2;
-/// The largest value of the 5 bits after the padding bit.
-const MAX_COUNT: u8 = 31;
+use crate::packet::Ssrc;
 
 /// RTCP packets sent together in one datagram, read one after another.
 ///
@@ -124,71 +118,21 @@ impl<'a> Packet<'a> {
     /// The items of a source description are checked as
     /// [`SourceDescription::items`] reads them.
     pub fn decode(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
-        let (&header, after_header) =
-            bytes
-                .split_first_chunk::<COMMON_HEADER_LEN>()
-                .ok_or(Error::HeaderTruncated {
-                    remaining: bytes.len(),
-                })?;
-        let [first_octet, packet_type, length_high, length_low] = header;
-        let version = first_octet >> 6;
-        if version != VERSION {
-            return Err(Error::UnsupportedVersion { version });
-        }
-        let has_padding = first_octet & 0x20 != 0;
-        let count = first_octet & 0x1f;
-
-        // The length field is the length of the packet in 32-bit words minus
-        // one: the words after the four octets of the header.
-        let length = u16::from_be_bytes([length_high, length_low]);
-        let (contents, after) = usize::from(length)
-            .checked_mul(WORD_LEN)
-            .and_then(|len| after_header.split_at_checked(len))
-            .ok_or(Error::PacketOverrun {
-                length,
-                remaining: after_header.len(),
-            })?;
-        let unpadded = if has_padding {
-            // Empty contents come of a length of 0, so the last octet of the
-            // packet is then the 0 of its length field: reading 0 here, the
-            // padding length is refused as it would be there.
-            let padding_length = contents.last().copied().unwrap_or_default();
-            let invalid = Error::PaddingLength {
-                padding_length,
-                available: contents.len(),
-            };
-            // Why not refuse a padding length that is not a multiple of four,
-            // as RFC 3550 §6.4.1 has it ("it will be a multiple of four"):
-            // webrtc-rs pads the reason for leaving of a goodbye, and Pion
-            // the data of an application-defined packet, with 1 to 3 octets
-            // of it.
-            if padding_length == 0 {
-                return Err(invalid);
-            }
-            contents
-                .len()
-                .checked_sub(usize::from(padding_length))
-                .and_then(|len| contents.get(..len))
-                .ok_or(invalid)?
-        } else {
-            contents
-        };
-
-        let packet_type = PacketType(packet_type);
+        let (Header { packet_type, count }, contents, after) = header::decode(bytes)?;
         let packet = match Kind::of(packet_type) {
-            Kind::SenderReport => Self::SenderReport(SenderReport::decode(count, unpadded)?),
-            Kind::ReceiverReport => Self::ReceiverReport(ReceiverReport::decode(count, unpadded)?),
+            Kind::SenderReport => Self::SenderReport(SenderReport::decode(count, contents)?),
+            Kind::ReceiverReport => Self::ReceiverReport(ReceiverReport::decode(count, contents)?),
             Kind::SourceDescription => {
-                Self::SourceDescription(SourceDescription::new(count, unpadded))
+                Self::SourceDescription(SourceDescription::new(count, contents))
             }
-            Kind::Goodbye => Self::Goodbye(Goodbye::parse(count, unpadded)?),
+            Kind::Goodbye => Self::Goodbye(Goodbye::parse(count, contents)?),
             Kind::ApplicationDefined => {
-                Self::ApplicationDefined(ApplicationDefined::parse(count, unpadded)?)
+                Self::ApplicationDefined(ApplicationDefined::parse(count, contents)?)
             }
             Kind::Unknown => Self::Unknown(Unknown {
                 packet_type,
                 count,
-                contents: unpadded,
+                contents,
             }),
         };
         Ok((packet, after))
@@ -217,47 +161,6 @@ impl Kind {
             _ => Self::Unknown,
         }
     }
-}
-
-/// Writes the common header of a packet of `encoded_len` octets, then
-/// `contents`, to the start of `dst`, and returns `encoded_len`.
-///
-/// `count` is at most 31, and `encoded_len` is the four octets of the header
-/// and the octets `contents` yields, a multiple of four: the caller has
-/// checked both.
-fn encode_packet(
-    dst: &mut [u8],
-    packet_type: PacketType,
-    count: u8,
-    encoded_len: usize,
-    contents: impl Iterator<Item = u8>,
-) -> Result<usize, EncodeError> {
-    // The length field is the length of the packet in 32-bit words minus
-    // one, so a packet of `encoded_len` octets has `encoded_len / 4 - 1`.
-    let length = (encoded_len / WORD_LEN)
-        .checked_sub(1)
-        .and_then(|length| u16::try_from(length).ok())
-        .ok_or(EncodeError::PacketTooLong {
-            length: encoded_len,
-        })?;
-    let available = dst.len();
-    let packet = dst
-        .get_mut(..encoded_len)
-        .ok_or(EncodeError::BufferTooSmall {
-            required: encoded_len,
-            available,
-        })?;
-    let [length_high, length_low] = length.to_be_bytes();
-    let header = [
-        VERSION << 6 | count,
-        packet_type.get(),
-        length_high,
-        length_low,
-    ];
-    for (slot, octet) in packet.iter_mut().zip(header.into_iter().chain(contents)) {
-        *slot = octet;
-    }
-    Ok(encoded_len)
 }
 
 /// The type of an RTCP packet, which tells how to read the rest of it.
@@ -305,7 +208,7 @@ impl From<u8> for PacketType {
 /// is not a multiple of four, which [`Unknown::encode`] refuses.
 #[expect(
     clippy::exhaustive_structs,
-    reason = "RFC 3550 §6.1 fixes the common header the fields hold, and callers build one with a struct literal"
+    reason = "RFC 3550 §6.1 fixes the RTCP header the fields hold, and callers build one with a struct literal"
 )]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Unknown<'a> {
@@ -315,24 +218,24 @@ pub struct Unknown<'a> {
     /// The 5 bits after the padding bit, whose meaning the packet type gives;
     /// only 0 to 31 encodes.
     pub count: u8,
-    /// The octets after the common header, without padding. Only a multiple
+    /// The octets after the RTCP header, without padding. Only a multiple
     /// of four octets encodes.
     pub contents: &'a [u8],
 }
 
 impl Unknown<'_> {
-    /// The octets the packet takes when it is encoded, its header included.
+    /// The octets the packet takes when it is encoded, its RTCP header included.
     ///
     /// It is the length the encoding would have even when
     /// [`Unknown::encode`] refuses the packet.
     pub fn encoded_len(&self) -> usize {
-        COMMON_HEADER_LEN.saturating_add(self.contents.len())
+        header::LEN.saturating_add(self.contents.len())
     }
 
-    /// Writes the packet, its header first, to the start of `dst`, and
+    /// Writes the packet, its RTCP header first, to the start of `dst`, and
     /// returns the octets written.
     ///
-    /// The header has version 2 and the padding bit clear.
+    /// The RTCP header has version 2 and the padding bit clear.
     ///
     /// # Errors
     ///
@@ -351,18 +254,21 @@ impl Unknown<'_> {
                 packet_type: self.packet_type,
             });
         }
-        if self.count > MAX_COUNT {
+        if self.count > header::MAX_COUNT {
             return Err(EncodeError::CountOutOfRange { count: self.count });
         }
-        if self.contents.len() % WORD_LEN != 0 {
+        if self.contents.len() % header::WORD_LEN != 0 {
             return Err(EncodeError::ContentsMisaligned {
                 length: self.contents.len(),
             });
         }
-        encode_packet(
+        let header = Header {
+            packet_type: self.packet_type,
+            count: self.count,
+        };
+        header::encode(
             dst,
-            self.packet_type,
-            self.count,
+            header,
             self.encoded_len(),
             self.contents.iter().copied(),
         )
@@ -436,7 +342,7 @@ pub enum EncodeError {
     /// The packet is longer than its 16-bit length field can give.
     #[non_exhaustive]
     PacketTooLong {
-        /// The octets of the packet, its header included.
+        /// The octets of the packet, its RTCP header included.
         length: usize,
     },
 }
@@ -1531,12 +1437,6 @@ mod tests {
         let followed_by = |rest: &[u8]| [empty_receiver_report.as_slice(), rest].concat();
         let first = Ok(receiver_report(1, vec![], &[]));
         let cases = [
-            followed_by(&[0x80, 201, 0]),
-            followed_by(&[0x40, 201, 0, 0]),
-            followed_by(&[0x80, 204, 0, 2, 0, 0, 0, 1]),
-            followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 0]),
-            followed_by(&[0xa0, 204, 0, 1, 0, 0, 0, 5]),
-            followed_by(&[0xa0, 204, 0, 0]),
             followed_by(&[
                 0x80, 200, 0, 5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5,
             ]),
@@ -1550,24 +1450,6 @@ mod tests {
         ];
         let read: Vec<_> = cases.iter().map(|bytes| read(bytes)).collect();
         let errors = [
-            Error::HeaderTruncated { remaining: 3 },
-            Error::UnsupportedVersion { version: 1 },
-            Error::PacketOverrun {
-                length: 2,
-                remaining: 4,
-            },
-            Error::PaddingLength {
-                padding_length: 0,
-                available: 4,
-            },
-            Error::PaddingLength {
-                padding_length: 5,
-                available: 4,
-            },
-            Error::PaddingLength {
-                padding_length: 0,
-                available: 0,
-            },
             Error::SenderReportTruncated {
                 reception_report_count: 0,
                 available: 20,
