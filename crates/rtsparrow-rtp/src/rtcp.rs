@@ -377,14 +377,20 @@ impl<'a> Text<'a> {
 
     /// Checks the text against what its 8-bit length and RFC 3550 §6.5 allow.
     fn check(self) -> Result<(), EncodeError> {
+        self.check_len()?;
+        self.to_str().map_err(|error| EncodeError::TextNotUtf8 {
+            valid_up_to: error.valid_up_to(),
+        })?;
+        Ok(())
+    }
+
+    /// Checks the text against what its 8-bit length allows.
+    fn check_len(self) -> Result<(), EncodeError> {
         if self.0.len() > usize::from(u8::MAX) {
             return Err(EncodeError::TextTooLong {
                 length: self.0.len(),
             });
         }
-        self.to_str().map_err(|error| EncodeError::TextNotUtf8 {
-            valid_up_to: error.valid_up_to(),
-        })?;
         Ok(())
     }
 
@@ -503,11 +509,12 @@ mod tests {
     ];
     // Written by Pion from the values of `values_written`; see
     // tests/fixtures/pion/README.md.
-    const PION_VALUES_WRITTEN: [&[u8]; 4] = [
+    const PION_VALUES_WRITTEN: [&[u8]; 5] = [
         include_bytes!("../tests/fixtures/pion/rtcp/0011.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0012.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0013.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0014.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0015.bin"),
     ];
 
     fn read(bytes: &[u8]) -> Vec<Result<Packet<'_>, Error>> {
@@ -709,9 +716,9 @@ mod tests {
     }
 
     /// The packets Pion wrote into `PION_VALUES_WRITTEN`, built from values
-    /// without reading anything: source descriptions, goodbyes, and a
-    /// receiver report with profile-specific extensions.
-    fn values_written() -> [Vec<Packet<'static>>; 4] {
+    /// without reading anything: source descriptions, goodbyes, a receiver
+    /// report with profile-specific extensions, and private extensions.
+    fn values_written() -> [Vec<Packet<'static>>; 5] {
         let thirty_one_chunks = (0_u32..)
             .take(31)
             .map(|index| {
@@ -720,6 +727,7 @@ mod tests {
             })
             .collect();
         let thirty_one_sources = (0..31).map(|index| 0x0400_0000 | index).collect();
+        let long_prefix = [&[0x80][..], &[b'p'; 128], b"value"].concat().leak();
         [
             vec![source_description(vec![
                 chunk(1, &[]),
@@ -762,6 +770,14 @@ mod tests {
                     0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb,
                 ],
             )],
+            vec![source_description(vec![chunk(
+                8,
+                &[
+                    (8, long_prefix),
+                    (8, b"\x00"),
+                    (8, "\x03abcvalue ü".as_bytes()),
+                ],
+            )])],
         ]
     }
 
@@ -942,7 +958,7 @@ mod tests {
             .map(|bytes| encode(&packets(bytes)).unwrap())
             .collect();
         let found: Vec<_> = written.iter().map(|bytes| bytes.to_vec()).collect();
-        assert_eq!((encoded.len(), encoded), (22, found));
+        assert_eq!((encoded.len(), encoded), (23, found));
     }
 
     #[test]
@@ -1170,6 +1186,40 @@ mod tests {
         assert_eq!(
             (encoded.len(), encoded.first_chunk::<4>()),
             (0x1_0000 * 4, Some(&[0x9f, 205, 0xff, 0xff]))
+        );
+    }
+
+    #[test]
+    fn a_private_extension_encodes_only_with_its_prefix_within_its_text_and_both_strings_utf8() {
+        let private_extension = |text| source_description(vec![chunk(1, &[(8, text)])]);
+        let cases: [&[u8]; 5] = [
+            b"",
+            &[3, b'a'],
+            &[1, 0xff, b'v'],
+            &[1, b'p', b'v', 0xff],
+            &[0x80, 0xff],
+        ];
+        let encoded: Vec<_> = cases
+            .map(private_extension)
+            .iter()
+            .map(|packet| encode(core::slice::from_ref(packet)).err())
+            .collect();
+        assert_eq!(
+            encoded,
+            [
+                EncodeError::PrefixLengthMissing,
+                EncodeError::PrefixOverrun {
+                    prefix_length: 3,
+                    remaining: 1,
+                },
+                EncodeError::TextNotUtf8 { valid_up_to: 1 },
+                EncodeError::TextNotUtf8 { valid_up_to: 3 },
+                EncodeError::PrefixOverrun {
+                    prefix_length: 0x80,
+                    remaining: 1,
+                },
+            ]
+            .map(Some)
         );
     }
 

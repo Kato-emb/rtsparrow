@@ -15,6 +15,9 @@ const MIN_CHUNK_LEN: usize = SSRC_LEN + WORD_LEN;
 const ITEM_TYPE_LEN: usize = 1;
 /// The item type that ends the list of items of a chunk.
 const END_OF_LIST: u8 = 0;
+/// The octet of the prefix length that starts the text of a private
+/// extension.
+const PREFIX_LENGTH_LEN: usize = 1;
 
 /// Descriptions of one or more sources: for each, a list of items such as its
 /// canonical name.
@@ -80,7 +83,12 @@ impl<'a> SourceDescription<'a> {
     /// - [`EncodeError::ItemTypeZero`]: an item has the item type of zero.
     /// - [`EncodeError::TextTooLong`]: the text of an item is longer than 255
     ///   octets.
-    /// - [`EncodeError::TextNotUtf8`]: the text of an item is not UTF-8.
+    /// - [`EncodeError::TextNotUtf8`]: the text of an item is not UTF-8;
+    ///   for a private extension, its prefix string or its value string.
+    /// - [`EncodeError::PrefixLengthMissing`]: a private extension has an
+    ///   empty text, without its prefix length.
+    /// - [`EncodeError::PrefixOverrun`]: the prefix string of a private
+    ///   extension runs past the end of its text.
     /// - [`EncodeError::PacketTooLong`]: the source description is too long
     ///   for the length field.
     /// - [`EncodeError::BufferTooSmall`]: `dst` is shorter than
@@ -94,7 +102,7 @@ impl<'a> SourceDescription<'a> {
                 if item.item_type.get() == END_OF_LIST {
                     return Err(EncodeError::ItemTypeZero { ssrc: chunk.ssrc });
                 }
-                item.text.check()?;
+                item.check()?;
             }
         }
         let header = Header {
@@ -231,7 +239,43 @@ pub struct Item<'a> {
     #[doc(alias = "type")]
     pub item_type: ItemType,
     /// The text; at most 255 octets of UTF-8 encode.
+    ///
+    /// The text of a private extension ([`ItemType::PRIV`], RFC 3550 §6.5.8)
+    /// holds, in this order, the prefix length octet, the prefix string and
+    /// the value string: [`Text::to_str`] of it includes the prefix length.
+    /// It encodes when the prefix string fits in the text and both strings
+    /// are UTF-8, whatever the prefix length octet holds.
     pub text: Text<'a>,
+}
+
+impl Item<'_> {
+    /// Checks the text against what RFC 3550 §6.5 allows and, for a private
+    /// extension, §6.5.8.
+    fn check(&self) -> Result<(), EncodeError> {
+        if self.item_type != ItemType::PRIV {
+            return self.text.check();
+        }
+        self.text.check_len()?;
+        let (&prefix_length, after_length) = self
+            .text
+            .as_bytes()
+            .split_first()
+            .ok_or(EncodeError::PrefixLengthMissing)?;
+        let (prefix_string, value_string) = after_length
+            .split_at_checked(usize::from(prefix_length))
+            .ok_or(EncodeError::PrefixOverrun {
+                prefix_length,
+                remaining: after_length.len(),
+            })?;
+        let mut start = PREFIX_LENGTH_LEN;
+        for string in [prefix_string, value_string] {
+            core::str::from_utf8(string).map_err(|error| EncodeError::TextNotUtf8 {
+                valid_up_to: start.saturating_add(error.valid_up_to()),
+            })?;
+            start = start.saturating_add(string.len());
+        }
+        Ok(())
+    }
 }
 
 /// The type of an SDES item, which tells what its text holds.

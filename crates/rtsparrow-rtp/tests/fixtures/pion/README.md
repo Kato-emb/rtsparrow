@@ -11,8 +11,9 @@ independent of this repository, and read back by it.
   `ApplicationDefined.Marshal` wrote it.
 - `rtcp/0004.bin` to `0007.bin`: sender and receiver reports, written later
   the same day; see [Sender and receiver reports](#sender-and-receiver-reports).
-- `rtcp/0008.bin` to `0014.bin`: source descriptions, goodbyes and a receiver
-  report with profile-specific extensions, written later the same day; see
+- `rtcp/0008.bin` to `0015.bin`: source descriptions, goodbyes, a receiver
+  report with profile-specific extensions and private extensions, written
+  later the same day (`0015.bin` on 2026-12-02); see
   [Source descriptions and goodbyes](#source-descriptions-and-goodbyes).
 
 Pion pads data whose length is not a multiple of four with the padding of the
@@ -274,7 +275,7 @@ sequence number received:
 
 ## Source descriptions and goodbyes
 
-`rtcp/0008.bin` to `0014.bin` hold one series of packets each, as
+`rtcp/0008.bin` to `0015.bin` hold one series of packets each, as
 `rtcp.Marshal` wrote them from values. Pion ends the list of items of a chunk,
 and pads a reason for leaving, with null octets up to the next 32-bit boundary,
 as RFC 3550 §6.5 and §6.6 have it.
@@ -288,6 +289,7 @@ as RFC 3550 §6.5 and §6.6 have it.
 | `0012` | source description of 31 chunks |
 | `0013` | 7 goodbyes: no source and no reason; reasons of 1 to 4 octets; a reason of UTF-8 beyond ASCII; 31 sources and a reason of 255 octets |
 | `0014` | receiver report with 1 report block, of cumulative number of packets lost -2, and 12 octets of profile-specific extensions |
+| `0015` | source description of 1 chunk of 3 private extensions (RFC 3550 §6.5.8): a prefix length of 128 with its prefix string and a value string; a prefix length of 0 and no value string; a prefix of 3 octets and a value string of UTF-8 beyond ASCII |
 
 The unit tests check that `encode` of the same values gives these octets, that
 they read as those values, and that the packets of `../webrtc-rs/rtcp/` read
@@ -297,6 +299,11 @@ from RFC 3550: the last octet that ends a chunk (`02` where Pion writes `00`),
 and the padding bit of the goodbye, which webrtc-rs sets to pad the reason
 with one octet of padding where Pion writes a null octet. `0010` is the same
 octets as `../webrtc-rs/rtcp/0002.bin`.
+
+Pion takes the text of a private extension as it is, so the program writes
+the prefix length octet, the prefix string and the value string into it.
+`0015.bin` was added the day after the others, by the same program with the
+last series added; it wrote `0008.bin` to `0014.bin` again as the same octets.
 
 Pion writes no reason for leaving when the reason is empty, so no packet here
 has an empty reason; see `../encode/README.md`.
@@ -384,6 +391,12 @@ func main() {
 			{SSRC: 0x12345678, FractionLost: 64, TotalLost: 0xfffffe, LastSequenceNumber: 0x00010203, Jitter: 99,
 				LastSenderReport: 0x0da00123, Delay: 0x00010000},
 		}, ProfileExtensions: []byte{0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb}}},
+		// Private extensions: a prefix of 128 octets, an empty prefix and
+		// value, and a value of UTF-8 beyond ASCII.
+		{&rtcp.SourceDescription{Chunks: []rtcp.SourceDescriptionChunk{
+			chunk(8, item(rtcp.SDESPrivate, "\x80"+strings.Repeat("p", 128)+"value"),
+				item(rtcp.SDESPrivate, "\x00"), item(rtcp.SDESPrivate, "\x03abcvalue ü")),
+		}}},
 	}
 	for index, packets := range files {
 		data, err := rtcp.Marshal(packets)
@@ -543,4 +556,10 @@ as in [Sender and receiver reports](#sender-and-receiver-reports):
 0014.bin (44 octets):
  RR ssrc 0x0a0b0c0d blocks 1 extensions e0e1e2e3e4e5e6e7e8e9eaeb
   block ssrc 0x12345678 fraction 64 lost 16777214 highest 0x00010203 jitter 99 lsr 0x0da00123 dlsr 0x00010000
+0015.bin (164 octets):
+ SDES chunks 1
+  chunk 0x00000008 items 3
+   item 8 len 134 "\x80ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppvalue"
+   item 8 len 1 "\x00"
+   item 8 len 12 "\x03abcvalue ü"
 ```

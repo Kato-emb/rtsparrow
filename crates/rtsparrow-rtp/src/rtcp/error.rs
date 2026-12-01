@@ -85,11 +85,27 @@ pub enum EncodeError {
         /// The octets of the text found.
         length: usize,
     },
-    /// The text of an item, or a reason for leaving, is not UTF-8.
+    /// The text of an item, or a reason for leaving, is not UTF-8. For a
+    /// private extension, the prefix string or the value string is not.
     #[non_exhaustive]
     TextNotUtf8 {
-        /// The octets of the text before the first that is not UTF-8.
+        /// Where the first octet that is not UTF-8 is, counted from the start
+        /// of the text; for a private extension, the prefix length octet is
+        /// counted.
         valid_up_to: usize,
+    },
+    /// A private extension has an empty text, without the prefix length that
+    /// starts it.
+    #[non_exhaustive]
+    PrefixLengthMissing,
+    /// The prefix string of a private extension runs past the end of its
+    /// text.
+    #[non_exhaustive]
+    PrefixOverrun {
+        /// The prefix length found.
+        prefix_length: u8,
+        /// The octets of the text after the prefix length.
+        remaining: usize,
     },
     /// A goodbye has more sources than the 5 bits of the source count can
     /// give, 31.
@@ -161,12 +177,22 @@ impl fmt::Display for EncodeError {
                 "an item of the chunk of SSRC or CSRC {} has item type 0, which ends the list of items",
                 ssrc.get()
             ),
+            Self::PrefixLengthMissing => {
+                write!(formatter, "the private extension has no prefix length")
+            }
+            Self::PrefixOverrun {
+                prefix_length,
+                remaining,
+            } => write!(
+                formatter,
+                "the prefix string of prefix length {prefix_length} runs past the {remaining} octets after it"
+            ),
             Self::TextTooLong { length } => {
                 write!(formatter, "the text of {length} octets exceeds 255")
             }
             Self::TextNotUtf8 { valid_up_to } => write!(
                 formatter,
-                "the text is not UTF-8 after its first {valid_up_to} octets"
+                "the text is not UTF-8 at octet {valid_up_to} from its start"
             ),
             Self::TooManySources { count } => {
                 write!(formatter, "{count} sources exceed the source count of 31")
