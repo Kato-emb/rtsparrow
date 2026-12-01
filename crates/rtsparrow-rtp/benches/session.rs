@@ -1,0 +1,92 @@
+//! Taking series of RTP packets into a new session, as a receiver does: the
+//! packets of one source in order, and of several sources taking turns. Each is
+//! measured per packet, and includes creating the session and its sources;
+//! over the long series, that is a small share.
+//!
+//! The short series are the unit tests' test data: the H.264 packets `FFmpeg`
+//! sent, and those taking turns with its PCMU packets. The long series are
+//! built here, as headers alone: one source, and 16 sources taking turns.
+
+use std::hint::black_box;
+
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
+use rtsparrow_rtp::session::{Config, Session};
+
+const H264: [&[u8]; 9] = [
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0000.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0001.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0002.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0003.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0004.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0005.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0006.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0007.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/h264/0008.bin"),
+];
+const PCMU: [&[u8]; 3] = [
+    include_bytes!("../tests/fixtures/ffmpeg/pcmu/0000.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/pcmu/0001.bin"),
+    include_bytes!("../tests/fixtures/ffmpeg/pcmu/0002.bin"),
+];
+
+/// Packets of each source in the series built here.
+const PACKETS_PER_SOURCE: u16 = 1024;
+
+/// The fixed header of a packet of payload type 96 from `ssrc`.
+fn header(ssrc: u32, sequence_number: u16) -> Vec<u8> {
+    let [sequence_high, sequence_low] = sequence_number.to_be_bytes();
+    let mut bytes = vec![0x80, 96, sequence_high, sequence_low, 0, 0, 0, 0];
+    bytes.extend_from_slice(&ssrc.to_be_bytes());
+    bytes
+}
+
+/// The headers of `sources` sources taking turns, each from sequence number 0
+/// on.
+fn series_of(sources: u32) -> Vec<Vec<u8>> {
+    (0..PACKETS_PER_SOURCE)
+        .flat_map(|sequence_number| (0..sources).map(move |ssrc| header(ssrc, sequence_number)))
+        .collect()
+}
+
+fn main() {
+    let mut criterion = Criterion::default().configure_from_args();
+
+    let two_sources: Vec<&[u8]> = H264
+        .into_iter()
+        .zip(PCMU)
+        .flat_map(|(h264, pcmu)| [h264, pcmu])
+        .chain(H264.into_iter().skip(PCMU.len()))
+        .collect();
+    let (one_source_long, sixteen_sources_long) = (series_of(1), series_of(16));
+    let one_source_long: Vec<&[u8]> = one_source_long.iter().map(Vec::as_slice).collect();
+    let sixteen_sources_long: Vec<&[u8]> = sixteen_sources_long.iter().map(Vec::as_slice).collect();
+    let series: [(&str, &[&[u8]]); 4] = [
+        ("one_source", &H264),
+        ("two_sources", &two_sources),
+        ("one_source_long", &one_source_long),
+        ("sixteen_sources_long", &sixteen_sources_long),
+    ];
+
+    let mut group = criterion.benchmark_group("handle_rtp");
+    for (name, packets) in series {
+        group.throughput(Throughput::Elements(
+            packets.len().try_into().unwrap_or(u64::MAX),
+        ));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            packets,
+            |bencher, packets| {
+                bencher.iter_batched_ref(
+                    || Session::new(Config::new()),
+                    |session| {
+                        for bytes in packets {
+                            let _ = black_box(session.handle_rtp(black_box(bytes)));
+                        }
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
