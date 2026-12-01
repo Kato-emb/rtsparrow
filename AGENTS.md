@@ -38,6 +38,7 @@ catch is left to them.
 # Types and errors
 
 * A value type — a domain value, a newtype, a settings type, an error — derives `Debug`, `Clone`, `PartialEq`, and `Eq`; `Hash` where its fields allow; and `Copy` for a newtype or a small struct of plain fields. Implement `Default` for a domain value only when the specification defines its default; a settings type may implement it when none of its fields is required.
+* Where a derived `Debug` would print borrowed bytes raw — a view over its input, bytes that the specification defines as text — implement `Debug` by hand: print what the accessors return, text as text, and a length in place of bytes the crate does not interpret.
 * A state machine the caller drives derives only `Debug` and `Clone`: equality would have to mean "the same outputs from here on", a hand-written contract that breaks easily.
 * `Debug` of a type that holds a credential does not print it.
 * A field whose value range the specification leaves open or reserves — an RTP payload type, an RTCP packet type, an RTSP method or status code, a NAL unit type — is a newtype over the integer or string, with the known values as associated constants: an enum breaks every `match` when a revision adds a value. A closed set this crate itself defines is an enum.
