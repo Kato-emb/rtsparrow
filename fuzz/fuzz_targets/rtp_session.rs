@@ -36,7 +36,6 @@ fuzz_target!(|bytes: &[u8]| {
                     received.extended_sequence_number().get() & 0xffff,
                     u64::from(packet.sequence_number())
                 );
-                black_box(received.validity());
             }
             Err(rejected) => {
                 black_box(rejected.to_string());

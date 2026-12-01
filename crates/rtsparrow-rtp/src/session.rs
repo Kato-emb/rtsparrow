@@ -36,10 +36,10 @@ const DEFAULT_MAX_SOURCES: usize = 64;
 /// nothing but the state of its source, and the session can take the next
 /// datagram after any result.
 ///
-/// A source is created by its first packet and is not valid until its
-/// sequence numbers have been consecutive, following the procedure of RFC 3550
-/// Appendix A.1. Its packets are returned meanwhile, marked
-/// [`Validity::NotValid`]. The session tracks at most
+/// A source is created by its first packet, which is returned as any other.
+/// Following the procedure of RFC 3550 Appendix A.1, the source is not valid
+/// until its sequence numbers have been consecutive; until then, every packet
+/// of it is returned, whatever its sequence number. The session tracks at most
 /// [`Config::with_max_sources`] sources; when that many are tracked, a packet
 /// of a new source is rejected with [`Rejected::SourceIdentifierTableFull`], and the
 /// sources already tracked are kept.
@@ -61,8 +61,11 @@ impl Session {
     /// Takes one datagram as an RTP packet, and returns it with what the
     /// session knows of it, or why it is rejected.
     ///
-    /// Following RFC 3550 Appendix A.1, a source becomes valid with its second
-    /// packet in sequence. Once it is valid, a sequence number is valid if it
+    /// Following RFC 3550 Appendix A.1, a new source becomes valid with its
+    /// second packet in sequence. Until then, its packets are returned from the
+    /// first, and their sequence numbers are not checked against a range; a
+    /// packet out of sequence starts the count over. Once the source is valid,
+    /// a sequence number is valid if it
     /// is less than 3000 ahead of the highest one received, or less than 100
     /// behind it: the acceptable range. A packet behind is a duplicate or a
     /// packet reordered; both are accepted, and duplicates are not detected.
@@ -95,10 +98,9 @@ impl Session {
             }
         };
         match outcome {
-            Outcome::Accepted(extended_sequence_number, validity) => Ok(Received {
+            Outcome::Accepted(extended_sequence_number) => Ok(Received {
                 packet,
                 extended_sequence_number,
-                validity,
             }),
             Outcome::InvalidSequenceNumber => Err(Rejected::InvalidSequenceNumber {
                 ssrc,
@@ -145,7 +147,6 @@ impl Default for Config {
 pub struct Received<'a> {
     packet: Packet<'a>,
     extended_sequence_number: ExtendedSequenceNumber,
-    validity: Validity,
 }
 
 impl<'a> Received<'a> {
@@ -159,25 +160,6 @@ impl<'a> Received<'a> {
     pub fn extended_sequence_number(&self) -> ExtendedSequenceNumber {
         self.extended_sequence_number
     }
-
-    /// Whether the source of the packet was valid when the packet came.
-    pub fn validity(&self) -> Validity {
-        self.validity
-    }
-}
-
-/// Whether a source is valid: whether its sequence numbers have been seen to
-/// be consecutive.
-///
-/// RFC 3550 §6.2.1: new entries may be considered not valid until multiple
-/// packets carrying the new SSRC have been received.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Validity {
-    /// Not valid yet: the session waits for packets in sequence.
-    NotValid,
-    /// Valid.
-    Valid,
 }
 
 /// The sequence number of a packet with the cycles of the 16-bit sequence
@@ -308,7 +290,7 @@ enum Observation {
 /// What a source made of a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    Accepted(ExtendedSequenceNumber, Validity),
+    Accepted(ExtendedSequenceNumber),
     InvalidSequenceNumber,
 }
 
@@ -321,7 +303,7 @@ impl Source {
             highest_sequence_number: sequence_number,
             state: NOT_VALID_AFTER_ONE_IN_SEQUENCE,
         };
-        let outcome = Outcome::Accepted(extend(source.cycles, sequence_number), Validity::NotValid);
+        let outcome = Outcome::Accepted(extend(source.cycles, sequence_number));
         (source, outcome)
     }
 
@@ -335,20 +317,19 @@ impl Source {
         match (self.state, observation) {
             (State::NotValid { remaining }, Observation::Next) => {
                 let extended = self.advance(sequence_number);
-                let (state, validity) = match remaining.saturating_sub(1) {
-                    0 => (State::Valid, Validity::Valid),
-                    remaining => (State::NotValid { remaining }, Validity::NotValid),
+                self.state = match remaining.saturating_sub(1) {
+                    0 => State::Valid,
+                    remaining => State::NotValid { remaining },
                 };
-                self.state = state;
-                Outcome::Accepted(extended, validity)
+                Outcome::Accepted(extended)
             }
             (State::NotValid { .. }, _) => {
                 self.highest_sequence_number = sequence_number;
                 self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
-                Outcome::Accepted(extend(self.cycles, sequence_number), Validity::NotValid)
+                Outcome::Accepted(extend(self.cycles, sequence_number))
             }
             (_, Observation::Next | Observation::Ahead) => {
-                Outcome::Accepted(self.advance(sequence_number), Validity::Valid)
+                Outcome::Accepted(self.advance(sequence_number))
             }
             (_, Observation::Behind) => {
                 let cycles = if sequence_number > self.highest_sequence_number {
@@ -358,13 +339,13 @@ impl Source {
                 } else {
                     self.cycles
                 };
-                Outcome::Accepted(extend(cycles, sequence_number), Validity::Valid)
+                Outcome::Accepted(extend(cycles, sequence_number))
             }
             (_, Observation::NewPacketSequence) => {
                 self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
                 self.highest_sequence_number = sequence_number;
                 self.state = State::Valid;
-                Outcome::Accepted(extend(self.cycles, sequence_number), Validity::Valid)
+                Outcome::Accepted(extend(self.cycles, sequence_number))
             }
             (_, Observation::OutOfRange) => {
                 self.state = State::ValidAfterBadSequenceNumber {
@@ -469,6 +450,12 @@ mod tests {
         A1Step::new(1003, 1, 1003, 0, 0, 0),
         A1Step::new(1004, 1, 1004, 0, 0, 0),
     ];
+    const OUT_OF_RANGE_BEFORE_VALID: [A1Step; 4] = [
+        A1Step::new(1000, 0, 1000, 0, 1, 0),
+        A1Step::new(20000, 0, 20000, 0, 1, 0),
+        A1Step::new(20001, 1, 20001, 0, 0, 0),
+        A1Step::new(40000, 0, 20001, 0, 0, 0),
+    ];
     const REORDERED: [A1Step; 5] = [
         A1Step::new(1000, 0, 1000, 0, 1, 0),
         A1Step::new(1001, 1, 1001, 0, 0, 0),
@@ -562,11 +549,10 @@ mod tests {
         bytes
     }
 
-    fn received(bytes: &[u8], extended_sequence_number: u64, validity: Validity) -> Received<'_> {
+    fn received(bytes: &[u8], extended_sequence_number: u64) -> Received<'_> {
         Received {
             packet: Packet::decode(bytes).unwrap(),
             extended_sequence_number: ExtendedSequenceNumber(extended_sequence_number),
-            validity,
         }
     }
 
@@ -583,10 +569,10 @@ mod tests {
     /// What a session returns for `packets`, from what the code of RFC 3550
     /// Appendix A.1 did with their sequence numbers.
     ///
-    /// Where `update_seq` returned 0 with `probation` left above 0, the packet
-    /// is returned as not valid; where it returned 0 for a valid source, the
-    /// packet is rejected for an invalid sequence number; where it returned 1,
-    /// the packet is returned as valid.
+    /// Where `update_seq` returned 0 for a valid source, the packet is rejected
+    /// for an invalid sequence number. Every other packet is returned: where
+    /// `update_seq` returned 1, and where it returned 0 with `probation` left
+    /// above 0, before the source is valid.
     ///
     /// The extended sequence number is `cycles` plus the sequence number, one
     /// cycle less for a packet behind `max_seq` from before it wrapped. It
@@ -616,13 +602,13 @@ mod tests {
                 if step.sequence_number > step.max_seq {
                     extended -= SEQUENCE_NUMBER_CYCLE;
                 }
-                match (step.accepted, step.probation) {
-                    (true, _) => Ok(received(bytes, extended, Validity::Valid)),
-                    (false, 0) => Err(Rejected::InvalidSequenceNumber {
+                if step.accepted || step.probation > 0 {
+                    Ok(received(bytes, extended))
+                } else {
+                    Err(Rejected::InvalidSequenceNumber {
                         ssrc: Packet::decode(bytes).unwrap().ssrc(),
                         sequence_number: step.sequence_number,
-                    }),
-                    (false, _) => Ok(received(bytes, extended, Validity::NotValid)),
+                    })
                 }
             })
             .collect()
@@ -642,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_source_is_not_valid_until_its_second_packet_in_sequence() {
+    fn the_packets_of_a_new_source_are_returned_from_the_first() {
         assert_reads_as_a1(&CONSECUTIVE);
         assert_reads_as_a1(&FIRST_SEQUENCE_NUMBER_ZERO);
     }
@@ -650,6 +636,11 @@ mod tests {
     #[test]
     fn a_packet_out_of_sequence_before_the_source_is_valid_starts_the_count_over() {
         assert_reads_as_a1(&OUT_OF_SEQUENCE_BEFORE_VALID);
+    }
+
+    #[test]
+    fn a_sequence_number_is_checked_against_the_acceptable_range_once_the_source_is_valid() {
+        assert_reads_as_a1(&OUT_OF_RANGE_BEFORE_VALID);
     }
 
     #[test]
@@ -702,13 +693,16 @@ mod tests {
     #[test]
     fn a_sequence_number_that_wraps_before_the_source_is_valid_is_in_sequence() {
         let [first, second, third] =
-            [65535, 0, 1].map(|sequence_number| packet(SSRC, sequence_number));
+            [65535, 0, 20000].map(|sequence_number| packet(SSRC, sequence_number));
         assert_eq!(
             handle_all(&mut Session::new(Config::new()), &[&first, &second, &third]),
             [
-                Ok(received(&first, 0x1_ffff, Validity::NotValid)),
-                Ok(received(&second, 0x2_0000, Validity::Valid)),
-                Ok(received(&third, 0x2_0001, Validity::Valid)),
+                Ok(received(&first, 0x1_ffff)),
+                Ok(received(&second, 0x2_0000)),
+                Err(Rejected::InvalidSequenceNumber {
+                    ssrc: Ssrc::from(SSRC),
+                    sequence_number: 20000
+                }),
             ]
         );
     }
@@ -744,11 +738,11 @@ mod tests {
         assert_eq!(
             handle_all(&mut Session::new(Config::new()), &packets),
             [
-                Ok(received(first, 0x1_03e8, Validity::NotValid)),
-                Ok(received(second, 0x1_1388, Validity::NotValid)),
-                Ok(received(third, 0x1_03e9, Validity::Valid)),
-                Ok(received(fourth, 0x1_1389, Validity::Valid)),
-                Ok(received(fifth, 0x1_03ea, Validity::Valid)),
+                Ok(received(first, 0x1_03e8)),
+                Ok(received(second, 0x1_1388)),
+                Ok(received(third, 0x1_03e9)),
+                Ok(received(fourth, 0x1_1389)),
+                Ok(received(fifth, 0x1_03ea)),
             ]
         );
     }
@@ -771,13 +765,13 @@ mod tests {
                 &packets
             ),
             [
-                Ok(received(first, 0x1_03e8, Validity::NotValid)),
-                Ok(received(second, 0x1_1388, Validity::NotValid)),
+                Ok(received(first, 0x1_03e8)),
+                Ok(received(second, 0x1_1388)),
                 Err(Rejected::SourceIdentifierTableFull {
                     ssrc: Ssrc::from(3)
                 }),
-                Ok(received(fourth, 0x1_03e9, Validity::Valid)),
-                Ok(received(fifth, 0x1_1389, Validity::Valid)),
+                Ok(received(fourth, 0x1_03e9)),
+                Ok(received(fifth, 0x1_1389)),
                 Err(Rejected::SourceIdentifierTableFull {
                     ssrc: Ssrc::from(3)
                 }),
@@ -805,11 +799,11 @@ mod tests {
                 &[first.as_slice(), &[0x80], &second]
             ),
             [
-                Ok(received(&first, 0x1_03e8, Validity::NotValid)),
+                Ok(received(&first, 0x1_03e8)),
                 Err(Rejected::Malformed(packet::Error::FixedHeaderTruncated {
                     length: 1
                 })),
-                Ok(received(&second, 0x1_03e9, Validity::Valid)),
+                Ok(received(&second, 0x1_03e9)),
             ]
         );
     }
@@ -820,7 +814,7 @@ mod tests {
         let mut expected: Vec<_> = packets
             .iter()
             .take(64)
-            .map(|bytes| Ok(received(bytes, 0x1_03e8, Validity::NotValid)))
+            .map(|bytes| Ok(received(bytes, 0x1_03e8)))
             .collect();
         expected.push(Err(Rejected::SourceIdentifierTableFull {
             ssrc: Ssrc::from(64),
