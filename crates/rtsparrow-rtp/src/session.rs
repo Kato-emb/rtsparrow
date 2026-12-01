@@ -169,6 +169,10 @@ impl<'a> Received<'a> {
 /// bits are the sequence number. A packet that comes late across a wrap of
 /// the sequence number counts in the cycle before. When the sender restarts
 /// its sequence numbers, the value moves on by at least one cycle.
+///
+/// So its bits above the lower 16 are not the count of sequence number cycles
+/// of the extended highest sequence number received of a reception report
+/// (RFC 3550 §6.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtendedSequenceNumber(u64);
 
