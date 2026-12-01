@@ -17,6 +17,7 @@ pub use report::{ReceiverReport, ReceptionReportBlock, SenderReport};
 pub use source_description::{Chunk, Item, ItemType, SourceDescription};
 
 use header::Header;
+pub(crate) use report::CUMULATIVE_NUMBER_OF_PACKETS_LOST;
 
 /// RTCP packets sent together in one datagram, read one after another.
 ///

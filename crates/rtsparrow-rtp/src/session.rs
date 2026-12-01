@@ -1,56 +1,58 @@
-//! The receiving side of an RTP session: the sources heard, and the sequence
-//! numbers of their packets.
+//! The receiving side of an RTP session: the sources heard, the sequence
+//! numbers of their packets, their reception statistics, and their sender
+//! reports.
+
+mod sequence_numbers;
 
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
 use core::fmt;
+use core::num::NonZeroU32;
+use core::time::Duration;
 
-use crate::packet::{self, Packet, Ssrc};
+use crate::packet::{self, Packet, PayloadType, Ssrc, Timestamp};
+use crate::rtcp;
+use sequence_numbers::{Outcome, SequenceNumbers};
 
-/// Packets in sequence that make a new source valid: `MIN_SEQUENTIAL` of
-/// RFC 3550 Appendix A.1.
-const MIN_SEQUENTIAL: u8 = 2;
-/// How far ahead of the highest sequence number a packet may be, exclusive:
-/// `MAX_DROPOUT` of RFC 3550 Appendix A.1.
-const MAX_DROPOUT: u16 = 3000;
-/// How far behind the highest sequence number a packet may be, exclusive:
-/// `MAX_MISORDER` of RFC 3550 Appendix A.1.
-const MAX_MISORDER: u16 = 100;
-/// One cycle of the 16-bit sequence number.
-const SEQUENCE_NUMBER_CYCLE: u64 = 1 << 16;
-/// The cycles of a source at its first packet, shifted left by 16 bits: far
-/// above 0, because packets before the source is valid can cross a wrap
-/// backward, each crossing a cycle down, with nothing moving the count back up
-/// in between.
-const FIRST_CYCLES: u64 = SEQUENCE_NUMBER_CYCLE << 32;
-/// The state of a source that is not valid after a packet that starts the
-/// count of packets in sequence, and counts as the first of them.
-const NOT_VALID_AFTER_ONE_IN_SEQUENCE: State = State::NotValid {
-    remaining: MIN_SEQUENTIAL.saturating_sub(1),
-};
 /// The default of [`Config::with_max_sources`].
 const DEFAULT_MAX_SOURCES: usize = 64;
+/// The payload types the 7-bit field holds.
+const PAYLOAD_TYPES: usize = 128;
 
 /// The state of the receiving side of one RTP session: the sources it has
-/// heard, each with the sequence numbers of its packets.
+/// heard, each with the sequence numbers of its packets, its reception
+/// statistics and its last sender report.
 ///
 /// RTP session, RFC 3550 §3; source identifier table, RFC 3550 §8.2
 ///
-/// Each datagram is passed to [`handle_rtp`](Self::handle_rtp), which returns
-/// one result for it and keeps nothing of it. A rejected packet changes
-/// nothing but the state of its source, and the session can take the next
-/// datagram after any result.
+/// Each datagram is passed to [`handle_rtp_packet`](Self::handle_rtp_packet)
+/// or [`handle_compound_rtcp_packet`](Self::handle_compound_rtcp_packet),
+/// with the time it arrived. Each returns one result, and keeps nothing of the
+/// datagram but what [`Source`] reads back. A rejected datagram changes nothing
+/// but, for an RTP packet, the state of its source, and the session can take
+/// the next datagram after any result. The times passed are the caller's,
+/// counted from a point of its choosing. For the interarrival jitter, each
+/// time of arrival is converted to whole RTP timestamp units of the clock rate,
+/// the fraction of a unit dropped, before the differences are taken; so moving
+/// the point the times are counted from by a fraction of a unit can change the
+/// jitter.
 ///
-/// A source is created by its first packet, which is returned as any other.
-/// Following the procedure of RFC 3550 Appendix A.1, the source is not valid
-/// until its sequence numbers have been consecutive; until then, every packet
-/// of it is returned, whatever its sequence number. The session tracks at most
-/// [`Config::with_max_sources`] sources; when that many are tracked, a packet
-/// of a new source is rejected with [`Rejected::SourceIdentifierTableFull`], and the
-/// sources already tracked are kept.
+/// A source is created by its first RTP packet, which is returned as any
+/// other, or by a sender report or a CNAME it is described by. Following the
+/// procedure of RFC 3550 Appendix A.1, the sequence numbers of a source are
+/// checked against a range once they have been consecutive; until then, every
+/// packet of it is returned, whatever its sequence number, and none is
+/// counted in its reception statistics. A CNAME makes the source valid
+/// ([`Source::is_valid`]) but leaves its sequence numbers as they are: they are
+/// checked and counted only from when they have been consecutive. The session tracks at most
+/// [`Config::with_max_sources`] sources; when that many are tracked, a
+/// datagram that would add one is rejected with
+/// [`Rejected::SourceIdentifierTableFull`], and the sources already tracked are
+/// kept.
 #[derive(Debug, Clone)]
 pub struct Session {
     max_sources: usize,
+    clock_rates: [Option<ClockRate>; PAYLOAD_TYPES],
     sources: BTreeMap<u32, Source>,
 }
 
@@ -59,46 +61,78 @@ impl Session {
     pub fn new(config: Config) -> Self {
         Self {
             max_sources: config.max_sources,
+            clock_rates: config.clock_rates,
             sources: BTreeMap::new(),
         }
     }
 
-    /// Takes one datagram as an RTP packet, and returns it with what the
-    /// session knows of it, or why it is rejected.
+    /// Takes one datagram that arrived at `now` as an RTP packet, and returns
+    /// it with what the session knows of it, or why it is rejected.
     ///
-    /// Following RFC 3550 Appendix A.1, a new source becomes valid with its
-    /// second packet in sequence. Until then, its packets are returned from the
+    /// Following RFC 3550 Appendix A.1, the sequence numbers of a new source
+    /// become valid with its second packet in sequence, whether or not a CNAME
+    /// has made the source valid. Until then, its packets are returned from the
     /// first, and their sequence numbers are not checked against a range; a
-    /// packet out of sequence starts the count over. Once the source is valid,
-    /// a sequence number is valid if it is less than 3000 ahead of the highest
-    /// one received, or less than 100 behind it: the acceptable range. A packet behind is a duplicate or a
-    /// packet reordered; both are accepted, and duplicates are not detected.
+    /// packet out of sequence starts the count over. Once the sequence numbers
+    /// are valid, a sequence number is valid if it is less than 3000 ahead of
+    /// the highest one received, or less than 100 behind it: the acceptable
+    /// range. A packet behind is a duplicate or a packet reordered; both are
+    /// accepted, and duplicates are not detected.
+    ///
+    /// Each packet accepted from the packet that makes the sequence numbers
+    /// valid on is counted in the reception statistics of its source, which
+    /// [`Source`] reads.
     ///
     /// # Errors
     ///
     /// - [`Rejected::InvalidHeader`]: the datagram fails the validity check of
     ///   the RTP header that [`Packet::decode`] makes.
-    /// - [`Rejected::SourceIdentifierTableFull`]: the packet is of a new source, and the
-    ///   session tracks as many sources as it may.
-    /// - [`Rejected::InvalidSequenceNumber`]: the source is valid, and the
-    ///   sequence number is out of the acceptable range. If the next packet of
-    ///   the source carries the next higher sequence number, and that is out of
-    ///   the acceptable range too, it is taken as the valid start of a new
-    ///   packet sequence, after an extended dropout or a restart of the source:
-    ///   that packet is accepted, and the source is tracked from it.
-    pub fn handle_rtp<'a>(&mut self, bytes: &'a [u8]) -> Result<Received<'a>, Rejected> {
+    /// - [`Rejected::UnknownPayloadType`]: no clock rate is set for the
+    ///   payload type with [`Config::with_clock_rate`]. The session does not
+    ///   change, and no source is created.
+    /// - [`Rejected::SourceIdentifierTableFull`]: the packet is of a new source,
+    ///   and the session tracks as many sources as it may.
+    /// - [`Rejected::InvalidSequenceNumber`]: the sequence numbers of the
+    ///   source are valid, and the sequence number is out of the acceptable
+    ///   range. If the next packet of the source carries the next higher
+    ///   sequence number, and that is out of the acceptable range too, it is
+    ///   taken as the valid start of a new packet sequence, after an extended
+    ///   dropout or a restart of the source: that packet is accepted, the
+    ///   source is tracked from it, and its packet loss statistics start over
+    ///   from it.
+    pub fn handle_rtp_packet<'a>(
+        &mut self,
+        now: Duration,
+        bytes: &'a [u8],
+    ) -> Result<Received<'a>, Rejected> {
         let packet = Packet::decode(bytes).map_err(Rejected::InvalidHeader)?;
         let ssrc = packet.ssrc();
+        let payload_type = packet.payload_type();
+        let clock_rate = self
+            .clock_rates
+            .get(usize::from(payload_type.get()))
+            .copied()
+            .flatten()
+            .ok_or(Rejected::UnknownPayloadType { ssrc, payload_type })?;
         let sequence_number = packet.sequence_number();
+        let arrival = Arrival {
+            now,
+            timestamp: packet.timestamp(),
+            clock_rate,
+        };
         let is_full = self.sources.len() >= self.max_sources;
-        let outcome = match self.sources.entry(ssrc.get()) {
-            Entry::Occupied(entry) => entry.into_mut().handle(sequence_number),
+        let source = match self.sources.entry(ssrc.get()) {
+            Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(_) if is_full => {
                 return Err(Rejected::SourceIdentifierTableFull { ssrc });
             }
-            Entry::Vacant(entry) => {
-                let (source, outcome) = Source::new(sequence_number);
-                entry.insert(source);
+            Entry::Vacant(entry) => entry.insert(Source::new()),
+        };
+        let outcome = match &mut source.sequence_numbers {
+            Some(sequence_numbers) => sequence_numbers.handle(sequence_number, arrival),
+            None => {
+                let (sequence_numbers, outcome) = SequenceNumbers::new(sequence_number);
+                source.sequence_numbers = Some(sequence_numbers);
                 outcome
             }
         };
@@ -113,6 +147,99 @@ impl Session {
             }),
         }
     }
+
+    /// Takes one datagram that arrived at `now` as a compound RTCP packet.
+    ///
+    /// Every RTCP packet of the datagram is read before any is applied, and
+    /// then each is applied in turn:
+    ///
+    /// - a sender report replaces the last sender report of its source,
+    ///   which [`Source::last_sender_report`] reads, received at `now`;
+    /// - a chunk of a source description that carries a CNAME makes its
+    ///   source valid. The CNAME itself is not kept;
+    /// - every other packet, and every other chunk, changes nothing.
+    ///
+    /// Both create the source when the session has not heard it. Which packet
+    /// comes first, and whether a CNAME is present, is not checked, so a
+    /// reduced-size RTCP packet (RFC 5506) is taken as well.
+    ///
+    /// # Errors
+    ///
+    /// The session does not change on either.
+    ///
+    /// - [`Rejected::InvalidRtcpPacket`]: an RTCP packet of the datagram fails
+    ///   to read, or the datagram is empty.
+    /// - [`Rejected::SourceIdentifierTableFull`]: the sources the datagram
+    ///   would create do not fit in the sources the session may track; the
+    ///   SSRC is that of the first one that does not.
+    pub fn handle_compound_rtcp_packet(
+        &mut self,
+        now: Duration,
+        bytes: &[u8],
+    ) -> Result<(), Rejected> {
+        if bytes.is_empty() {
+            return Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                remaining: 0,
+            }));
+        }
+        let mut staged = Staged::new(self.max_sources.saturating_sub(self.sources.len()));
+        for packet in rtcp::CompoundPacket::new(bytes).iter() {
+            match packet.map_err(Rejected::InvalidRtcpPacket)? {
+                rtcp::Packet::SenderReport(report) => {
+                    let is_tracked = self.sources.contains_key(&report.ssrc.get());
+                    if let Some(learned) = staged.source(report.ssrc, is_tracked) {
+                        learned.last_sender_report = Some(LastSenderReport {
+                            ntp_timestamp: report.ntp_timestamp,
+                            rtp_timestamp: report.rtp_timestamp,
+                            received: now,
+                        });
+                    }
+                }
+                rtcp::Packet::SourceDescription(description) => {
+                    for chunk in description.chunks.iter().filter(|chunk| {
+                        chunk
+                            .items
+                            .iter()
+                            .any(|item| item.item_type == rtcp::ItemType::CNAME)
+                    }) {
+                        let is_tracked = self.sources.contains_key(&chunk.ssrc.get());
+                        if let Some(learned) = staged.source(chunk.ssrc, is_tracked) {
+                            learned.cname = Cname::Received;
+                        }
+                    }
+                }
+                rtcp::Packet::ReceiverReport(_)
+                | rtcp::Packet::Goodbye(_)
+                | rtcp::Packet::ApplicationDefined(_)
+                | rtcp::Packet::Unknown(_) => {}
+            }
+        }
+        if let Some(ssrc) = staged.first_that_does_not_fit {
+            return Err(Rejected::SourceIdentifierTableFull { ssrc });
+        }
+        for (ssrc, learned) in staged.sources {
+            let source = self.sources.entry(ssrc).or_insert_with(Source::new);
+            if let Some(report) = learned.last_sender_report {
+                source.last_sender_report = Some(report);
+            }
+            if learned.cname == Cname::Received {
+                source.cname = Cname::Received;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the session knows of the source `ssrc`, if it tracks it.
+    pub fn source(&self, ssrc: Ssrc) -> Option<&Source> {
+        self.sources.get(&ssrc.get())
+    }
+
+    /// Every source the session tracks, in the order of their SSRC.
+    pub fn sources(&self) -> impl Iterator<Item = (Ssrc, &Source)> {
+        self.sources
+            .iter()
+            .map(|(&ssrc, source)| (Ssrc::from(ssrc), source))
+    }
 }
 
 /// The settings of a [`Session`].
@@ -120,23 +247,40 @@ impl Session {
 #[non_exhaustive]
 pub struct Config {
     max_sources: usize,
+    clock_rates: [Option<ClockRate>; PAYLOAD_TYPES],
 }
 
 impl Config {
-    /// The default settings.
+    /// The default settings, with no clock rate set.
     pub fn new() -> Self {
         Self {
             max_sources: DEFAULT_MAX_SOURCES,
+            clock_rates: [None; PAYLOAD_TYPES],
         }
     }
 
     /// Sets how many sources the session tracks at once; 64 by default.
     ///
-    /// A packet of a new source is rejected while that many are tracked. With
-    /// 0, every packet is rejected.
+    /// A datagram that would add a source is rejected while that many are
+    /// tracked. With 0, every RTP packet is rejected.
     #[must_use]
     pub fn with_max_sources(mut self, max_sources: usize) -> Self {
         self.max_sources = max_sources;
+        self
+    }
+
+    /// Sets the clock rate of the RTP timestamps of `payload_type`, replacing
+    /// the one set before.
+    ///
+    /// The session rejects an RTP packet of a payload type with no clock rate
+    /// set.
+    #[must_use]
+    pub fn with_clock_rate(mut self, payload_type: PayloadType, clock_rate: ClockRate) -> Self {
+        // A payload type is below `PAYLOAD_TYPES`, so the slot is always
+        // there.
+        if let Some(slot) = self.clock_rates.get_mut(usize::from(payload_type.get())) {
+            *slot = Some(clock_rate);
+        }
         self
     }
 }
@@ -146,6 +290,46 @@ impl Default for Config {
         Self::new()
     }
 }
+
+/// The rate of the clock of the RTP timestamps of a payload type, in Hz.
+///
+/// RTP timestamp clock rate, RFC 3550 §13
+#[doc(alias = "RTP timestamp clock rate")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClockRate(NonZeroU32);
+
+impl ClockRate {
+    /// The clock rate, in Hz.
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<u32> for ClockRate {
+    type Error = ClockRateZero;
+
+    /// Takes a clock rate in Hz.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockRateZero`] for 0.
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        NonZeroU32::new(value).map(Self).ok_or(ClockRateZero)
+    }
+}
+
+/// A clock rate of 0 Hz, which no time converts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ClockRateZero;
+
+impl fmt::Display for ClockRateZero {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("clock rate 0 is not above 0")
+    }
+}
+
+impl core::error::Error for ClockRateZero {}
 
 /// A packet the session accepted, with what the session knows of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,7 +361,7 @@ impl<'a> Received<'a> {
 ///
 /// So its bits above the lower 16 are not the count of sequence number cycles
 /// of the extended highest sequence number received of a reception report
-/// (RFC 3550 §6.4.1).
+/// (RFC 3550 §6.4.1), which [`Source`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtendedSequenceNumber(u64);
 
@@ -194,8 +378,121 @@ impl From<u64> for ExtendedSequenceNumber {
     }
 }
 
-/// Why a session did not accept a packet: a mistake of the sender, or a limit
-/// of the session.
+/// What a session knows of one source: whether it is valid, its reception
+/// statistics, and its last sender report.
+///
+/// synchronization source, RFC 3550 §3
+///
+/// The reception statistics count the RTP packets accepted from the packet
+/// that made the sequence numbers of the source valid on (RFC 3550 Appendix
+/// A.1); before that packet, and for a source no RTP packet has come from,
+/// each reads 0.
+#[derive(Debug, Clone)]
+pub struct Source {
+    /// The sequence numbers of its RTP packets, from the first one received.
+    sequence_numbers: Option<SequenceNumbers>,
+    cname: Cname,
+    last_sender_report: Option<LastSenderReport>,
+}
+
+impl Source {
+    /// Whether the source is valid: its RTP packets have been in sequence,
+    /// or a source description has carried a CNAME for it (RFC 3550 §6.2.1).
+    pub fn is_valid(&self) -> bool {
+        self.cname == Cname::Received
+            || self
+                .sequence_numbers
+                .as_ref()
+                .is_some_and(SequenceNumbers::is_valid)
+    }
+
+    /// The packets expected less the packets received, clamped to the 24-bit
+    /// signed range, -8388608 to 8388607: negative where packets were
+    /// duplicated.
+    ///
+    /// The packets expected run from the initial sequence number received,
+    /// that of the packet that made the source valid or that started a new
+    /// packet sequence, to the extended highest sequence number received.
+    /// Packets that arrive late are not lost.
+    ///
+    /// cumulative number of packets lost, RFC 3550 §6.4.1
+    pub fn cumulative_number_of_packets_lost(&self) -> i32 {
+        self.sequence_numbers
+            .as_ref()
+            .map_or(0, SequenceNumbers::cumulative_number_of_packets_lost)
+    }
+
+    /// The highest sequence number received, in its lower 16 bits, with the
+    /// count of the sequence number cycles since the initial sequence number
+    /// received in its upper 16 bits.
+    ///
+    /// extended highest sequence number received, RFC 3550 §6.4.1
+    pub fn extended_highest_sequence_number_received(&self) -> u32 {
+        self.sequence_numbers.as_ref().map_or(
+            0,
+            SequenceNumbers::extended_highest_sequence_number_received,
+        )
+    }
+
+    /// The estimate of how much the interarrival time of the RTP packets
+    /// varies, in RTP timestamp units.
+    ///
+    /// interarrival jitter, RFC 3550 §6.4.1
+    pub fn interarrival_jitter(&self) -> u32 {
+        self.sequence_numbers
+            .as_ref()
+            .map_or(0, SequenceNumbers::interarrival_jitter)
+    }
+
+    /// The last sender report received from the source, if any.
+    pub fn last_sender_report(&self) -> Option<LastSenderReport> {
+        self.last_sender_report
+    }
+
+    /// A source no packet has come from yet.
+    fn new() -> Self {
+        Self {
+            sequence_numbers: None,
+            cname: Cname::NotReceived,
+            last_sender_report: None,
+        }
+    }
+}
+
+/// What a session keeps of the last sender report of a source: the times it
+/// carries, and when it was received.
+///
+/// The NTP timestamp and RTP timestamp of a sender report are the same
+/// instant, in wallclock time and in the clock of the RTP timestamps of the
+/// source (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LastSenderReport {
+    ntp_timestamp: rtcp::NtpTimestamp,
+    rtp_timestamp: Timestamp,
+    received: Duration,
+}
+
+impl LastSenderReport {
+    /// The wallclock time when the report was sent.
+    pub fn ntp_timestamp(&self) -> rtcp::NtpTimestamp {
+        self.ntp_timestamp
+    }
+
+    /// The same time as the NTP timestamp, in the clock of the RTP timestamps
+    /// of the source.
+    pub fn rtp_timestamp(&self) -> Timestamp {
+        self.rtp_timestamp
+    }
+
+    /// The time the report arrived, as passed to
+    /// [`Session::handle_compound_rtcp_packet`].
+    pub fn received(&self) -> Duration {
+        self.received
+    }
+}
+
+/// Why a session did not accept a datagram: a mistake of the sender, or a
+/// limit of the session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Rejected {
@@ -203,15 +500,15 @@ pub enum Rejected {
     /// [`Packet::decode`] makes.
     InvalidHeader(packet::Error),
     /// The source identifier table holds as many sources as the session
-    /// tracks, and the packet is of a new one.
+    /// tracks, and the datagram would add one.
     #[non_exhaustive]
     SourceIdentifierTableFull {
-        /// The SSRC of the packet.
+        /// The SSRC of the source that does not fit.
         ssrc: Ssrc,
     },
-    /// The source is valid, and the sequence number is out of the acceptable
-    /// range. If the next packet of the source carries the next higher
-    /// sequence number, that packet is accepted.
+    /// The sequence numbers of the source are valid, and the sequence number is
+    /// out of the acceptable range. If the next packet of the source carries
+    /// the next higher sequence number, that packet is accepted.
     #[non_exhaustive]
     InvalidSequenceNumber {
         /// The SSRC of the packet.
@@ -219,6 +516,16 @@ pub enum Rejected {
         /// The sequence number of the packet.
         sequence_number: u16,
     },
+    /// No clock rate is set for the payload type of the RTP packet.
+    #[non_exhaustive]
+    UnknownPayloadType {
+        /// The SSRC of the packet.
+        ssrc: Ssrc,
+        /// The payload type of the packet.
+        payload_type: PayloadType,
+    },
+    /// The datagram fails to read as a compound RTCP packet.
+    InvalidRtcpPacket(rtcp::Error),
 }
 
 impl fmt::Display for Rejected {
@@ -241,6 +548,16 @@ impl fmt::Display for Rejected {
                 "sequence number {sequence_number} of SSRC {:#010x} is out of the acceptable range",
                 ssrc.get()
             ),
+            Self::UnknownPayloadType { ssrc, payload_type } => write!(
+                formatter,
+                "payload type {} of SSRC {:#010x} has no clock rate set",
+                payload_type.get(),
+                ssrc.get()
+            ),
+            Self::InvalidRtcpPacket(_) => write!(
+                formatter,
+                "the datagram fails to read as a compound RTCP packet"
+            ),
         }
     }
 }
@@ -249,186 +566,84 @@ impl core::error::Error for Rejected {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidHeader(error) => Some(error),
-            Self::SourceIdentifierTableFull { .. } | Self::InvalidSequenceNumber { .. } => None,
+            Self::InvalidRtcpPacket(error) => Some(error),
+            Self::SourceIdentifierTableFull { .. }
+            | Self::InvalidSequenceNumber { .. }
+            | Self::UnknownPayloadType { .. } => None,
         }
     }
 }
 
-/// What the session keeps of one source.
+/// Whether a source description has carried a CNAME for a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cname {
+    NotReceived,
+    Received,
+}
+
+/// What the RTCP packets of one compound packet read so far tell of each
+/// source, kept until every packet of it is read.
 #[derive(Debug, Clone)]
-struct Source {
-    /// The cycles of the sequence number counted so far, shifted left by 16
-    /// bits, from [`FIRST_CYCLES`].
-    cycles: u64,
-    /// The highest sequence number received; before the source is valid, the
-    /// last one.
-    highest_sequence_number: u16,
-    state: State,
+struct Staged {
+    sources: BTreeMap<u32, Learned>,
+    /// How many sources that are not tracked may still be added.
+    room: usize,
+    /// The first source that is not tracked and found no room.
+    first_that_does_not_fit: Option<Ssrc>,
 }
 
-/// Whether a source is valid, with what exists only in that state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// Not valid yet.
-    NotValid {
-        /// The packets in sequence still needed, at least one.
-        remaining: u8,
-    },
-    /// Valid.
-    Valid,
-    /// Valid, and the last packet rejected carried a bad sequence number.
-    ValidAfterBadSequenceNumber {
-        /// The sequence number after the bad one.
-        next_higher: u16,
-    },
-}
-
-/// How a sequence number relates to the highest one of a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Observation {
-    /// The sequence number after the highest one.
-    Next,
-    /// Less than `MAX_DROPOUT` ahead of the highest one, other than the next,
-    /// or equal to it.
-    Ahead,
-    /// Less than `MAX_MISORDER` behind the highest one.
-    Behind,
-    /// Out of the acceptable range: neither ahead nor behind.
-    OutOfRange,
-    /// Out of the acceptable range, and the sequence number after the last bad
-    /// one: the start of a new packet sequence.
-    NewPacketSequence,
-}
-
-/// What a source made of a packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Accepted(ExtendedSequenceNumber),
-    InvalidSequenceNumber,
-}
-
-impl Source {
-    /// A source whose first packet carries `sequence_number`, and what it made
-    /// of that packet.
-    fn new(sequence_number: u16) -> (Self, Outcome) {
-        let source = Self {
-            cycles: FIRST_CYCLES,
-            highest_sequence_number: sequence_number,
-            state: NOT_VALID_AFTER_ONE_IN_SEQUENCE,
-        };
-        let outcome = Outcome::Accepted(extend(source.cycles, sequence_number));
-        (source, outcome)
-    }
-
-    /// Takes the sequence number of a later packet.
-    fn handle(&mut self, sequence_number: u16) -> Outcome {
-        let next_higher = match self.state {
-            State::ValidAfterBadSequenceNumber { next_higher } => Some(next_higher),
-            State::NotValid { .. } | State::Valid => None,
-        };
-        let observation = classify(self.highest_sequence_number, next_higher, sequence_number);
-        match (self.state, observation) {
-            (State::NotValid { remaining }, Observation::Next) => {
-                let extended = self.advance(sequence_number);
-                self.state = match remaining.saturating_sub(1) {
-                    0 => State::Valid,
-                    remaining => State::NotValid { remaining },
-                };
-                Outcome::Accepted(extended)
-            }
-            (State::NotValid { .. }, Observation::Ahead) => {
-                let extended = self.advance(sequence_number);
-                self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
-                Outcome::Accepted(extended)
-            }
-            (State::NotValid { .. }, Observation::Behind) => {
-                self.cycles = self.cycles_behind(sequence_number);
-                self.highest_sequence_number = sequence_number;
-                self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
-                Outcome::Accepted(extend(self.cycles, sequence_number))
-            }
-            (State::NotValid { .. }, Observation::OutOfRange | Observation::NewPacketSequence) => {
-                let extended = self.start_new_packet_sequence(sequence_number);
-                self.state = NOT_VALID_AFTER_ONE_IN_SEQUENCE;
-                Outcome::Accepted(extended)
-            }
-            (_, Observation::Next | Observation::Ahead) => {
-                Outcome::Accepted(self.advance(sequence_number))
-            }
-            (_, Observation::Behind) => {
-                Outcome::Accepted(extend(self.cycles_behind(sequence_number), sequence_number))
-            }
-            (_, Observation::NewPacketSequence) => {
-                let extended = self.start_new_packet_sequence(sequence_number);
-                self.state = State::Valid;
-                Outcome::Accepted(extended)
-            }
-            (_, Observation::OutOfRange) => {
-                self.state = State::ValidAfterBadSequenceNumber {
-                    next_higher: sequence_number.wrapping_add(1),
-                };
-                Outcome::InvalidSequenceNumber
-            }
+impl Staged {
+    /// Nothing learned yet, with room for `room` sources not tracked.
+    fn new(room: usize) -> Self {
+        Self {
+            sources: BTreeMap::new(),
+            room,
+            first_that_does_not_fit: None,
         }
     }
 
-    /// The cycle of `sequence_number`, behind the highest one: the cycle before
-    /// where it is from before a wrap.
-    fn cycles_behind(&self, sequence_number: u16) -> u64 {
-        if sequence_number > self.highest_sequence_number {
-            // `cycles` falls a cycle only here, where a packet before the
-            // source is valid crosses a wrap backward. Should it reach 0,
-            // extended sequence numbers stop ordering those packets, and keep
-            // the sequence number in their lower 16 bits.
-            self.cycles.saturating_sub(SEQUENCE_NUMBER_CYCLE)
-        } else {
-            self.cycles
+    /// What is learned of `ssrc`, where it is tracked (`is_tracked`) or fits;
+    /// `None` where it does not fit.
+    fn source(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
+        match self.sources.entry(ssrc.get()) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) if is_tracked => Some(entry.insert(Learned::NOTHING)),
+            Entry::Vacant(entry) => match self.room.checked_sub(1) {
+                Some(room) => {
+                    self.room = room;
+                    Some(entry.insert(Learned::NOTHING))
+                }
+                None => {
+                    self.first_that_does_not_fit.get_or_insert(ssrc);
+                    None
+                }
+            },
         }
-    }
-
-    /// Makes `sequence_number`, out of the acceptable range, the highest one,
-    /// in the next cycle, and returns its extended sequence number.
-    fn start_new_packet_sequence(&mut self, sequence_number: u16) -> ExtendedSequenceNumber {
-        self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
-        self.highest_sequence_number = sequence_number;
-        extend(self.cycles, sequence_number)
-    }
-
-    /// Makes `sequence_number`, ahead of the highest one, the highest one,
-    /// counting a cycle where it wrapped, and returns its extended sequence
-    /// number.
-    fn advance(&mut self, sequence_number: u16) -> ExtendedSequenceNumber {
-        // `classify` found `sequence_number` less than `MAX_DROPOUT` ahead of
-        // the highest one, so a smaller value means it wrapped.
-        if sequence_number < self.highest_sequence_number {
-            self.cycles = self.cycles.saturating_add(SEQUENCE_NUMBER_CYCLE);
-        }
-        self.highest_sequence_number = sequence_number;
-        extend(self.cycles, sequence_number)
     }
 }
 
-/// The extended sequence number of `sequence_number` in the cycle `cycles`.
-fn extend(cycles: u64, sequence_number: u16) -> ExtendedSequenceNumber {
-    // `cycles` is a multiple of one cycle, so its lower 16 bits are clear.
-    ExtendedSequenceNumber(cycles | u64::from(sequence_number))
+/// What the RTCP packets of a compound packet tell of one source: the last
+/// sender report among them, and whether one carried a CNAME for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Learned {
+    last_sender_report: Option<LastSenderReport>,
+    cname: Cname,
 }
 
-/// How `sequence_number` relates to the highest sequence number `highest` of
-/// a source, and to the sequence number `next_higher` after the last bad one.
-fn classify(highest: u16, next_higher: Option<u16>, sequence_number: u16) -> Observation {
-    let ahead = sequence_number.wrapping_sub(highest);
-    if ahead == 1 {
-        Observation::Next
-    } else if ahead < MAX_DROPOUT {
-        Observation::Ahead
-    } else if ahead.wrapping_neg() < MAX_MISORDER {
-        Observation::Behind
-    } else if next_higher == Some(sequence_number) {
-        Observation::NewPacketSequence
-    } else {
-        Observation::OutOfRange
-    }
+impl Learned {
+    const NOTHING: Self = Self {
+        last_sender_report: None,
+        cname: Cname::NotReceived,
+    };
+}
+
+/// What the session takes of an RTP packet for the interarrival jitter: the
+/// time it arrived, its RTP timestamp, and the clock rate of its payload type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Arrival {
+    now: Duration,
+    timestamp: Timestamp,
+    clock_rate: ClockRate,
 }
 
 #[cfg(test)]
@@ -436,350 +651,83 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use super::sequence_numbers::tests::extended;
     use super::*;
 
-    const SSRC: u32 = 0x1234_5678;
+    pub(super) const SSRC: u32 = 0x1234_5678;
 
-    /// One line of what the code of RFC 3550 Appendix A.1 did with a
-    /// sequence number; see tests/fixtures/rfc3550-a1/README.md.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct A1Step {
+    /// Settings with the clock rates of the payload types of the packets
+    /// here: 90000 Hz for 96, and 8000 Hz for 0 (RFC 3551 §6, PCMU).
+    pub(super) fn config() -> Config {
+        Config::new()
+            .with_clock_rate(
+                PayloadType::try_from(96).unwrap(),
+                ClockRate::try_from(90_000).unwrap(),
+            )
+            .with_clock_rate(
+                PayloadType::try_from(0).unwrap(),
+                ClockRate::try_from(8000).unwrap(),
+            )
+    }
+
+    /// A version 2 packet of payload type 96 from `ssrc`, with an RTP
+    /// timestamp of 0 and no CSRC list, header extension, padding or payload.
+    pub(super) fn packet(ssrc: u32, sequence_number: u16) -> Vec<u8> {
+        packet_with(ssrc, 96, sequence_number, 0)
+    }
+
+    /// A version 2 packet from `ssrc`, with no CSRC list, header extension,
+    /// padding or payload.
+    pub(super) fn packet_with(
+        ssrc: u32,
+        payload_type: u8,
         sequence_number: u16,
-        /// Whether `update_seq` returned 1.
-        accepted: bool,
-        max_seq: u16,
-        cycles: u32,
-        probation: u32,
-        /// Whether `update_seq` took the sequence number as the restart of a
-        /// valid source, and called `init_seq`.
-        restart: bool,
-    }
-
-    impl A1Step {
-        const fn new(
-            sequence_number: u16,
-            result: u8,
-            max_seq: u16,
-            cycles: u32,
-            probation: u32,
-            restart: u8,
-        ) -> Self {
-            Self {
-                sequence_number,
-                accepted: result == 1,
-                max_seq,
-                cycles,
-                probation,
-                restart: restart == 1,
-            }
-        }
-    }
-
-    // Output of the code of RFC 3550 Appendix A.1; see
-    // tests/fixtures/rfc3550-a1/README.md.
-    const CONSECUTIVE: [A1Step; 5] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(1002, 1, 1002, 0, 0, 0),
-        A1Step::new(1003, 1, 1003, 0, 0, 0),
-        A1Step::new(1004, 1, 1004, 0, 0, 0),
-    ];
-    const OUT_OF_SEQUENCE_BEFORE_VALID: [A1Step; 4] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1002, 0, 1002, 0, 1, 0),
-        A1Step::new(1003, 1, 1003, 0, 0, 0),
-        A1Step::new(1004, 1, 1004, 0, 0, 0),
-    ];
-    const OUT_OF_SEQUENCE_IN_RANGE_BEFORE_VALID: [A1Step; 5] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1002, 0, 1002, 0, 1, 0),
-        A1Step::new(5002, 0, 5002, 0, 1, 0),
-        A1Step::new(5003, 1, 5003, 0, 0, 0),
-        A1Step::new(9000, 0, 5003, 0, 0, 0),
-    ];
-    const OUT_OF_RANGE_BEFORE_VALID: [A1Step; 4] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(20000, 0, 20000, 0, 1, 0),
-        A1Step::new(20001, 1, 20001, 0, 0, 0),
-        A1Step::new(40000, 0, 20001, 0, 0, 0),
-    ];
-    const REORDERED: [A1Step; 5] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(1003, 1, 1003, 0, 0, 0),
-        A1Step::new(1002, 1, 1003, 0, 0, 0),
-        A1Step::new(1004, 1, 1004, 0, 0, 0),
-    ];
-    const DUPLICATED: [A1Step; 6] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(1002, 1, 1002, 0, 0, 0),
-        A1Step::new(1002, 1, 1002, 0, 0, 0),
-        A1Step::new(1001, 1, 1002, 0, 0, 0),
-        A1Step::new(1003, 1, 1003, 0, 0, 0),
-    ];
-    const WRAPPED: [A1Step; 5] = [
-        A1Step::new(65533, 0, 65533, 0, 1, 0),
-        A1Step::new(65534, 1, 65534, 0, 0, 0),
-        A1Step::new(65535, 1, 65535, 0, 0, 0),
-        A1Step::new(0, 1, 0, 65536, 0, 0),
-        A1Step::new(1, 1, 1, 65536, 0, 0),
-    ];
-    const LATE_ACROSS_THE_WRAP: [A1Step; 5] = [
-        A1Step::new(65533, 0, 65533, 0, 1, 0),
-        A1Step::new(65534, 1, 65534, 0, 0, 0),
-        A1Step::new(0, 1, 0, 65536, 0, 0),
-        A1Step::new(65535, 1, 0, 65536, 0, 0),
-        A1Step::new(1, 1, 1, 65536, 0, 0),
-    ];
-    const SMALL_GAP: [A1Step; 4] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(1005, 1, 1005, 0, 0, 0),
-        A1Step::new(1010, 1, 1010, 0, 0, 0),
-    ];
-    const AHEAD_BY_MAX_DROPOUT: [A1Step; 4] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(4000, 1, 4000, 0, 0, 0),
-        A1Step::new(7000, 0, 4000, 0, 0, 0),
-    ];
-    const BEHIND_BY_MAX_MISORDER: [A1Step; 4] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(902, 1, 1001, 0, 0, 0),
-        A1Step::new(901, 0, 1001, 0, 0, 0),
-    ];
-    const RESTARTED: [A1Step; 6] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(20000, 0, 1001, 0, 0, 0),
-        A1Step::new(20001, 1, 20001, 0, 0, 1),
-        A1Step::new(20002, 1, 20002, 0, 0, 0),
-        A1Step::new(1002, 0, 20002, 0, 0, 0),
-    ];
-    const RESTARTED_AFTER_A_PACKET_IN_RANGE: [A1Step; 6] = [
-        A1Step::new(1000, 0, 1000, 0, 1, 0),
-        A1Step::new(1001, 1, 1001, 0, 0, 0),
-        A1Step::new(20000, 0, 1001, 0, 0, 0),
-        A1Step::new(1002, 1, 1002, 0, 0, 0),
-        A1Step::new(20001, 1, 20001, 0, 0, 1),
-        A1Step::new(20002, 1, 20002, 0, 0, 0),
-    ];
-    const FIRST_SEQUENCE_NUMBER_ZERO: [A1Step; 3] = [
-        A1Step::new(0, 0, 0, 0, 1, 0),
-        A1Step::new(1, 1, 1, 0, 0, 0),
-        A1Step::new(2, 1, 2, 0, 0, 0),
-    ];
-    const FFMPEG_PCMU_IN_ORDER: [A1Step; 3] = [
-        A1Step::new(65534, 0, 65534, 0, 1, 0),
-        A1Step::new(65535, 1, 65535, 0, 0, 0),
-        A1Step::new(0, 1, 0, 65536, 0, 0),
-    ];
-    const FFMPEG_PCMU_FIRST_TWO_SWAPPED: [A1Step; 3] = [
-        A1Step::new(65535, 0, 65535, 0, 1, 0),
-        A1Step::new(65534, 0, 65534, 0, 1, 0),
-        A1Step::new(0, 0, 0, 0, 1, 0),
-    ];
-    const FFMPEG_PCMU_LAST_TWO_SWAPPED: [A1Step; 3] = [
-        A1Step::new(65534, 0, 65534, 0, 1, 0),
-        A1Step::new(0, 0, 0, 0, 1, 0),
-        A1Step::new(65535, 0, 65535, 0, 1, 0),
-    ];
-
-    /// A version 2 packet of payload type 96 from `ssrc`, with no CSRC list,
-    /// header extension, padding or payload.
-    fn packet(ssrc: u32, sequence_number: u16) -> Vec<u8> {
-        let [sequence_high, sequence_low] = sequence_number.to_be_bytes();
-        let mut bytes = vec![0x80, 96, sequence_high, sequence_low, 0, 0, 0, 0];
+        timestamp: u32,
+    ) -> Vec<u8> {
+        let mut bytes = vec![0x80, payload_type];
+        bytes.extend_from_slice(&sequence_number.to_be_bytes());
+        bytes.extend_from_slice(&timestamp.to_be_bytes());
         bytes.extend_from_slice(&ssrc.to_be_bytes());
         bytes
     }
 
-    /// The extended sequence number of `sequence_number` in the cycle `cycle`,
-    /// counted from that of the first packet of a source.
-    fn extended(cycle: i32, sequence_number: u16) -> u64 {
-        let cycles = FIRST_CYCLES
-            .checked_add_signed(i64::from(cycle).checked_mul(1 << 16).unwrap())
-            .unwrap();
-        cycles | u64::from(sequence_number)
-    }
-
-    fn received(bytes: &[u8], extended_sequence_number: u64) -> Received<'_> {
+    pub(super) fn received(bytes: &[u8], extended_sequence_number: u64) -> Received<'_> {
         Received {
             packet: Packet::decode(bytes).unwrap(),
             extended_sequence_number: ExtendedSequenceNumber(extended_sequence_number),
         }
     }
 
-    fn handle_all<'a, B: AsRef<[u8]>>(
+    pub(super) fn handle_all<'a, B: AsRef<[u8]>>(
         session: &mut Session,
         packets: &'a [B],
     ) -> Vec<Result<Received<'a>, Rejected>> {
         packets
             .iter()
-            .map(|bytes| session.handle_rtp(bytes.as_ref()))
+            .map(|bytes| session.handle_rtp_packet(Duration::ZERO, bytes.as_ref()))
             .collect()
     }
 
-    /// What a session returns for `packets`, from what the code of RFC 3550
-    /// Appendix A.1 did with their sequence numbers.
-    ///
-    /// Where `update_seq` returned 0 for a valid source, the packet is rejected
-    /// for an invalid sequence number. Every other packet is returned: where
-    /// `update_seq` returned 1, and where it returned 0 with `probation` left
-    /// above 0, before the source is valid.
-    ///
-    /// The extended sequence number is `cycles` plus the sequence number, one
-    /// cycle less for a packet behind `max_seq` from before it wrapped. It
-    /// starts at `FIRST_CYCLES`; and where A.1 sets `cycles` back to 0 at a
-    /// restart, it moves on to the cycle after the one it was in.
-    ///
-    /// Before the source is valid, where A.1 keeps `cycles` at 0, each packet
-    /// takes its cycle from the packet before: the next cycle where it is less
-    /// than 3000 ahead and wrapped, the cycle before where it is less than 100
-    /// behind from before a wrap, the next cycle where it is neither, and the
-    /// same cycle otherwise.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the cycles of a few test packets are far from overflowing"
-    )]
-    fn expected_from_a1<'a, B: AsRef<[u8]>>(
-        packets: &'a [B],
-        steps: &[A1Step],
-    ) -> Vec<Result<Received<'a>, Rejected>> {
-        let mut offset = FIRST_CYCLES;
-        let mut cycles_before = 0;
-        let mut step_before: Option<&A1Step> = None;
-        packets
-            .iter()
-            .zip(steps)
-            .map(|(bytes, step)| {
-                let bytes = bytes.as_ref();
-                if let Some(before) = step_before.filter(|before| before.probation > 0) {
-                    let (from, to) = (before.sequence_number, step.sequence_number);
-                    let ahead = to.wrapping_sub(from);
-                    if ahead < 3000 {
-                        if to < from {
-                            offset += SEQUENCE_NUMBER_CYCLE;
-                        }
-                    } else if ahead.wrapping_neg() < 100 {
-                        if to > from {
-                            offset -= SEQUENCE_NUMBER_CYCLE;
-                        }
-                    } else {
-                        offset += SEQUENCE_NUMBER_CYCLE;
-                    }
-                }
-                step_before = Some(step);
-                if step.restart {
-                    offset += cycles_before + SEQUENCE_NUMBER_CYCLE;
-                }
-                cycles_before = u64::from(step.cycles);
-                let mut extended =
-                    offset + u64::from(step.cycles) + u64::from(step.sequence_number);
-                if step.sequence_number > step.max_seq {
-                    extended -= SEQUENCE_NUMBER_CYCLE;
-                }
-                if step.accepted || step.probation > 0 {
-                    Ok(received(bytes, extended))
-                } else {
-                    Err(Rejected::InvalidSequenceNumber {
-                        ssrc: Packet::decode(bytes).unwrap().ssrc(),
-                        sequence_number: step.sequence_number,
-                    })
-                }
-            })
-            .collect()
-    }
-
-    /// Asserts that a session returns for packets of one source with the
-    /// sequence numbers of `steps` what A.1 makes of them.
-    fn assert_reads_as_a1(steps: &[A1Step]) {
-        let packets: Vec<Vec<u8>> = steps
-            .iter()
-            .map(|step| packet(SSRC, step.sequence_number))
-            .collect();
-        assert_eq!(
-            handle_all(&mut Session::new(Config::new()), &packets),
-            expected_from_a1(&packets, steps)
-        );
-    }
-
-    #[test]
-    fn the_packets_of_a_new_source_are_returned_from_the_first() {
-        assert_reads_as_a1(&CONSECUTIVE);
-        assert_reads_as_a1(&FIRST_SEQUENCE_NUMBER_ZERO);
-    }
-
-    #[test]
-    fn a_packet_out_of_sequence_before_the_source_is_valid_starts_the_count_over() {
-        assert_reads_as_a1(&OUT_OF_SEQUENCE_BEFORE_VALID);
-        assert_reads_as_a1(&OUT_OF_SEQUENCE_IN_RANGE_BEFORE_VALID);
-    }
-
-    #[test]
-    fn a_sequence_number_is_checked_against_the_acceptable_range_once_the_source_is_valid() {
-        assert_reads_as_a1(&OUT_OF_RANGE_BEFORE_VALID);
-    }
-
-    #[test]
-    fn a_packet_less_than_max_dropout_ahead_is_accepted() {
-        assert_reads_as_a1(&SMALL_GAP);
-        assert_reads_as_a1(&AHEAD_BY_MAX_DROPOUT);
-    }
-
-    #[test]
-    fn a_wrap_of_the_sequence_number_counts_a_cycle() {
-        assert_reads_as_a1(&WRAPPED);
-    }
-
-    #[test]
-    fn a_packet_less_than_max_misorder_behind_is_accepted_as_reordered_or_duplicated() {
-        assert_reads_as_a1(&REORDERED);
-        assert_reads_as_a1(&DUPLICATED);
-        assert_reads_as_a1(&LATE_ACROSS_THE_WRAP);
-        assert_reads_as_a1(&BEHIND_BY_MAX_MISORDER);
-    }
-
-    #[test]
-    fn a_sequence_number_out_of_range_is_rejected_and_the_next_higher_one_starts_a_new_packet_sequence()
-     {
-        assert_reads_as_a1(&RESTARTED);
-        assert_reads_as_a1(&RESTARTED_AFTER_A_PACKET_IN_RANGE);
-    }
-
-    #[test]
-    fn packets_ffmpeg_sent_read_as_a1_reads_them_in_any_order() {
-        // Sent by FFmpeg; see tests/fixtures/ffmpeg/README.md.
-        let [first, second, third]: [&[u8]; 3] = [
-            include_bytes!("../tests/fixtures/ffmpeg/pcmu/0000.bin"),
-            include_bytes!("../tests/fixtures/ffmpeg/pcmu/0001.bin"),
-            include_bytes!("../tests/fixtures/ffmpeg/pcmu/0002.bin"),
-        ];
-        let orders = [
-            ([first, second, third], FFMPEG_PCMU_IN_ORDER),
-            ([second, first, third], FFMPEG_PCMU_FIRST_TWO_SWAPPED),
-            ([first, third, second], FFMPEG_PCMU_LAST_TWO_SWAPPED),
-        ];
-        for (packets, steps) in orders {
-            assert_eq!(
-                handle_all(&mut Session::new(Config::new()), &packets),
-                expected_from_a1(&packets, &steps)
-            );
-        }
-    }
+    /// A datagram of a series, after its kind, 1 for a compound RTCP packet
+    /// and 0 for an RTP packet, and the time since the datagram before.
+    type Framed<'a> = (u8, Duration, &'a [u8]);
 
     /// The number of sources and the datagrams of a series of the
     /// `rtp_session` fuzz target; see tests/fixtures/session/README.md.
-    fn split_series(bytes: &[u8]) -> (usize, Vec<&[u8]>) {
+    fn split_series(bytes: &[u8]) -> (usize, Vec<Framed<'_>>) {
         let (&max_sources, mut rest) = bytes.split_first().unwrap();
         let mut datagrams = vec![];
-        while let Some((&[high, low], after_length)) = rest.split_first_chunk::<2>() {
-            let (datagram, after) = after_length
+        while let Some((&[kind, milliseconds_high, milliseconds_low, high, low], after_header)) =
+            rest.split_first_chunk::<5>()
+        {
+            let (datagram, after) = after_header
                 .split_at_checked(usize::from(u16::from_be_bytes([high, low])))
                 .unwrap();
-            datagrams.push(datagram);
+            let since = Duration::from_millis(u64::from(u16::from_be_bytes([
+                milliseconds_high,
+                milliseconds_low,
+            ])));
+            datagrams.push((kind, since, datagram));
             rest = after;
         }
         (usize::from(max_sources), datagrams)
@@ -832,9 +780,14 @@ mod tests {
             (1, taking_turns(pcmu_rejected)),
         ];
         for (bytes, (expected_max_sources, expected)) in SERIES.into_iter().zip(expected) {
-            let (max_sources, datagrams) = split_series(bytes);
+            let (max_sources, series) = split_series(bytes);
+            let kinds: Vec<_> = series
+                .iter()
+                .map(|&(kind, since, _)| (kind, since))
+                .collect();
+            let datagrams: Vec<_> = series.iter().map(|&(_, _, datagram)| datagram).collect();
             let read = handle_all(
-                &mut Session::new(Config::new().with_max_sources(max_sources)),
+                &mut Session::new(config().with_max_sources(max_sources)),
                 &datagrams,
             );
             let expected_len = expected.len();
@@ -846,125 +799,60 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                (max_sources, datagrams.len(), read),
-                (expected_max_sources, expected_len, expected)
+                (max_sources, kinds, read),
+                (
+                    expected_max_sources,
+                    vec![(0, Duration::from_millis(20)); expected_len],
+                    expected
+                )
             );
         }
     }
 
     #[test]
-    fn a_sequence_number_that_wraps_before_the_source_is_valid_is_in_sequence() {
-        let [first, second, third] =
-            [65535, 0, 20000].map(|sequence_number| packet(SSRC, sequence_number));
-        assert_eq!(
-            handle_all(&mut Session::new(Config::new()), &[&first, &second, &third]),
-            [
-                Ok(received(&first, extended(0, 0xffff))),
-                Ok(received(&second, extended(1, 0x0000))),
-                Err(Rejected::InvalidSequenceNumber {
-                    ssrc: Ssrc::from(SSRC),
-                    sequence_number: 20000
-                }),
-            ]
-        );
-    }
-
-    #[test]
-    fn packets_before_the_source_is_valid_take_their_cycle_from_the_packet_before() {
-        let series = [[65535, 1, 2], [0, 65535, 0], [1000, 20000, 20001]].map(|sequence_numbers| {
-            sequence_numbers.map(|sequence_number| packet(SSRC, sequence_number))
-        });
-        let [ahead_across_the_wrap, behind_across_the_wrap, out_of_range] = &series;
-        let expected = [
-            (
-                ahead_across_the_wrap,
-                [
-                    extended(0, 0xffff),
-                    extended(1, 0x0001),
-                    extended(1, 0x0002),
-                ],
-            ),
-            (
-                behind_across_the_wrap,
-                [
-                    extended(0, 0x0000),
-                    extended(-1, 0xffff),
-                    extended(0, 0x0000),
-                ],
-            ),
-            (
-                out_of_range,
-                [
-                    extended(0, 0x03e8),
-                    extended(1, 0x4e20),
-                    extended(1, 0x4e21),
-                ],
-            ),
-        ]
-        .map(|(packets, extended)| {
-            let [first, second, third] = packets;
-            let [first_extended, second_extended, third_extended] = extended;
-            [
-                Ok(received(first, first_extended)),
-                Ok(received(second, second_extended)),
-                Ok(received(third, third_extended)),
-            ]
-        });
-        assert_eq!(
-            series
-                .each_ref()
-                .map(|packets| handle_all(&mut Session::new(Config::new()), packets)),
-            expected.map(Vec::from)
-        );
-    }
-
-    #[test]
-    fn each_crossing_back_over_the_wrap_before_the_source_is_valid_is_a_cycle_down() {
-        let mut sequence_numbers = vec![(0, 5), (-1, 65500)];
-        while let Some(next) = sequence_numbers
-            .last()
-            .and_then(|&(_, sequence_number): &(i32, u16)| sequence_number.checked_sub(98))
-        {
-            sequence_numbers.push((-1, next));
-        }
-        sequence_numbers.push((-2, 36_u16.wrapping_sub(50)));
-        let packets: Vec<_> = sequence_numbers
+    fn a_series_of_sender_reports_and_rtp_packets_ffmpeg_sent_is_kept_by_source() {
+        // Framed from the packets FFmpeg sent; see
+        // tests/fixtures/session/README.md.
+        let (max_sources, series) =
+            split_series(include_bytes!("../tests/fixtures/session/streams/0005.bin"));
+        let mut session = Session::new(config().with_max_sources(max_sources));
+        let mut now = Duration::ZERO;
+        let results: Vec<_> = series
             .iter()
-            .map(|&(_, sequence_number)| packet(SSRC, sequence_number))
-            .collect();
-        let expected: Vec<_> = packets
-            .iter()
-            .zip(&sequence_numbers)
-            .map(|(bytes, &(cycle, sequence_number))| {
-                Ok(received(bytes, extended(cycle, sequence_number)))
+            .map(|&(kind, since, datagram)| {
+                now = now.checked_add(since).unwrap();
+                if kind == 1 {
+                    session
+                        .handle_compound_rtcp_packet(now, datagram)
+                        .map(|()| None)
+                } else {
+                    session.handle_rtp_packet(now, datagram).map(Some)
+                }
             })
             .collect();
+        let mut h264_alone = Session::new(config());
+        let mut now = Duration::ZERO;
+        let h264_results: Vec<_> = FFMPEG_H264
+            .iter()
+            .map(|bytes| {
+                now = now.checked_add(Duration::from_millis(20)).unwrap();
+                h264_alone.handle_rtp_packet(now, bytes).map(Some)
+            })
+            .collect();
+        let mut expected_results = vec![Ok(None)];
+        expected_results.extend(h264_results);
+        expected_results.push(Ok(None));
+        let expected = Known {
+            last_sender_report: Some(LastSenderReport {
+                ntp_timestamp: rtcp::NtpTimestamp::from(0xeeb8_0d97_d999_9999),
+                rtp_timestamp: Timestamp::from(0xe629_4f9d),
+                received: Duration::from_millis(5180),
+            }),
+            ..Known::of(h264_alone.source(Ssrc::from(SSRC)).unwrap())
+        };
         assert_eq!(
-            (
-                sequence_numbers.last(),
-                handle_all(&mut Session::new(Config::new()), &packets)
-            ),
-            (Some(&(-2, 65522)), expected)
-        );
-    }
-
-    #[test]
-    fn a_restart_orders_its_packets_after_every_packet_before_it() {
-        let packets = [50000, 50001, 10000, 10001, 10002]
-            .map(|sequence_number| packet(SSRC, sequence_number));
-        let [first, second, _, fourth, fifth] = &packets;
-        assert_eq!(
-            handle_all(&mut Session::new(Config::new()), &packets),
-            [
-                Ok(received(first, extended(0, 0xc350))),
-                Ok(received(second, extended(0, 0xc351))),
-                Err(Rejected::InvalidSequenceNumber {
-                    ssrc: Ssrc::from(SSRC),
-                    sequence_number: 10000
-                }),
-                Ok(received(fourth, extended(1, 0x2711))),
-                Ok(received(fifth, extended(1, 0x2712))),
-            ]
+            (max_sources, results, known(&session)),
+            (64, expected_results, vec![(SSRC, expected)])
         );
     }
 
@@ -974,7 +862,7 @@ mod tests {
             .map(|(ssrc, sequence_number)| packet(ssrc, sequence_number));
         let [first, second, third, fourth, fifth] = &packets;
         assert_eq!(
-            handle_all(&mut Session::new(Config::new()), &packets),
+            handle_all(&mut Session::new(config()), &packets),
             [
                 Ok(received(first, extended(0, 0x03e8))),
                 Ok(received(second, extended(0, 0x1388))),
@@ -998,10 +886,7 @@ mod tests {
         .map(|(ssrc, sequence_number)| packet(ssrc, sequence_number));
         let [first, second, _, fourth, fifth, _] = &packets;
         assert_eq!(
-            handle_all(
-                &mut Session::new(Config::new().with_max_sources(2)),
-                &packets
-            ),
+            handle_all(&mut Session::new(config().with_max_sources(2)), &packets),
             [
                 Ok(received(first, extended(0, 0x03e8))),
                 Ok(received(second, extended(0, 0x1388))),
@@ -1021,7 +906,7 @@ mod tests {
     fn a_session_that_tracks_no_source_rejects_every_packet() {
         let bytes = packet(SSRC, 1000);
         assert_eq!(
-            Session::new(Config::new().with_max_sources(0)).handle_rtp(&bytes),
+            Session::new(config().with_max_sources(0)).handle_rtp_packet(Duration::ZERO, &bytes),
             Err(Rejected::SourceIdentifierTableFull {
                 ssrc: Ssrc::from(SSRC)
             })
@@ -1033,7 +918,7 @@ mod tests {
         let [first, second] = [1000, 1001].map(|sequence_number| packet(SSRC, sequence_number));
         assert_eq!(
             handle_all(
-                &mut Session::new(Config::new()),
+                &mut Session::new(config()),
                 &[first.as_slice(), &[0x80], &second]
             ),
             [
@@ -1043,6 +928,14 @@ mod tests {
                 )),
                 Ok(received(&second, extended(0, 0x03e9))),
             ]
+        );
+    }
+
+    #[test]
+    fn a_clock_rate_of_zero_is_out_of_range() {
+        assert_eq!(
+            [ClockRate::try_from(1), ClockRate::try_from(0)],
+            [Ok(ClockRate(NonZeroU32::MIN)), Err(ClockRateZero)]
         );
     }
 
@@ -1058,8 +951,351 @@ mod tests {
             ssrc: Ssrc::from(64),
         }));
         assert_eq!(
-            handle_all(&mut Session::new(Config::default()), &packets),
+            handle_all(
+                &mut Session::new(Config::default().with_clock_rate(
+                    PayloadType::try_from(96).unwrap(),
+                    ClockRate::try_from(90_000).unwrap()
+                )),
+                &packets
+            ),
             expected
+        );
+    }
+
+    /// The compound RTCP packets `FFmpeg` sent, each a sender report and a
+    /// source description with a CNAME, of SSRC 0x12345678, the last with a
+    /// goodbye; see tests/fixtures/ffmpeg/README.md.
+    const FFMPEG_RTCP: [&[u8]; 4] = [
+        include_bytes!("../tests/fixtures/ffmpeg/rtcp/0000.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/rtcp/0001.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/rtcp/0002.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/rtcp/0003.bin"),
+    ];
+    /// The H.264 packets `FFmpeg` sent, of SSRC 0x12345678 and payload type 96;
+    /// see tests/fixtures/ffmpeg/README.md.
+    const FFMPEG_H264: [&[u8]; 9] = [
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0000.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0001.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0002.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0003.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0004.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0005.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0006.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0007.bin"),
+        include_bytes!("../tests/fixtures/ffmpeg/h264/0008.bin"),
+    ];
+    /// An empty receiver report of SSRC 0x0a0b0c0d; a source description of
+    /// three chunks: 0x0a0b0c0d with a CNAME, 0x11111111 with no item, and
+    /// 0x22222222 with a CNAME; and a goodbye of the three, as aiortc wrote
+    /// them; see tests/fixtures/aiortc/README.md.
+    const AIORTC_CNAMES: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
+
+    /// What a session knows of a source, read through its accessors.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Known {
+        is_valid: bool,
+        cumulative_number_of_packets_lost: i32,
+        extended_highest_sequence_number_received: u32,
+        interarrival_jitter: u32,
+        last_sender_report: Option<LastSenderReport>,
+    }
+
+    impl Known {
+        fn of(source: &Source) -> Self {
+            Self {
+                is_valid: source.is_valid(),
+                cumulative_number_of_packets_lost: source.cumulative_number_of_packets_lost(),
+                extended_highest_sequence_number_received: source
+                    .extended_highest_sequence_number_received(),
+                interarrival_jitter: source.interarrival_jitter(),
+                last_sender_report: source.last_sender_report(),
+            }
+        }
+
+        /// A valid source with no RTP packet counted, and the sender report
+        /// of `ntp_timestamp` and `rtp_timestamp` received at `received`.
+        fn described(ntp_timestamp: u64, rtp_timestamp: u32, received: Duration) -> Self {
+            Self {
+                is_valid: true,
+                cumulative_number_of_packets_lost: 0,
+                extended_highest_sequence_number_received: 0,
+                interarrival_jitter: 0,
+                last_sender_report: Some(LastSenderReport {
+                    ntp_timestamp: rtcp::NtpTimestamp::from(ntp_timestamp),
+                    rtp_timestamp: Timestamp::from(rtp_timestamp),
+                    received,
+                }),
+            }
+        }
+    }
+
+    /// What `session` knows of each source it tracks, in the order of their
+    /// SSRC.
+    fn known(session: &Session) -> Vec<(u32, Known)> {
+        session
+            .sources()
+            .map(|(ssrc, source)| (ssrc.get(), Known::of(source)))
+            .collect()
+    }
+
+    #[test]
+    fn the_last_sender_report_of_a_source_is_kept_with_the_time_it_arrived() {
+        // The NTP timestamps and RTP timestamps are those aiortc and tcpdump
+        // read; see tests/fixtures/ffmpeg/README.md.
+        let mut session = Session::new(config());
+        let times = [0, 5000, 10_000, 11_500].map(Duration::from_millis);
+        let after_each: Vec<_> = FFMPEG_RTCP
+            .into_iter()
+            .zip(times)
+            .map(|(bytes, now)| {
+                (
+                    session.handle_compound_rtcp_packet(now, bytes),
+                    known(&session),
+                )
+            })
+            .collect();
+        let [first, second, third, fourth] = times;
+        assert_eq!(
+            after_each,
+            [
+                (0xeeb8_0d92_d8d4_fdf3, 0xe628_b345, first),
+                (0xeeb8_0d97_d999_9999, 0xe629_4f9d, second),
+                (0xeeb8_0d9c_f851_eb85, 0xe629_ef9d, third),
+                (0xeeb8_0d9e_8189_374b, 0xe62a_1f9d, fourth),
+            ]
+            .map(|(ntp_timestamp, rtp_timestamp, received)| (
+                Ok(()),
+                vec![(
+                    SSRC,
+                    Known::described(ntp_timestamp, rtp_timestamp, received)
+                )]
+            ))
+        );
+    }
+
+    #[test]
+    fn of_several_sender_reports_of_a_source_in_one_compound_packet_the_last_is_kept() {
+        let [first, second, ..] = FFMPEG_RTCP;
+        let both = [first, second].concat();
+        let mut session = Session::new(config());
+        assert_eq!(
+            (
+                session.handle_compound_rtcp_packet(Duration::ZERO, &both),
+                known(&session)
+            ),
+            (
+                Ok(()),
+                vec![(
+                    SSRC,
+                    Known::described(0xeeb8_0d97_d999_9999, 0xe629_4f9d, Duration::ZERO)
+                )]
+            )
+        );
+    }
+
+    #[test]
+    fn a_sender_report_before_the_rtp_packets_of_its_source_leaves_their_sequence_numbers_and_statistics_alone()
+     {
+        let [sender_report, ..] = FFMPEG_RTCP;
+        let mut without = Session::new(config());
+        let mut with = Session::new(config());
+        with.handle_compound_rtcp_packet(Duration::ZERO, sender_report)
+            .unwrap();
+        let received_without: Vec<_> = FFMPEG_H264
+            .iter()
+            .map(|bytes| without.handle_rtp_packet(Duration::ZERO, bytes))
+            .collect();
+        let received_with: Vec<_> = FFMPEG_H264
+            .iter()
+            .map(|bytes| with.handle_rtp_packet(Duration::ZERO, bytes))
+            .collect();
+        let expected = Known {
+            last_sender_report: Some(LastSenderReport {
+                ntp_timestamp: rtcp::NtpTimestamp::from(0xeeb8_0d92_d8d4_fdf3),
+                rtp_timestamp: Timestamp::from(0xe628_b345),
+                received: Duration::ZERO,
+            }),
+            ..Known::of(without.source(Ssrc::from(SSRC)).unwrap())
+        };
+        assert_eq!(
+            (received_with, known(&with)),
+            (received_without, vec![(SSRC, expected)])
+        );
+    }
+
+    #[test]
+    fn a_cname_makes_its_source_valid_and_leaves_the_sequence_numbers_unchecked_and_uncounted() {
+        let mut session = Session::new(config());
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+            .unwrap();
+        let [first, second] =
+            [1000, 20000].map(|sequence_number| packet(0x0a0b_0c0d, sequence_number));
+        let results = [
+            session.handle_rtp_packet(Duration::ZERO, &first),
+            session.handle_rtp_packet(Duration::ZERO, &second),
+        ];
+        let valid_and_uncounted = Known {
+            is_valid: true,
+            cumulative_number_of_packets_lost: 0,
+            extended_highest_sequence_number_received: 0,
+            interarrival_jitter: 0,
+            last_sender_report: None,
+        };
+        assert_eq!(
+            (results, known(&session)),
+            (
+                [
+                    Ok(received(&first, extended(0, 1000))),
+                    Ok(received(&second, extended(1, 20000))),
+                ],
+                vec![
+                    (0x0a0b_0c0d, valid_and_uncounted),
+                    (0x2222_2222, valid_and_uncounted),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_compound_packet_whose_new_sources_do_not_fit_changes_nothing_and_names_the_first_that_does_not()
+     {
+        let tracked = packet(0x3333_3333, 1000);
+        let results = [2, 1].map(|max_sources| {
+            let mut session = Session::new(config().with_max_sources(max_sources));
+            session.handle_rtp_packet(Duration::ZERO, &tracked).unwrap();
+            let before = known(&session);
+            let result = session.handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES);
+            (result, known(&session) == before)
+        });
+        assert_eq!(
+            results,
+            [0x2222_2222, 0x0a0b_0c0d].map(|ssrc| (
+                Err(Rejected::SourceIdentifierTableFull {
+                    ssrc: Ssrc::from(ssrc)
+                }),
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn a_source_description_alone_keeps_the_last_sender_report() {
+        // The source description of the first compound packet FFmpeg sent:
+        // the octets after its sender report of 28 octets.
+        let [sender_report_and_cname, ..] = FFMPEG_RTCP;
+        let (_, cname) = sender_report_and_cname.split_at(28);
+        let mut session = Session::new(config());
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, sender_report_and_cname)
+            .unwrap();
+        assert_eq!(
+            (
+                session.handle_compound_rtcp_packet(Duration::from_secs(1), cname),
+                known(&session)
+            ),
+            (
+                Ok(()),
+                vec![(
+                    SSRC,
+                    Known::described(0xeeb8_0d92_d8d4_fdf3, 0xe628_b345, Duration::ZERO)
+                )]
+            )
+        );
+    }
+
+    #[test]
+    fn a_packet_that_fails_to_read_is_reported_before_sources_that_do_not_fit() {
+        let truncated = [AIORTC_CNAMES, &[0x80]].concat();
+        let mut session = Session::new(config().with_max_sources(1));
+        assert_eq!(
+            (
+                session.handle_compound_rtcp_packet(Duration::ZERO, &truncated),
+                known(&session)
+            ),
+            (
+                Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                    remaining: 1
+                })),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn a_datagram_that_fails_to_read_as_a_compound_rtcp_packet_changes_nothing() {
+        let [sender_report, ..] = FFMPEG_RTCP;
+        let truncated = [sender_report, &[0x80]].concat();
+        let mut session = Session::new(config());
+        assert_eq!(
+            (
+                session.handle_compound_rtcp_packet(Duration::ZERO, &truncated),
+                session.handle_compound_rtcp_packet(Duration::ZERO, &[]),
+                known(&session)
+            ),
+            (
+                Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                    remaining: 1
+                })),
+                Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                    remaining: 0
+                })),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn receiver_reports_goodbyes_application_defined_packets_and_chunks_without_a_cname_change_nothing()
+     {
+        // An application-defined packet that Pion wrote, and a receiver report
+        // and a goodbye that aiortc wrote; see tests/fixtures/pion/README.md
+        // and tests/fixtures/aiortc/README.md.
+        let datagrams: [&[u8]; 2] = [
+            include_bytes!("../tests/fixtures/pion/rtcp/0000.bin"),
+            include_bytes!("../tests/fixtures/aiortc/rtcp/0002.bin"),
+        ];
+        let mut session = Session::new(config());
+        let results =
+            datagrams.map(|bytes| session.handle_compound_rtcp_packet(Duration::ZERO, bytes));
+        let after_those = known(&session);
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+            .unwrap();
+        assert_eq!(
+            (
+                results,
+                after_those,
+                session.source(Ssrc::from(0x1111_1111)).map(Known::of)
+            ),
+            ([Ok(()), Ok(())], vec![], None)
+        );
+    }
+
+    #[test]
+    fn a_packet_of_a_payload_type_with_no_clock_rate_is_rejected_and_creates_no_source() {
+        let unregistered = packet_with(SSRC, 97, 1000, 0);
+        let [sender_report, ..] = FFMPEG_RTCP;
+        let mut session = Session::new(config());
+        assert_eq!(
+            (
+                session.handle_rtp_packet(Duration::ZERO, &unregistered),
+                // A sender report reads as an RTP packet of payload type 72,
+                // with the upper half of its NTP timestamp as the SSRC.
+                session.handle_rtp_packet(Duration::ZERO, sender_report),
+                known(&session)
+            ),
+            (
+                Err(Rejected::UnknownPayloadType {
+                    ssrc: Ssrc::from(SSRC),
+                    payload_type: PayloadType::try_from(97).unwrap()
+                }),
+                Err(Rejected::UnknownPayloadType {
+                    ssrc: Ssrc::from(0xeeb8_0d92),
+                    payload_type: PayloadType::try_from(72).unwrap()
+                }),
+                vec![]
+            )
         );
     }
 }
