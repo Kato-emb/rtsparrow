@@ -4,9 +4,8 @@
 
 mod sequence_numbers;
 
+use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU32;
 use core::time::Duration;
@@ -32,15 +31,20 @@ const PAYLOAD_TYPES: usize = 128;
 /// datagram but what [`Source`] reads back. A rejected datagram changes nothing
 /// but, for an RTP packet, the state of its source, and the session can take
 /// the next datagram after any result. The times passed are the caller's,
-/// counted from a point of its choosing; the session only takes differences of
-/// them.
+/// counted from a point of its choosing. For the interarrival jitter, each
+/// time of arrival is converted to whole RTP timestamp units of the clock rate,
+/// the fraction of a unit dropped, before the differences are taken; so moving
+/// the point the times are counted from by a fraction of a unit can change the
+/// jitter.
 ///
 /// A source is created by its first RTP packet, which is returned as any
 /// other, or by a sender report or a CNAME it is described by. Following the
 /// procedure of RFC 3550 Appendix A.1, the sequence numbers of a source are
 /// checked against a range once they have been consecutive; until then, every
 /// packet of it is returned, whatever its sequence number, and none is
-/// counted in its reception statistics. The session tracks at most
+/// counted in its reception statistics. A CNAME makes the source valid
+/// ([`Source::is_valid`]) but leaves its sequence numbers as they are: they are
+/// checked and counted only from when they have been consecutive. The session tracks at most
 /// [`Config::with_max_sources`] sources; when that many are tracked, a
 /// datagram that would add one is rejected with
 /// [`Rejected::SourceIdentifierTableFull`], and the sources already tracked are
@@ -65,17 +69,18 @@ impl Session {
     /// Takes one datagram that arrived at `now` as an RTP packet, and returns
     /// it with what the session knows of it, or why it is rejected.
     ///
-    /// Following RFC 3550 Appendix A.1, a new source becomes valid with its
-    /// second packet in sequence. Until then, its packets are returned from the
+    /// Following RFC 3550 Appendix A.1, the sequence numbers of a new source
+    /// become valid with its second packet in sequence, whether or not a CNAME
+    /// has made the source valid. Until then, its packets are returned from the
     /// first, and their sequence numbers are not checked against a range; a
-    /// packet out of sequence starts the count over. Once the source is valid,
-    /// a sequence number is valid if it is less than 3000 ahead of the highest
-    /// one received, or less than 100 behind it: the acceptable range. A
-    /// packet behind is a duplicate or a packet reordered; both are accepted,
-    /// and duplicates are not detected.
+    /// packet out of sequence starts the count over. Once the sequence numbers
+    /// are valid, a sequence number is valid if it is less than 3000 ahead of
+    /// the highest one received, or less than 100 behind it: the acceptable
+    /// range. A packet behind is a duplicate or a packet reordered; both are
+    /// accepted, and duplicates are not detected.
     ///
-    /// Each packet accepted from the packet that makes the source valid on is
-    /// counted in the reception statistics of its source, which
+    /// Each packet accepted from the packet that makes the sequence numbers
+    /// valid on is counted in the reception statistics of its source, which
     /// [`Source`] reads.
     ///
     /// # Errors
@@ -87,13 +92,14 @@ impl Session {
     ///   change, and no source is created.
     /// - [`Rejected::SourceIdentifierTableFull`]: the packet is of a new source,
     ///   and the session tracks as many sources as it may.
-    /// - [`Rejected::InvalidSequenceNumber`]: the source is valid, and the
-    ///   sequence number is out of the acceptable range. If the next packet of
-    ///   the source carries the next higher sequence number, and that is out of
-    ///   the acceptable range too, it is taken as the valid start of a new
-    ///   packet sequence, after an extended dropout or a restart of the source:
-    ///   that packet is accepted, the source is tracked from it, and its packet
-    ///   loss statistics start over from it.
+    /// - [`Rejected::InvalidSequenceNumber`]: the sequence numbers of the
+    ///   source are valid, and the sequence number is out of the acceptable
+    ///   range. If the next packet of the source carries the next higher
+    ///   sequence number, and that is out of the acceptable range too, it is
+    ///   taken as the valid start of a new packet sequence, after an extended
+    ///   dropout or a restart of the source: that packet is accepted, the
+    ///   source is tracked from it, and its packet loss statistics start over
+    ///   from it.
     pub fn handle_rtp_packet<'a>(
         &mut self,
         now: Duration,
@@ -171,56 +177,53 @@ impl Session {
         now: Duration,
         bytes: &[u8],
     ) -> Result<(), Rejected> {
-        let mut learned = Vec::new();
-        let mut rest = bytes;
-        loop {
-            let (packet, after) =
-                rtcp::Packet::decode(rest).map_err(Rejected::InvalidRtcpPacket)?;
-            match packet {
-                rtcp::Packet::SenderReport(report) => learned.push((
-                    report.ssrc,
-                    Learned::SenderReport(LastSenderReport {
-                        ntp_timestamp: report.ntp_timestamp,
-                        rtp_timestamp: report.rtp_timestamp,
-                        received: now,
-                    }),
-                )),
-                rtcp::Packet::SourceDescription(description) => learned.extend(
-                    description
-                        .chunks
-                        .iter()
-                        .filter(|chunk| {
-                            chunk
-                                .items
-                                .iter()
-                                .any(|item| item.item_type == rtcp::ItemType::CNAME)
-                        })
-                        .map(|chunk| (chunk.ssrc, Learned::Cname)),
-                ),
+        if bytes.is_empty() {
+            return Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                remaining: 0,
+            }));
+        }
+        let mut staged = Staged::new(self.max_sources.saturating_sub(self.sources.len()));
+        for packet in rtcp::CompoundPacket::new(bytes).iter() {
+            match packet.map_err(Rejected::InvalidRtcpPacket)? {
+                rtcp::Packet::SenderReport(report) => {
+                    let is_tracked = self.sources.contains_key(&report.ssrc.get());
+                    if let Some(learned) = staged.source(report.ssrc, is_tracked) {
+                        learned.last_sender_report = Some(LastSenderReport {
+                            ntp_timestamp: report.ntp_timestamp,
+                            rtp_timestamp: report.rtp_timestamp,
+                            received: now,
+                        });
+                    }
+                }
+                rtcp::Packet::SourceDescription(description) => {
+                    for chunk in description.chunks.iter().filter(|chunk| {
+                        chunk
+                            .items
+                            .iter()
+                            .any(|item| item.item_type == rtcp::ItemType::CNAME)
+                    }) {
+                        let is_tracked = self.sources.contains_key(&chunk.ssrc.get());
+                        if let Some(learned) = staged.source(chunk.ssrc, is_tracked) {
+                            learned.cname = Cname::Received;
+                        }
+                    }
+                }
                 rtcp::Packet::ReceiverReport(_)
                 | rtcp::Packet::Goodbye(_)
                 | rtcp::Packet::ApplicationDefined(_)
                 | rtcp::Packet::Unknown(_) => {}
             }
-            if after.is_empty() {
-                break;
-            }
-            rest = after;
         }
-        let mut new_sources = BTreeSet::new();
-        for &(ssrc, _) in &learned {
-            if !self.sources.contains_key(&ssrc.get())
-                && new_sources.insert(ssrc.get())
-                && self.sources.len().saturating_add(new_sources.len()) > self.max_sources
-            {
-                return Err(Rejected::SourceIdentifierTableFull { ssrc });
-            }
+        if let Some(ssrc) = staged.first_that_does_not_fit {
+            return Err(Rejected::SourceIdentifierTableFull { ssrc });
         }
-        for (ssrc, learned) in learned {
-            let source = self.sources.entry(ssrc.get()).or_insert_with(Source::new);
-            match learned {
-                Learned::SenderReport(report) => source.last_sender_report = Some(report),
-                Learned::Cname => source.cname = Cname::Received,
+        for (ssrc, learned) in staged.sources {
+            let source = self.sources.entry(ssrc).or_insert_with(Source::new);
+            if let Some(report) = learned.last_sender_report {
+                source.last_sender_report = Some(report);
+            }
+            if learned.cname == Cname::Received {
+                source.cname = Cname::Received;
             }
         }
         Ok(())
@@ -311,18 +314,24 @@ impl TryFrom<u32> for ClockRate {
     ///
     /// Returns [`ClockRateZero`] for 0.
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        NonZeroU32::new(value).map(Self).ok_or(ClockRateZero)
+        NonZeroU32::new(value).map(Self).ok_or(ClockRateZero(value))
     }
 }
 
 /// A clock rate of 0 Hz, which no time converts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct ClockRateZero;
+pub struct ClockRateZero(u32);
+
+impl ClockRateZero {
+    /// The value that was given.
+    pub fn value(self) -> u32 {
+        self.0
+    }
+}
 
 impl fmt::Display for ClockRateZero {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("clock rate 0 is not above 0")
+        write!(formatter, "clock rate {} is not above 0", self.0)
     }
 }
 
@@ -503,9 +512,9 @@ pub enum Rejected {
         /// The SSRC of the source that does not fit.
         ssrc: Ssrc,
     },
-    /// The source is valid, and the sequence number is out of the acceptable
-    /// range. If the next packet of the source carries the next higher
-    /// sequence number, that packet is accepted.
+    /// The sequence numbers of the source are valid, and the sequence number is
+    /// out of the acceptable range. If the next packet of the source carries
+    /// the next higher sequence number, that packet is accepted.
     #[non_exhaustive]
     InvalidSequenceNumber {
         /// The SSRC of the packet.
@@ -578,11 +587,60 @@ enum Cname {
     Received,
 }
 
-/// What one RTCP packet of a compound packet tells of a source.
+/// What the RTCP packets of one compound packet read so far tell of each
+/// source, kept until every packet of it is read.
+#[derive(Debug, Clone)]
+struct Staged {
+    sources: BTreeMap<u32, Learned>,
+    /// How many sources that are not tracked may still be added.
+    room: usize,
+    /// The first source that is not tracked and found no room.
+    first_that_does_not_fit: Option<Ssrc>,
+}
+
+impl Staged {
+    /// Nothing learned yet, with room for `room` sources not tracked.
+    fn new(room: usize) -> Self {
+        Self {
+            sources: BTreeMap::new(),
+            room,
+            first_that_does_not_fit: None,
+        }
+    }
+
+    /// What is learned of `ssrc`, where it is tracked (`is_tracked`) or fits;
+    /// `None` where it does not fit.
+    fn source(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
+        match self.sources.entry(ssrc.get()) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) if is_tracked => Some(entry.insert(Learned::NOTHING)),
+            Entry::Vacant(entry) => match self.room.checked_sub(1) {
+                Some(room) => {
+                    self.room = room;
+                    Some(entry.insert(Learned::NOTHING))
+                }
+                None => {
+                    self.first_that_does_not_fit.get_or_insert(ssrc);
+                    None
+                }
+            },
+        }
+    }
+}
+
+/// What the RTCP packets of a compound packet tell of one source: the last
+/// sender report among them, and whether one carried a CNAME for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Learned {
-    SenderReport(LastSenderReport),
-    Cname,
+struct Learned {
+    last_sender_report: Option<LastSenderReport>,
+    cname: Cname,
+}
+
+impl Learned {
+    const NOTHING: Self = Self {
+        last_sender_report: None,
+        cname: Cname::NotReceived,
+    };
 }
 
 /// What the session takes of an RTP packet for the interarrival jitter: the
@@ -880,6 +938,14 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_rate_of_zero_is_out_of_range() {
+        assert_eq!(
+            [ClockRate::try_from(1), ClockRate::try_from(0)],
+            [Ok(ClockRate(NonZeroU32::MIN)), Err(ClockRateZero(0))]
+        );
+    }
+
+    #[test]
     fn the_default_config_tracks_64_sources() {
         let packets: Vec<Vec<u8>> = (0..=64).map(|ssrc| packet(ssrc, 1000)).collect();
         let mut expected: Vec<_> = packets
@@ -1098,21 +1164,66 @@ mod tests {
     }
 
     #[test]
-    fn a_compound_packet_whose_new_sources_do_not_fit_changes_nothing() {
+    fn a_compound_packet_whose_new_sources_do_not_fit_changes_nothing_and_names_the_first_that_does_not()
+     {
         let tracked = packet(0x3333_3333, 1000);
-        let mut session = Session::new(config().with_max_sources(2));
-        session.handle_rtp_packet(Duration::ZERO, &tracked).unwrap();
-        let before = known(&session);
+        let results = [2, 1].map(|max_sources| {
+            let mut session = Session::new(config().with_max_sources(max_sources));
+            session.handle_rtp_packet(Duration::ZERO, &tracked).unwrap();
+            let before = known(&session);
+            let result = session.handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES);
+            (result, known(&session) == before)
+        });
+        assert_eq!(
+            results,
+            [0x2222_2222, 0x0a0b_0c0d].map(|ssrc| (
+                Err(Rejected::SourceIdentifierTableFull {
+                    ssrc: Ssrc::from(ssrc)
+                }),
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn a_source_description_alone_keeps_the_last_sender_report() {
+        // The source description of the first compound packet FFmpeg sent:
+        // the octets after its sender report of 28 octets.
+        let [sender_report_and_cname, ..] = FFMPEG_RTCP;
+        let (_, cname) = sender_report_and_cname.split_at(28);
+        let mut session = Session::new(config());
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, sender_report_and_cname)
+            .unwrap();
         assert_eq!(
             (
-                session.handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES),
+                session.handle_compound_rtcp_packet(Duration::from_secs(1), cname),
                 known(&session)
             ),
             (
-                Err(Rejected::SourceIdentifierTableFull {
-                    ssrc: Ssrc::from(0x2222_2222)
-                }),
-                before
+                Ok(()),
+                vec![(
+                    SSRC,
+                    Known::described(0xeeb8_0d92_d8d4_fdf3, 0xe628_b345, Duration::ZERO)
+                )]
+            )
+        );
+    }
+
+    #[test]
+    fn a_packet_that_fails_to_read_is_reported_before_sources_that_do_not_fit() {
+        let truncated = [AIORTC_CNAMES, &[0x80]].concat();
+        let mut session = Session::new(config().with_max_sources(1));
+        assert_eq!(
+            (
+                session.handle_compound_rtcp_packet(Duration::ZERO, &truncated),
+                known(&session)
+            ),
+            (
+                Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                    remaining: 1
+                })),
+                vec![]
             )
         );
     }

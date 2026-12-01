@@ -15,11 +15,17 @@ as `A1Step` values.
 
 This program writes `rfc3550_a1.c`: the integer typedefs, `RTP_SEQ_MOD`, the
 per-source state `source`, `init_seq` and `update_seq`, as RFC 3550 prints
-them, without the page headers and footers that fall inside them. It is run as
+them, without the page headers and footers that fall inside them. A.3 and A.8
+are statements in the text, not functions; it writes them as three more files,
+which only the driver of the reception statistics below includes. It is run as
 `python3 extract.py rfc3550.txt .`.
 
 ```python
-"""Write <out>/rfc3550_a1.c: the typedefs, RTP_SEQ_MOD, the per-source state, init_seq and update_seq of RFC 3550 <rfc>, without page headers and footers."""
+"""Write, into <out>, the code of RFC 3550 <rfc> Appendix A.1, A.3 and A.8:
+rfc3550_a1.c (the typedefs, RTP_SEQ_MOD, the per-source state, init_seq and update_seq, without page headers and footers),
+rfc3550_a3.inc (the three statements of A.3 that compute extended_max, expected and lost),
+rfc3550_a8_update.inc (the statements of A.8 that update the jitter, in the integer version) and
+rfc3550_a8_sample.inc (the statement of A.8 that samples the integer jitter)."""
 import sys, pathlib, re
 lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
 out = pathlib.Path(sys.argv[2])
@@ -35,6 +41,17 @@ src = clean(lines[i:find(r"^   \} source;$", i)+1])
 i = find(r"^   void init_seq\(source \*s, u_int16 seq\)")
 code = clean(lines[i:find(r"^   \}$", find(r"^   int update_seq", i))+1])
 (out/"rfc3550_a1.c").write_text("\n".join(types + mod + src + code) + "\n")
+a3 = find(r"^A\.3 Determining Number of Packets Expected and Lost")
+(out/"rfc3550_a3.inc").write_text("\n".join([
+    lines[find(r"^      extended_max = s->cycles \+ s->max_seq;$", a3)],
+    lines[find(r"^      expected = extended_max - s->base_seq \+ 1;$", a3)],
+    lines[find(r"^      lost = expected - s->received;$", a3)],
+]) + "\n")
+a8 = find(r"^A\.8 Estimating the Interarrival Jitter")
+first = find(r"^      int transit = arrival - r->ts;$", a8)
+update = lines[first:first+4] + [lines[find(r"^      s->jitter \+= d - \(\(s->jitter \+ 8\) >> 4\);$", a8)]]
+(out/"rfc3550_a8_update.inc").write_text("\n".join(update) + "\n")
+(out/"rfc3550_a8_sample.inc").write_text(lines[find(r"^      rr->jitter = s->jitter >> 4;$", a8)] + "\n")
 ```
 
 ## The program that drives it
@@ -241,44 +258,7 @@ committed. Its output is in the tests as `AppendixAStep` values.
 
 ## Copying the code out of the RFC
 
-A.3 and A.8 are statements in the text, not functions. This program writes
-`rfc3550_a1.c` as the program above does, and the statements as three files
-the driver includes where they run. It is run as
-`python3 extract.py rfc3550.txt .`.
-
-```python
-"""Write, into <out>, the code of RFC 3550 <rfc> Appendix A.1, A.3 and A.8:
-rfc3550_a1.c (the typedefs, RTP_SEQ_MOD, the per-source state, init_seq and update_seq, without page headers and footers),
-rfc3550_a3.inc (the three statements of A.3 that compute extended_max, expected and lost),
-rfc3550_a8_update.inc (the statements of A.8 that update the jitter, in the integer version) and
-rfc3550_a8_sample.inc (the statement of A.8 that samples the integer jitter)."""
-import sys, pathlib, re
-lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
-out = pathlib.Path(sys.argv[2])
-def find(pat, after=0):
-    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
-def clean(seg):
-    return [l for l in seg if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
-i = find(r"^   typedef unsigned char  u_int8;")
-types = lines[i:i+3]
-mod = [lines[find(r"^   #define RTP_SEQ_MOD")]]
-i = find(r"^   typedef struct \{$", find(r".*Per-source state information"))
-src = clean(lines[i:find(r"^   \} source;$", i)+1])
-i = find(r"^   void init_seq\(source \*s, u_int16 seq\)")
-code = clean(lines[i:find(r"^   \}$", find(r"^   int update_seq", i))+1])
-(out/"rfc3550_a1.c").write_text("\n".join(types + mod + src + code) + "\n")
-a3 = find(r"^A\.3 Determining Number of Packets Expected and Lost")
-(out/"rfc3550_a3.inc").write_text("\n".join([
-    lines[find(r"^      extended_max = s->cycles \+ s->max_seq;$", a3)],
-    lines[find(r"^      expected = extended_max - s->base_seq \+ 1;$", a3)],
-    lines[find(r"^      lost = expected - s->received;$", a3)],
-]) + "\n")
-a8 = find(r"^A\.8 Estimating the Interarrival Jitter")
-first = find(r"^      int transit = arrival - r->ts;$", a8)
-update = lines[first:first+4] + [lines[find(r"^      s->jitter \+= d - \(\(s->jitter \+ 8\) >> 4\);$", a8)]]
-(out/"rfc3550_a8_update.inc").write_text("\n".join(update) + "\n")
-(out/"rfc3550_a8_sample.inc").write_text(lines[find(r"^      rr->jitter = s->jitter >> 4;$", a8)] + "\n")
-```
+`extract.py` above writes the code of A.1 and the statements of A.3 and A.8.
 
 ## The program that drives it
 
@@ -442,6 +422,84 @@ range, with an RTP timestamp and a time of arrival of 0 for every packet:
   1001 1 0 8388609 1001 1 -8388608 0
   1001 1 0 8388610 1001 1 -8388608 0
   ```
+
+## The RTP packets: `packets/`
+
+The packets the tests pass to the session are written by aiortc 1.17.0 (see
+`../aiortc/README.md`), not by this repository. Each file under `packets/` holds
+the packets of one series, one after another, each a version 2 fixed header of
+12 octets with no payload, of SSRC 0x12345678 and payload type 0: the
+sequence numbers and RTP timestamps of the series above, one packet per line.
+The tests check that each packet carries the sequence number and RTP
+timestamp of its line. The times of arrival are not in the packets: the tests
+take them from the lines.
+
+- `clock_rate_change.bin`: the packets of the test of the clock rate changing,
+  of payload types 0 and 96.
+- `clamped_positive.bin`: 1000, 1001, then the 2800 sequence numbers of
+  `clamped_positive`.
+- `clamped_negative.bin`: 1000 and 1001; the test passes the second 8388610
+  times.
+
+Taken on 2026-12-02, with `python aiortc_packets.py series.txt packets`, where
+`series.txt` holds the series:
+
+```
+lost: 1000 0 0 1001 160 160 1002 320 320 1004 640 640 1005 800 800 1008 1280 1280 1009 1440 1440
+duplicated: 1000 0 0 1001 160 160 1002 320 320 1002 320 330 1002 320 340 1003 480 480
+reordered: 1000 0 0 1001 160 160 1003 480 470 1002 320 490 1004 640 640
+wrapped: 65533 0 0 65534 160 160 65535 320 320 0 480 480 1 640 640 3 960 960
+before_valid: 1000 0 50 1002 320 400 1003 480 480 1004 640 700 1005 800 800
+restarted: 1000 0 0 1001 160 160 1002 320 320 20000 9000 480 20001 50000 640 20002 50160 800 20003 50320 960
+restarted_after_a_packet_in_range: 1000 0 0 1001 160 160 20000 9000 320 1002 320 330 20001 50000 640 20002 50160 800
+jitter_rising_then_falling: 1000 0 0 1001 160 200 1002 320 300 1003 480 520 1004 640 900 1005 800 1060 1006 960 1220 1007 1120 1380 1008 1280 1540 1009 1440 1700
+late_before_initial: 1000 0 0 1001 160 160 1000 0 170 999 4294967136 180 1002 320 320
+```
+
+```python
+"""Write, with aiortc, the RTP packets of each series of <series.txt> to <out>/<name>.bin: version 2 fixed headers with no payload, 12 octets each, one after another, of SSRC 0x12345678 and payload type 0. Also the packets of the clock rate test (payload types 0 and 96), of the positive clamp (1000, 1001, then 2800 steps of 2999), and of the negative clamp (1000 and 1001, the second repeated by the test). Reads each file back with aiortc and prints what it read."""
+import pathlib, sys
+from aiortc.rtp import RtpPacket
+series_file, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+out.mkdir(parents=True, exist_ok=True)
+SSRC = 0x12345678
+def write(name, packets):
+    data = b"".join(RtpPacket(payload_type=pt, sequence_number=seq, timestamp=ts, ssrc=SSRC).serialize() for pt, seq, ts in packets)
+    (out / f"{name}.bin").write_bytes(data)
+    read = [RtpPacket.parse(data[i:i + 12]) for i in range(0, len(data), 12)]
+    shown = read if len(read) <= 10 else read[:3] + read[-3:]
+    print(name, len(read), [(p.version, p.payload_type, p.sequence_number, p.timestamp, hex(p.ssrc)) for p in shown])
+for line in series_file.read_text().splitlines():
+    name, numbers = line.split(":")
+    values = [int(v) for v in numbers.split()]
+    write(name, [(0, values[i], values[i + 1]) for i in range(0, len(values), 3)])
+write("clock_rate_change", [(0, 1000, 0), (0, 1001, 160), (96, 1002, 5000), (96, 1003, 6800), (0, 1004, 480), (0, 1005, 640)])
+positive, seq = [1000, 1001], 1001
+for _ in range(2800):
+    seq = (seq + 2999) % 65536
+    positive.append(seq)
+write("clamped_positive", [(0, s, 0) for s in positive])
+write("clamped_negative", [(0, 1000, 0), (0, 1001, 0)])
+```
+
+What aiortc read back from each file: its name, the number of packets, and the
+version, payload type, sequence number, RTP timestamp and SSRC of each (the
+first and last three of a long file):
+
+```
+lost 7 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1004, 640, '0x12345678'), (2, 0, 1005, 800, '0x12345678'), (2, 0, 1008, 1280, '0x12345678'), (2, 0, 1009, 1440, '0x12345678')]
+duplicated 6 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1003, 480, '0x12345678')]
+reordered 5 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1003, 480, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1004, 640, '0x12345678')]
+wrapped 6 [(2, 0, 65533, 0, '0x12345678'), (2, 0, 65534, 160, '0x12345678'), (2, 0, 65535, 320, '0x12345678'), (2, 0, 0, 480, '0x12345678'), (2, 0, 1, 640, '0x12345678'), (2, 0, 3, 960, '0x12345678')]
+before_valid 5 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1003, 480, '0x12345678'), (2, 0, 1004, 640, '0x12345678'), (2, 0, 1005, 800, '0x12345678')]
+restarted 7 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 20000, 9000, '0x12345678'), (2, 0, 20001, 50000, '0x12345678'), (2, 0, 20002, 50160, '0x12345678'), (2, 0, 20003, 50320, '0x12345678')]
+restarted_after_a_packet_in_range 6 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 20000, 9000, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 20001, 50000, '0x12345678'), (2, 0, 20002, 50160, '0x12345678')]
+jitter_rising_then_falling 10 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1002, 320, '0x12345678'), (2, 0, 1003, 480, '0x12345678'), (2, 0, 1004, 640, '0x12345678'), (2, 0, 1005, 800, '0x12345678'), (2, 0, 1006, 960, '0x12345678'), (2, 0, 1007, 1120, '0x12345678'), (2, 0, 1008, 1280, '0x12345678'), (2, 0, 1009, 1440, '0x12345678')]
+late_before_initial 5 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 0, 1000, 0, '0x12345678'), (2, 0, 999, 4294967136, '0x12345678'), (2, 0, 1002, 320, '0x12345678')]
+clock_rate_change 6 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 160, '0x12345678'), (2, 96, 1002, 5000, '0x12345678'), (2, 96, 1003, 6800, '0x12345678'), (2, 0, 1004, 480, '0x12345678'), (2, 0, 1005, 640, '0x12345678')]
+clamped_positive 2802 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 0, '0x12345678'), (2, 0, 4000, 0, '0x12345678'), (2, 0, 3595, 0, '0x12345678'), (2, 0, 6594, 0, '0x12345678'), (2, 0, 9593, 0, '0x12345678')]
+clamped_negative 2 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 0, '0x12345678')]
+```
 
 ## How the session differs, on purpose
 

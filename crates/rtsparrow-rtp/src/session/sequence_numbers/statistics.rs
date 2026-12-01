@@ -170,12 +170,14 @@ fn relative_transit_time(arrival: Arrival, clock_rate: ClockRate) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
     use core::time::Duration;
 
     use super::*;
+    use crate::packet::Packet;
     use crate::packet::Ssrc;
-    use crate::session::tests::{SSRC, config, packet_with};
+    use crate::session::tests::{SSRC, config};
     use crate::session::{Session, Source};
 
     /// What a session returned for a packet, and what it reads of the source
@@ -357,83 +359,138 @@ mod tests {
         AppendixAStep::new(1002, 320, 320, 1, 0, 4, 1002, 2, -2, 40),
     ];
 
-    /// What a session returns and reads for packets of payload type 0, at
-    /// 8000 Hz, from one source, each arriving at `now` of its time of
-    /// arrival.
-    fn readings(steps: impl IntoIterator<Item = (u16, u32, u32)>) -> Vec<Reading> {
+    /// What a session returns and reads for packets of one source, each
+    /// arriving at `now` of its time of arrival, in RTP timestamp units of
+    /// 8000 Hz.
+    fn readings<'a>(packets: impl IntoIterator<Item = (&'a [u8], u32)>) -> Vec<Reading> {
         let mut session = Session::new(config());
-        steps
+        packets
             .into_iter()
-            .map(|(sequence_number, timestamp, arrival)| {
-                let bytes = packet_with(SSRC, 0, sequence_number, timestamp);
+            .map(|(bytes, arrival)| {
                 let now = Duration::from_micros(u64::from(arrival).checked_mul(125).unwrap());
-                let returned = session.handle_rtp_packet(now, &bytes).is_ok();
+                let returned = session.handle_rtp_packet(now, bytes).is_ok();
                 Reading::of(returned, session.source(Ssrc::from(SSRC)).unwrap())
             })
             .collect()
     }
 
-    /// Asserts that a session reads the source of the packets of `steps` as
-    /// the code of Appendix A does.
-    fn assert_reads_as_appendix_a(steps: &[AppendixAStep]) {
+    /// The packets aiortc wrote for a series, each a fixed header of 12
+    /// octets; see tests/fixtures/rfc3550-appendix-a/README.md.
+    fn packets(bytes: &[u8]) -> Vec<&[u8]> {
+        bytes.chunks_exact(12).collect()
+    }
+
+    /// The sequence number and RTP timestamp of each packet.
+    fn numbers(packets: &[&[u8]]) -> Vec<(u16, u32)> {
+        packets
+            .iter()
+            .map(|bytes| {
+                let packet = Packet::decode(bytes).unwrap();
+                (packet.sequence_number(), packet.timestamp().get())
+            })
+            .collect()
+    }
+
+    /// Asserts that `bytes` holds the packets of `steps`, and that a session
+    /// reads their source as the code of Appendix A does.
+    fn assert_reads_as_appendix_a(bytes: &[u8], steps: &[AppendixAStep]) {
+        let packets = packets(bytes);
+        let arrivals = steps.iter().map(|step| step.arrival);
         assert_eq!(
-            readings(
+            (
+                numbers(&packets),
+                readings(packets.iter().copied().zip(arrivals))
+            ),
+            (
                 steps
                     .iter()
-                    .map(|step| (step.sequence_number, step.timestamp, step.arrival))
-            ),
-            steps.iter().map(AppendixAStep::reading).collect::<Vec<_>>()
+                    .map(|step| (step.sequence_number, step.timestamp))
+                    .collect::<Vec<_>>(),
+                steps.iter().map(AppendixAStep::reading).collect::<Vec<_>>()
+            )
         );
     }
 
     #[test]
     fn packets_missing_are_counted_lost() {
-        assert_reads_as_appendix_a(&LOST);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
+            &LOST,
+        );
     }
 
     #[test]
     fn duplicate_packets_make_the_number_lost_negative() {
-        assert_reads_as_appendix_a(&DUPLICATED);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"),
+            &DUPLICATED,
+        );
     }
 
     #[test]
     fn a_packet_that_arrives_late_is_not_lost_and_updates_the_jitter_in_order_of_arrival() {
-        assert_reads_as_appendix_a(&REORDERED);
-        assert_reads_as_appendix_a(&LATE_BEFORE_INITIAL);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/reordered.bin"),
+            &REORDERED,
+        );
+        assert_reads_as_appendix_a(
+            include_bytes!(
+                "../../../tests/fixtures/rfc3550-appendix-a/packets/late_before_initial.bin"
+            ),
+            &LATE_BEFORE_INITIAL,
+        );
     }
 
     #[test]
     fn a_wrap_of_the_sequence_number_counts_a_cycle_of_the_extended_highest_sequence_number_received()
      {
-        assert_reads_as_appendix_a(&WRAPPED);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
+            &WRAPPED,
+        );
     }
 
     #[test]
     fn packets_before_the_source_is_valid_are_not_counted() {
-        assert_reads_as_appendix_a(&BEFORE_VALID);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/before_valid.bin"),
+            &BEFORE_VALID,
+        );
     }
 
     #[test]
     fn a_new_packet_sequence_starts_the_packet_loss_statistics_over_and_keeps_the_jitter() {
-        assert_reads_as_appendix_a(&RESTARTED);
-        assert_reads_as_appendix_a(&RESTARTED_AFTER_A_PACKET_IN_RANGE);
+        assert_reads_as_appendix_a(
+            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"),
+            &RESTARTED,
+        );
+        assert_reads_as_appendix_a(
+            include_bytes!(
+                "../../../tests/fixtures/rfc3550-appendix-a/packets/restarted_after_a_packet_in_range.bin"
+            ),
+            &RESTARTED_AFTER_A_PACKET_IN_RANGE,
+        );
     }
 
     #[test]
     fn the_jitter_rises_with_the_variation_of_the_transit_time_and_falls_when_it_is_steady() {
-        assert_reads_as_appendix_a(&JITTER_RISING_THEN_FALLING);
+        assert_reads_as_appendix_a(
+            include_bytes!(
+                "../../../tests/fixtures/rfc3550-appendix-a/packets/jitter_rising_then_falling.bin"
+            ),
+            &JITTER_RISING_THEN_FALLING,
+        );
     }
 
     #[test]
     fn the_cumulative_number_of_packets_lost_is_clamped_at_the_largest_positive_24_bit_value() {
-        // 2800 packets each 2999 ahead of the one before: the series and the
-        // output of the code are in tests/fixtures/rfc3550-appendix-a/README.md.
-        let mut sequence_number = 1001_u16;
-        let series = [1000, 1001].into_iter().chain((0..2800).map(|_| {
-            sequence_number = sequence_number.wrapping_add(2999);
-            sequence_number
-        }));
-        let readings = readings(series.map(|sequence_number| (sequence_number, 0, 0)));
+        // 1000, 1001, then 2800 packets each 2999 ahead of the one before:
+        // the series and the output of the code are in
+        // tests/fixtures/rfc3550-appendix-a/README.md.
+        let packets = packets(include_bytes!(
+            "../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_positive.bin"
+        ));
+        let readings = readings(packets.iter().map(|&bytes| (bytes, 0)));
         let last_three = [
             AppendixAStep::new(3595, 0, 0, 1, 0, 2799, 8_392_203, 8_391_203, 8_388_404, 0),
             AppendixAStep::new(6594, 0, 0, 1, 0, 2800, 8_395_202, 8_394_202, 8_388_607, 0),
@@ -447,11 +504,16 @@ mod tests {
 
     #[test]
     fn the_cumulative_number_of_packets_lost_is_clamped_at_the_smallest_negative_24_bit_value() {
-        // 8388610 duplicates of the packet that makes the source valid: the
-        // series and the output of the code are in
+        // 1000, then 8388610 duplicates of 1001, the packet that makes the
+        // source valid: the series and the output of the code are in
         // tests/fixtures/rfc3550-appendix-a/README.md.
-        let series = core::iter::once(1000).chain(core::iter::repeat_n(1001, 8_388_610));
-        let readings = readings(series.map(|sequence_number| (sequence_number, 0, 0)));
+        let [first, duplicated]: [&[u8]; 2] = packets(include_bytes!(
+            "../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_negative.bin"
+        ))
+        .try_into()
+        .unwrap();
+        let series = core::iter::once(first).chain(core::iter::repeat_n(duplicated, 8_388_610));
+        let readings = readings(series.map(|bytes| (bytes, 0)));
         let last_three = [
             AppendixAStep::new(1001, 0, 0, 1, 0, 8_388_608, 1001, 1, -8_388_607, 0),
             AppendixAStep::new(1001, 0, 0, 1, 0, 8_388_609, 1001, 1, -8_388_608, 0),
@@ -484,21 +546,18 @@ mod tests {
         // 1004   0     480   80 ms  (7200-480) - (-1400) = 8120       4387 - 274 + 8120 = 12233   764
         //                           transit 640-480 = 160
         // 1005   0     640  100 ms  (800-640) - 160 = 0               12233 - 765 + 0 = 11468     716
-        let packets = [
-            (1000, 0, 0, 0),
-            (1001, 0, 160, 20),
-            (1002, 96, 5000, 40),
-            (1003, 96, 6800, 60),
-            (1004, 0, 480, 80),
-            (1005, 0, 640, 100),
-        ];
+        // The packets are those aiortc wrote; see
+        // tests/fixtures/rfc3550-appendix-a/README.md.
+        let packets = packets(include_bytes!(
+            "../../../tests/fixtures/rfc3550-appendix-a/packets/clock_rate_change.bin"
+        ));
         let mut session = Session::new(config());
         let jitter: Vec<u32> = packets
-            .into_iter()
-            .map(|(sequence_number, payload_type, timestamp, milliseconds)| {
-                let bytes = packet_with(SSRC, payload_type, sequence_number, timestamp);
+            .iter()
+            .zip([0, 20, 40, 60, 80, 100])
+            .map(|(bytes, milliseconds)| {
                 session
-                    .handle_rtp_packet(Duration::from_millis(milliseconds), &bytes)
+                    .handle_rtp_packet(Duration::from_millis(milliseconds), bytes)
                     .unwrap();
                 session
                     .source(Ssrc::from(SSRC))
@@ -506,7 +565,25 @@ mod tests {
                     .interarrival_jitter()
             })
             .collect();
-        assert_eq!(jitter, [0, 0, 292, 274, 764, 716]);
+        let payload_types: Vec<u8> = packets
+            .iter()
+            .map(|bytes| Packet::decode(bytes).unwrap().payload_type().get())
+            .collect();
+        assert_eq!(
+            (numbers(&packets), payload_types, jitter),
+            (
+                vec![
+                    (1000, 0),
+                    (1001, 160),
+                    (1002, 5000),
+                    (1003, 6800),
+                    (1004, 480),
+                    (1005, 640)
+                ],
+                vec![0, 0, 96, 96, 0, 0],
+                vec![0, 0, 292, 274, 764, 716]
+            )
+        );
     }
 
     #[test]
