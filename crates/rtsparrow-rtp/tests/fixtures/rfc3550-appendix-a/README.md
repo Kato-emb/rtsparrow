@@ -1,0 +1,467 @@
+# Sequence numbers and reception statistics through the code of RFC 3550 Appendix A
+
+The session tests (`src/session.rs`) compare what a session returns for a
+series of sequence numbers with what the code of RFC 3550 Appendix A.1,
+`init_seq` and `update_seq`, does with them. That code is an independent
+implementation of the procedure the session follows. It is not committed here:
+it is copied out of the RFC, built, and run as below. Its output is in the tests
+as `A1Step` values.
+
+- Compilers: `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` and `Ubuntu clang version
+  21.1.8 (6ubuntu1)`, with `-std=c99 -Wall`. Both printed the same output.
+- Taken on 2026-12-01.
+
+## Copying the code out of the RFC
+
+This program writes `rfc3550_a1.c`: the integer typedefs, `RTP_SEQ_MOD`, the
+per-source state `source`, `init_seq` and `update_seq`, as RFC 3550 prints
+them, without the page headers and footers that fall inside them. It is run as
+`python3 extract.py rfc3550.txt .`.
+
+```python
+"""Write <out>/rfc3550_a1.c: the typedefs, RTP_SEQ_MOD, the per-source state, init_seq and update_seq of RFC 3550 <rfc>, without page headers and footers."""
+import sys, pathlib, re
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+out = pathlib.Path(sys.argv[2])
+def find(pat, after=0):
+    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
+def clean(seg):
+    return [l for l in seg if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
+i = find(r"^   typedef unsigned char  u_int8;")
+types = lines[i:i+3]
+mod = [lines[find(r"^   #define RTP_SEQ_MOD")]]
+i = find(r"^   typedef struct \{$", find(r".*Per-source state information"))
+src = clean(lines[i:find(r"^   \} source;$", i)+1])
+i = find(r"^   void init_seq\(source \*s, u_int16 seq\)")
+code = clean(lines[i:find(r"^   \}$", find(r"^   int update_seq", i))+1])
+(out/"rfc3550_a1.c").write_text("\n".join(types + mod + src + code) + "\n")
+```
+
+## The program that drives it
+
+For the first sequence number, it does the initialization that Appendix A.1
+gives for a new source, then calls `update_seq` for every sequence number:
+
+```c
+/* Reads the sequence numbers of one source, one per line, from standard
+ * input, and passes each to update_seq of RFC 3550 Appendix A.1, after the
+ * initialization the appendix gives for a new source. Prints for each:
+ *   <seq> <update_seq result> <max_seq> <cycles> <probation> <restart>
+ * where <restart> is 1 when update_seq called init_seq for a valid source
+ * (its "two sequential packets" branch), and 0 otherwise. */
+#include <stdio.h>
+#include "rfc3550_a1.c"
+int main(void) {
+    source s; unsigned seq; int first = 1;
+    while (scanf("%u", &seq) == 1) {
+        if (first) {
+            init_seq(&s, seq);
+            s.max_seq = seq - 1;
+            s.probation = 2; /* MIN_SEQUENTIAL */
+            first = 0;
+        }
+        u_int32 probation = s.probation, bad_seq = s.bad_seq;
+        int result = update_seq(&s, (u_int16)seq);
+        int restart = probation == 0 && seq == bad_seq && s.bad_seq == RTP_SEQ_MOD + 1;
+        printf("%u %d %u %u %u %d\n", seq, result, s.max_seq, s.cycles, s.probation, restart);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o a1 harness.c` (and the same with `clang`),
+it was given each series below, one number per line, on standard input.
+
+## The series and the output
+
+Each column of the output is, in order: the sequence number; what `update_seq`
+returned; then `max_seq`, `cycles` and `probation` after it; and whether it
+restarted a valid source.
+
+```
+consecutive: 1000 1001 1002 1003 1004
+out_of_sequence_before_valid: 1000 1002 1003 1004
+reordered: 1000 1001 1003 1002 1004
+duplicated: 1000 1001 1002 1002 1001 1003
+wrapped: 65533 65534 65535 0 1
+late_across_the_wrap: 65533 65534 0 65535 1
+small_gap: 1000 1001 1005 1010
+max_dropout: 1000 1001 4000 7000
+max_misorder: 1000 1001 902 901
+restarted: 1000 1001 20000 20001 20002 1002
+restarted_after_a_packet_in_range: 1000 1001 20000 1002 20001 20002
+first_sequence_number_zero: 0 1 2
+out_of_range_before_valid: 1000 20000 20001 40000
+out_of_sequence_in_range_before_valid: 1000 1002 5002 5003 9000
+wrapped_before_valid: 65535 0 20000
+ffmpeg_pcmu_in_order: 65534 65535 0
+ffmpeg_pcmu_first_two_swapped: 65535 65534 0
+ffmpeg_pcmu_last_two_swapped: 65534 0 65535
+```
+
+```
+== consecutive
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+1002 1 1002 0 0 0
+1003 1 1003 0 0 0
+1004 1 1004 0 0 0
+== out_of_sequence_before_valid
+1000 0 1000 0 1 0
+1002 0 1002 0 1 0
+1003 1 1003 0 0 0
+1004 1 1004 0 0 0
+== reordered
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+1003 1 1003 0 0 0
+1002 1 1003 0 0 0
+1004 1 1004 0 0 0
+== duplicated
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+1002 1 1002 0 0 0
+1002 1 1002 0 0 0
+1001 1 1002 0 0 0
+1003 1 1003 0 0 0
+== wrapped
+65533 0 65533 0 1 0
+65534 1 65534 0 0 0
+65535 1 65535 0 0 0
+0 1 0 65536 0 0
+1 1 1 65536 0 0
+== late_across_the_wrap
+65533 0 65533 0 1 0
+65534 1 65534 0 0 0
+0 1 0 65536 0 0
+65535 1 0 65536 0 0
+1 1 1 65536 0 0
+== small_gap
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+1005 1 1005 0 0 0
+1010 1 1010 0 0 0
+== max_dropout
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+4000 1 4000 0 0 0
+7000 0 4000 0 0 0
+== max_misorder
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+902 1 1001 0 0 0
+901 0 1001 0 0 0
+== restarted
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+20000 0 1001 0 0 0
+20001 1 20001 0 0 1
+20002 1 20002 0 0 0
+1002 0 20002 0 0 0
+== restarted_after_a_packet_in_range
+1000 0 1000 0 1 0
+1001 1 1001 0 0 0
+20000 0 1001 0 0 0
+1002 1 1002 0 0 0
+20001 1 20001 0 0 1
+20002 1 20002 0 0 0
+== first_sequence_number_zero
+0 0 0 0 1 0
+1 1 1 0 0 0
+2 1 2 0 0 0
+== out_of_range_before_valid
+1000 0 1000 0 1 0
+20000 0 20000 0 1 0
+20001 1 20001 0 0 0
+40000 0 20001 0 0 0
+== out_of_sequence_in_range_before_valid
+1000 0 1000 0 1 0
+1002 0 1002 0 1 0
+5002 0 5002 0 1 0
+5003 1 5003 0 0 0
+9000 0 5003 0 0 0
+== wrapped_before_valid
+65535 0 65535 0 1 0
+0 0 0 0 1 0
+20000 0 20000 0 1 0
+== ffmpeg_pcmu_in_order
+65534 0 65534 0 1 0
+65535 1 65535 0 0 0
+0 1 0 65536 0 0
+== ffmpeg_pcmu_first_two_swapped
+65535 0 65535 0 1 0
+65534 0 65534 0 1 0
+0 0 0 0 1 0
+== ffmpeg_pcmu_last_two_swapped
+65534 0 65534 0 1 0
+0 0 0 0 1 0
+65535 0 65535 0 1 0
+```
+
+The `ffmpeg_pcmu_*` series are the sequence numbers of the three PCMU packets in
+`../ffmpeg/pcmu/`, in the order the test passes them.
+
+## How the session differs, on purpose
+
+- A packet for which `update_seq` returns 0 while `probation` stays above 0 is
+  returned as any other, not discarded.
+- The extended sequence number of a packet is `cycles` plus its sequence
+  number, one cycle less for a packet behind `max_seq` from before a wrap. It
+  starts far above 0, so that packets from before the first one received, a
+  cycle down each time one crosses a wrap backward, stay above 0.
+- Before the source is valid, the code keeps `cycles` at 0. The session gives
+  each packet the cycle of the packet before, moved as a valid source moves
+  it: to the next cycle where the packet is less than 3000 ahead and wrapped,
+  or neither ahead nor behind; to the cycle before where it is less than 100
+  behind and from before a wrap. The packets order as they would once the
+  source is valid.
+- Where `update_seq` takes a packet as the valid start of a new packet
+  sequence and sets `cycles` back to 0, the session moves on to the cycle after
+  the one it was in, so that the packets of the new sequence order after all
+  the packets before it.
+- Before a source is valid, the sequence number after 65535 is 0. In the code,
+  `seq == s->max_seq + 1` promotes `max_seq` to `int`, compares 0 with 65536,
+  and starts the count over. The series `wrapped_before_valid` shows it:
+  `probation` stays 1 on all three lines, so the code takes 20000 while the
+  source is still not valid, where the session, which 0 made valid, finds 20000
+  out of the acceptable range.
+
+# Reception statistics: Appendix A.1, A.3 and A.8
+
+The tests of the reception statistics (`src/session/sequence_numbers/statistics.rs`)
+compare what a source reads after each packet with what the code of RFC 3550
+Appendix A.1 (`init_seq`, `update_seq`), A.3 (the packets expected and lost)
+and A.8 (the interarrival jitter, in its integer version) does with the same
+packets. As above, the code is copied out of the RFC, built and run, and not
+committed. Its output is in the tests as `AppendixAStep` values.
+
+- Compilers: `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` and `Ubuntu clang version
+  21.1.8 (6ubuntu1)`, with `-std=c99 -Wall`. Both printed the same output.
+- Taken on 2026-12-02.
+
+## Copying the code out of the RFC
+
+A.3 and A.8 are statements in the text, not functions. This program writes
+`rfc3550_a1.c` as the program above does, and the statements as three files
+the driver includes where they run. It is run as
+`python3 extract.py rfc3550.txt .`.
+
+```python
+"""Write, into <out>, the code of RFC 3550 <rfc> Appendix A.1, A.3 and A.8:
+rfc3550_a1.c (the typedefs, RTP_SEQ_MOD, the per-source state, init_seq and update_seq, without page headers and footers),
+rfc3550_a3.inc (the three statements of A.3 that compute extended_max, expected and lost),
+rfc3550_a8_update.inc (the statements of A.8 that update the jitter, in the integer version) and
+rfc3550_a8_sample.inc (the statement of A.8 that samples the integer jitter)."""
+import sys, pathlib, re
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+out = pathlib.Path(sys.argv[2])
+def find(pat, after=0):
+    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
+def clean(seg):
+    return [l for l in seg if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
+i = find(r"^   typedef unsigned char  u_int8;")
+types = lines[i:i+3]
+mod = [lines[find(r"^   #define RTP_SEQ_MOD")]]
+i = find(r"^   typedef struct \{$", find(r".*Per-source state information"))
+src = clean(lines[i:find(r"^   \} source;$", i)+1])
+i = find(r"^   void init_seq\(source \*s, u_int16 seq\)")
+code = clean(lines[i:find(r"^   \}$", find(r"^   int update_seq", i))+1])
+(out/"rfc3550_a1.c").write_text("\n".join(types + mod + src + code) + "\n")
+a3 = find(r"^A\.3 Determining Number of Packets Expected and Lost")
+(out/"rfc3550_a3.inc").write_text("\n".join([
+    lines[find(r"^      extended_max = s->cycles \+ s->max_seq;$", a3)],
+    lines[find(r"^      expected = extended_max - s->base_seq \+ 1;$", a3)],
+    lines[find(r"^      lost = expected - s->received;$", a3)],
+]) + "\n")
+a8 = find(r"^A\.8 Estimating the Interarrival Jitter")
+first = find(r"^      int transit = arrival - r->ts;$", a8)
+update = lines[first:first+4] + [lines[find(r"^      s->jitter \+= d - \(\(s->jitter \+ 8\) >> 4\);$", a8)]]
+(out/"rfc3550_a8_update.inc").write_text("\n".join(update) + "\n")
+(out/"rfc3550_a8_sample.inc").write_text(lines[find(r"^      rr->jitter = s->jitter >> 4;$", a8)] + "\n")
+```
+
+## The program that drives it
+
+```c
+/* Reads the packets of one source, one per line, from standard input:
+ *   <sequence number> <RTP timestamp> <arrival, in RTP timestamp units>
+ * and passes each to update_seq of RFC 3550 Appendix A.1, after the
+ * initialization the appendix gives for a new source. For a packet that
+ * update_seq counts (it returns 1), the jitter is updated by the integer
+ * version of Appendix A.8, except for the packet that makes the source valid:
+ * it has no packet before it, the jitter starts at 0, and its relative transit
+ * time is only kept. A new packet sequence (init_seq for a valid source)
+ * leaves the jitter and the relative transit time as they are. Prints for each:
+ *   <seq> <update_seq result> <probation> <received> <extended_max> <expected> <lost> <jitter>
+ * where extended_max, expected and lost are those of Appendix A.3, lost
+ * clamped to 24 bits as A.3 describes, and jitter the sample of A.8. */
+#include <stdio.h>
+#include "rfc3550_a1.c"
+typedef struct { u_int32 jitter; } report_block;
+typedef struct { u_int32 ts; } header;
+int main(void) {
+    source state, *s = &state; unsigned seq, ts, arrival; int first = 1, validated = 0;
+    while (scanf("%u %u %u", &seq, &ts, &arrival) == 3) {
+        if (first) {
+            init_seq(s, seq);
+            s->max_seq = seq - 1;
+            s->probation = 2; /* MIN_SEQUENTIAL */
+            first = 0;
+        }
+        int result = update_seq(s, (u_int16)seq);
+        if (result == 1) {
+            if (!validated) {
+                s->jitter = 0;
+                s->transit = arrival - ts;
+                validated = 1;
+            } else {
+                header h = { ts }, *r = &h;
+#include "rfc3550_a8_update.inc"
+            }
+        }
+        u_int32 extended_max, expected; int lost;
+#include "rfc3550_a3.inc"
+        if (lost > 0x7fffff) lost = 0x7fffff;
+        if (lost < -0x800000) lost = -0x800000;
+        report_block b, *rr = &b;
+#include "rfc3550_a8_sample.inc"
+        printf("%u %d %u %u %u %u %d %u\n", seq, result, s->probation, s->received,
+               extended_max, expected, lost, b.jitter);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o harness harness.c` (and the same with
+`clang`), it was given each series below on standard input, as lines of three
+numbers: the sequence number, the RTP timestamp, and the time of arrival in
+RTP timestamp units. The tests send each as a packet of payload type 0, at
+8000 Hz, that arrives at `now` = time of arrival × 125 µs.
+
+```
+lost: 1000 0 0 1001 160 160 1002 320 320 1004 640 640 1005 800 800 1008 1280 1280 1009 1440 1440
+duplicated: 1000 0 0 1001 160 160 1002 320 320 1002 320 330 1002 320 340 1003 480 480
+reordered: 1000 0 0 1001 160 160 1003 480 470 1002 320 490 1004 640 640
+wrapped: 65533 0 0 65534 160 160 65535 320 320 0 480 480 1 640 640 3 960 960
+before_valid: 1000 0 50 1002 320 400 1003 480 480 1004 640 700 1005 800 800
+restarted: 1000 0 0 1001 160 160 1002 320 320 20000 9000 480 20001 50000 640 20002 50160 800 20003 50320 960
+restarted_after_a_packet_in_range: 1000 0 0 1001 160 160 20000 9000 320 1002 320 330 20001 50000 640 20002 50160 800
+jitter_rising_then_falling: 1000 0 0 1001 160 200 1002 320 300 1003 480 520 1004 640 900 1005 800 1060 1006 960 1220 1007 1120 1380 1008 1280 1540 1009 1440 1700
+late_before_initial: 1000 0 0 1001 160 160 1000 0 170 999 4294967136 180 1002 320 320
+```
+
+Each column of the output is, in order: the sequence number; what `update_seq`
+returned; `probation` and `received` after it; `extended_max`, `expected` and
+`lost` (clamped) of A.3; and the jitter of A.8.
+
+```
+== lost
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1002 1 0 2 1002 2 0 0
+1004 1 0 3 1004 4 1 0
+1005 1 0 4 1005 5 1 0
+1008 1 0 5 1008 8 3 0
+1009 1 0 6 1009 9 3 0
+== duplicated
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1002 1 0 2 1002 2 0 0
+1002 1 0 3 1002 2 -1 0
+1002 1 0 4 1002 2 -2 1
+1003 1 0 5 1003 3 -2 2
+== reordered
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1003 1 0 2 1003 3 1 0
+1002 1 0 3 1003 3 0 11
+1004 1 0 4 1004 4 0 21
+== late_before_initial
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1000 1 0 2 1001 1 -1 10
+999 1 0 3 1001 1 -2 20
+1002 1 0 4 1002 2 -2 40
+== wrapped
+65533 0 1 0 65533 1 1 0
+65534 1 0 1 65534 1 0 0
+65535 1 0 2 65535 2 0 0
+0 1 0 3 65536 3 0 0
+1 1 0 4 65537 4 0 0
+3 1 0 5 65539 6 1 0
+== before_valid
+1000 0 1 0 1000 1 1 0
+1002 0 1 0 1002 3 3 0
+1003 1 0 1 1003 1 0 0
+1004 1 0 2 1004 2 0 3
+1005 1 0 3 1005 3 0 7
+== restarted
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1002 1 0 2 1002 2 0 0
+20000 0 0 2 1002 2 0 0
+20001 1 0 1 20001 1 0 3085
+20002 1 0 2 20002 2 0 2892
+20003 1 0 3 20003 3 0 2711
+== restarted_after_a_packet_in_range
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+20000 0 0 1 1001 1 0 0
+1002 1 0 2 1002 2 0 0
+20001 1 0 1 20001 1 0 3086
+20002 1 0 2 20002 2 0 2893
+== jitter_rising_then_falling
+1000 0 1 0 1000 1 1 0
+1001 1 0 1 1001 1 0 0
+1002 1 0 2 1002 2 0 3
+1003 1 0 3 1003 3 0 7
+1004 1 0 4 1004 4 0 20
+1005 1 0 5 1005 5 0 19
+1006 1 0 6 1006 6 0 18
+1007 1 0 7 1007 7 0 16
+1008 1 0 8 1008 8 0 15
+1009 1 0 9 1009 9 0 14
+```
+
+Two series test the clamping of `lost` at both ends of the 24-bit signed
+range, with an RTP timestamp and a time of arrival of 0 for every packet:
+
+- `clamped_positive`: 1000, 1001, then 2800 sequence numbers each 2999 ahead
+  of the one before (wrapping at 65536). The last three lines of the output:
+
+  ```
+  3595 1 0 2799 8392203 8391203 8388404 0
+  6594 1 0 2800 8395202 8394202 8388607 0
+  9593 1 0 2801 8398201 8397201 8388607 0
+  ```
+
+- `clamped_negative`: 1000, then 1001 8388610 times. The last three lines:
+
+  ```
+  1001 1 0 8388608 1001 1 -8388607 0
+  1001 1 0 8388609 1001 1 -8388608 0
+  1001 1 0 8388610 1001 1 -8388608 0
+  ```
+
+## How the session differs, on purpose
+
+- As for A.1 above. The series here keep away from those differences, except
+  that a source reads 0 for each statistic until it is valid, where the code
+  computes them from `base_seq` and `received` of before.
+- The code of A.8 takes the first packet against a `transit` of 0. The
+  session has no packet before the one that makes the source valid: that
+  packet leaves the jitter at 0 and only sets the relative transit time. The
+  driver does the same.
+- The code keeps the jitter, 16 times scaled, in 32 bits, which wrap where the
+  difference of relative transit times passes 2^28. The session keeps it in 64
+  bits, which do not. The series stay below that.
+- Neither the code nor the session touches the jitter or the relative transit
+  time at a new packet sequence: the first packet of it updates the jitter
+  against the last packet before.
+
+## The clock rate changing
+
+The code has a single clock rate. The test
+`the_jitter_takes_the_relative_transit_time_of_the_packet_before_in_its_clock_rate`
+instead takes its expected values from the formula of RFC 7160 §4.3, worked
+by hand in the comment of the test.

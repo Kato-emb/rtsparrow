@@ -2,15 +2,19 @@
 //! packets of one source in order, and of several sources taking turns. Each is
 //! measured per packet. The session is created before the measurement; adding
 //! its sources is measured, and over the long series it is a small share.
+//! Each packet arrives a millisecond after the one before, and its source
+//! counts it in its reception statistics once it is valid.
 //!
 //! The short series are the unit tests' test data: the H.264 packets `FFmpeg`
 //! sent, and those taking turns with its PCMU packets. The long series are
 //! built here, as headers alone: one source, and 16 sources taking turns.
 
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
-use rtsparrow_rtp::session::{Config, Session};
+use rtsparrow_rtp::packet::PayloadType;
+use rtsparrow_rtp::session::{ClockRate, Config, Session};
 
 const H264: [&[u8]; 9] = [
     include_bytes!("../tests/fixtures/ffmpeg/h264/0000.bin"),
@@ -66,7 +70,21 @@ fn main() {
         ("sixteen_sources_long", &sixteen_sources_long),
     ];
 
-    let mut group = criterion.benchmark_group("handle_rtp");
+    #[expect(
+        clippy::unwrap_used,
+        reason = "96 and 0 are payload types, and the clock rates are above 0"
+    )]
+    let config = Config::new()
+        .with_clock_rate(
+            PayloadType::try_from(96).unwrap(),
+            ClockRate::try_from(90_000).unwrap(),
+        )
+        .with_clock_rate(
+            PayloadType::try_from(0).unwrap(),
+            ClockRate::try_from(8000).unwrap(),
+        );
+
+    let mut group = criterion.benchmark_group("handle_rtp_packet");
     for (name, packets) in series {
         group.throughput(Throughput::Elements(
             packets.len().try_into().unwrap_or(u64::MAX),
@@ -76,10 +94,14 @@ fn main() {
             packets,
             |bencher, packets| {
                 bencher.iter_batched_ref(
-                    || Session::new(Config::new()),
+                    || Session::new(config.clone()),
                     |session| {
+                        let mut now = Duration::ZERO;
                         for bytes in packets {
-                            let _ = black_box(session.handle_rtp(black_box(bytes)));
+                            now = now.saturating_add(Duration::from_millis(1));
+                            let _ = black_box(
+                                session.handle_rtp_packet(black_box(now), black_box(bytes)),
+                            );
                         }
                     },
                     BatchSize::SmallInput,

@@ -15,7 +15,7 @@ const SENDER_REPORT_HEAD_LEN: usize = 24;
 /// The octets of one reception report block.
 const REPORT_BLOCK_LEN: usize = 24;
 /// The values of the 24-bit signed cumulative number of packets lost.
-const CUMULATIVE_NUMBER_OF_PACKETS_LOST: RangeInclusive<i32> = -0x80_0000..=0x7f_ffff;
+pub(crate) const CUMULATIVE_NUMBER_OF_PACKETS_LOST: RangeInclusive<i32> = -0x80_0000..=0x7f_ffff;
 
 /// The statistics an active sender reports: what it has sent, and what it has
 /// received from other sources.
