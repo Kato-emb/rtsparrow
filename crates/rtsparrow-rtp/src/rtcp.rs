@@ -81,7 +81,8 @@ pub enum Packet<'a> {
     Goodbye(Goodbye<'a>),
     /// An application-defined packet.
     ApplicationDefined(ApplicationDefined<'a>),
-    /// A packet of a type this crate has no type for, kept as it is.
+    /// A packet of a type this crate has no type for, kept as its packet
+    /// type, its count, and the octets after its RTCP header without padding.
     Unknown(Unknown<'a>),
 }
 
@@ -199,7 +200,8 @@ impl From<u8> for PacketType {
     }
 }
 
-/// An RTCP packet of a type this crate has no type for, kept as it is.
+/// An RTCP packet of a type this crate has no type for, kept as its packet
+/// type, its count, and the octets after its RTCP header without padding.
 ///
 /// A packet of a type the crate has a type for, such as
 /// [`PacketType::SENDER_REPORT`], does not encode as one. A packet read with
@@ -680,12 +682,19 @@ mod tests {
     // Written and read by aiortc; see tests/fixtures/aiortc/README.md.
     const AIORTC_SOURCE_DESCRIPTION: &[u8] =
         include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
-    // Written by this crate from `encoded_values`, and read by aiortc and
-    // Pion; see tests/fixtures/encode/README.md.
-    const ENCODED: [&[u8]; 3] = [
-        include_bytes!("../tests/fixtures/encode/rtcp/0000.bin"),
-        include_bytes!("../tests/fixtures/encode/rtcp/0001.bin"),
-        include_bytes!("../tests/fixtures/encode/rtcp/0002.bin"),
+    // Written by Pion from the values of `written_values`; see
+    // tests/fixtures/pion/README.md.
+    const PION_WRITTEN: [&[u8]; 4] = [
+        include_bytes!("../tests/fixtures/pion/rtcp/0004.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0005.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0006.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0007.bin"),
+    ];
+    // Written by aiortc from the first two values of `written_values`, which
+    // are all it can write; see tests/fixtures/aiortc/README.md.
+    const AIORTC_WRITTEN: [&[u8]; 2] = [
+        include_bytes!("../tests/fixtures/aiortc/rtcp/0005.bin"),
+        include_bytes!("../tests/fixtures/aiortc/rtcp/0006.bin"),
     ];
 
     /// Everything an SDES item reads as: the SSRC or CSRC, the item type and
@@ -746,33 +755,42 @@ mod tests {
             .collect()
     }
 
-    /// The encoded length of a sender report, a receiver report or an unknown
-    /// packet.
-    fn encoded_len(packet: &Read<'_>) -> usize {
-        match packet {
-            Read::SenderReport(report) => report.encoded_len(),
-            Read::ReceiverReport(report) => report.encoded_len(),
-            Read::Unknown(packet) => packet.encoded_len(),
+    /// Encodes a sender report, a receiver report or an unknown packet into a
+    /// buffer of its encoded length, and returns that length with the octets
+    /// written; `None` for a packet that has no `encode`.
+    fn encode_with_len(packet: &Read<'_>) -> Option<(usize, Result<Vec<u8>, EncodeError>)> {
+        let mut dst;
+        let written = match packet {
+            Read::SenderReport(report) => {
+                dst = vec![0; report.encoded_len()];
+                report.encode(&mut dst)
+            }
+            Read::ReceiverReport(report) => {
+                dst = vec![0; report.encoded_len()];
+                report.encode(&mut dst)
+            }
+            Read::Unknown(packet) => {
+                dst = vec![0; packet.encoded_len()];
+                packet.encode(&mut dst)
+            }
             Read::SourceDescription { .. }
             | Read::Goodbye { .. }
-            | Read::ApplicationDefined { .. } => 0,
-        }
+            | Read::ApplicationDefined { .. } => return None,
+        };
+        let encoded_len = dst.len();
+        let encoded = written.map(|written| {
+            dst.truncate(written);
+            dst
+        });
+        Some((encoded_len, encoded))
     }
 
-    /// Encodes a sender report, a receiver report or an unknown packet into a
-    /// buffer of its encoded length, and returns the octets written.
+    /// The octets [`encode_with_len`] writes; the test fails for a packet that
+    /// has no `encode`.
     fn encode(packet: &Read<'_>) -> Result<Vec<u8>, EncodeError> {
-        let mut dst = vec![0; encoded_len(packet)];
-        let written = match packet {
-            Read::SenderReport(report) => report.encode(&mut dst),
-            Read::ReceiverReport(report) => report.encode(&mut dst),
-            Read::Unknown(packet) => packet.encode(&mut dst),
-            Read::SourceDescription { .. }
-            | Read::Goodbye { .. }
-            | Read::ApplicationDefined { .. } => Ok(0),
-        }?;
-        dst.truncate(written);
-        Ok(dst)
+        let (_, encoded) = encode_with_len(packet)
+            .expect("only sender reports, receiver reports and unknown packets encode");
+        encoded
     }
 
     fn sender_report<'a>(
@@ -852,9 +870,9 @@ mod tests {
         }
     }
 
-    /// The packets encoded into `ENCODED`, built from values without reading
-    /// anything.
-    fn encoded_values() -> [Vec<Read<'static>>; 3] {
+    /// The packets Pion wrote into `PION_WRITTEN`, and aiortc the first two
+    /// into `AIORTC_WRITTEN`, built from values without reading anything.
+    fn written_values() -> [Vec<Read<'static>>; 4] {
         let thirty_one_blocks = (0..31_u8)
             .map(|index| {
                 let index32 = u32::from(index);
@@ -874,30 +892,38 @@ mod tests {
                 )
             })
             .collect();
+        let sender_report_blocks = vec![
+            block(
+                (0x0a0b_0c0d, 128, -1),
+                0x0003_0005,
+                42,
+                0x0da0_0123,
+                0x0002_8000,
+            ),
+            block((0x8765_4321, 0, -8_388_608), 0, 0xffff_ffff, 0, 0),
+            block(
+                (0x1111_1111, 255, 8_388_607),
+                0xffff_ffff,
+                0,
+                0xffff_ffff,
+                0xffff_ffff,
+            ),
+        ];
+        let sender_info = (0xeeb8_0da0_0123_4567, 0x8000_0001, 0xffff_ffff, 0x0102_0304);
         [
             vec![sender_report(
                 0x1234_5678,
-                (0xeeb8_0da0_0123_4567, 0x8000_0001, 0xffff_ffff, 0x0102_0304),
-                vec![
-                    block(
-                        (0x0a0b_0c0d, 128, -1),
-                        0x0003_0005,
-                        42,
-                        0x0da0_0123,
-                        0x0002_8000,
-                    ),
-                    block((0x8765_4321, 0, -8_388_608), 0, 0xffff_ffff, 0, 0),
-                    block(
-                        (0x1111_1111, 255, 8_388_607),
-                        0xffff_ffff,
-                        0,
-                        0xffff_ffff,
-                        0xffff_ffff,
-                    ),
-                ],
-                &[0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7],
+                sender_info,
+                sender_report_blocks.clone(),
+                &[],
             )],
             vec![receiver_report(0x0a0b_0c0d, thirty_one_blocks, &[])],
+            vec![sender_report(
+                0x1234_5678,
+                sender_info,
+                sender_report_blocks,
+                &[0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7],
+            )],
             vec![
                 receiver_report(0x0a0b_0c0d, vec![], &[]),
                 unknown(210, 7, &[1, 2, 3, 4, 5, 6, 7, 8]),
@@ -1050,8 +1076,8 @@ mod tests {
     }
 
     #[test]
-    fn reports_built_from_values_encode_to_the_octets_aiortc_and_pion_read_as_those_values() {
-        let encoded: Vec<_> = encoded_values()
+    fn reports_built_from_values_encode_to_the_octets_pion_and_aiortc_write_for_them() {
+        let encoded: Vec<_> = written_values()
             .iter()
             .map(|packets| {
                 packets
@@ -1060,25 +1086,40 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        assert_eq!(encoded, ENCODED);
+        let (for_aiortc, _) = encoded.split_at(AIORTC_WRITTEN.len());
+        let written =
+            |bytes: &[&[u8]]| bytes.iter().map(|bytes| bytes.to_vec()).collect::<Vec<_>>();
+        assert_eq!(
+            (encoded.as_slice(), for_aiortc),
+            (
+                written(&PION_WRITTEN).as_slice(),
+                written(&AIORTC_WRITTEN).as_slice()
+            )
+        );
     }
 
     #[test]
     fn encode_writes_as_many_octets_as_encoded_len_gives() {
-        let values = encoded_values();
-        let packets: Vec<_> = values.iter().flatten().collect();
-        let lengths: Vec<_> = packets.iter().map(|packet| encoded_len(packet)).collect();
-        let written: Vec<_> = packets
+        let values = written_values();
+        let lengths: Vec<_> = values
             .iter()
-            .map(|packet| encode(packet).map(|octets| octets.len()))
+            .flatten()
+            .map(|packet| {
+                let (encoded_len, encoded) = encode_with_len(packet).unwrap();
+                (encoded_len, encoded.map(|octets| octets.len()))
+            })
             .collect();
-        assert_eq!(written, lengths.into_iter().map(Ok).collect::<Vec<_>>());
+        let expected: Vec<_> = lengths
+            .iter()
+            .map(|&(encoded_len, _)| (encoded_len, Ok(encoded_len)))
+            .collect();
+        assert_eq!(lengths, expected);
     }
 
     #[test]
-    fn encoded_packets_read_back_as_the_values_they_were_encoded_from() {
-        let read: Vec<_> = ENCODED.iter().map(|bytes| read(bytes)).collect();
-        let expected: Vec<_> = encoded_values()
+    fn packets_pion_wrote_read_as_the_values_it_wrote() {
+        let read: Vec<_> = PION_WRITTEN.iter().map(|bytes| read(bytes)).collect();
+        let expected: Vec<_> = written_values()
             .into_iter()
             .map(|packets| packets.into_iter().map(Ok).collect::<Vec<_>>())
             .collect();

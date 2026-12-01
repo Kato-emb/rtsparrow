@@ -209,7 +209,6 @@ jobs:
               crates/rtsparrow-rtp/tests/fixtures/aiortc/rtcp
               crates/rtsparrow-rtp/tests/fixtures/webrtc-rs/rtcp
               crates/rtsparrow-rtp/tests/fixtures/pion/rtcp
-              crates/rtsparrow-rtp/tests/fixtures/encode/rtcp
           - target: rtp_session
             seeds: >-
               crates/rtsparrow-rtp/tests/fixtures/session/streams

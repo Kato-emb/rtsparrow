@@ -340,12 +340,16 @@ fn split_word(octets: &[u8]) -> Option<(u32, &[u8])> {
 /// Reads `count` reception report blocks off the start of `octets`, and
 /// returns them with the octets after them; `None` when `octets` is shorter.
 fn decode_report_blocks(count: u8, octets: &[u8]) -> Option<(Vec<ReceptionReportBlock>, &[u8])> {
-    let mut rest = octets;
+    let (mut remaining, rest) = usize::from(count)
+        .checked_mul(REPORT_BLOCK_LEN)
+        .and_then(|len| octets.split_at_checked(len))?;
     let mut blocks = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        let (block, after) = ReceptionReportBlock::decode(rest)?;
+    // `remaining` starts as `count` blocks of `REPORT_BLOCK_LEN` octets, and
+    // each block read takes `REPORT_BLOCK_LEN` of them, so the loop reads
+    // `count` blocks and ends where they do.
+    while let Some((block, after)) = ReceptionReportBlock::decode(remaining) {
         blocks.push(block);
-        rest = after;
+        remaining = after;
     }
     Some((blocks, rest))
 }

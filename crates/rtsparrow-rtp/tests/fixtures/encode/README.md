@@ -1,28 +1,31 @@
-# RTCP packets written by this crate and read by aiortc and Pion
+# What aiortc and Pion read from packets this crate wrote
 
-These are the only test data this crate wrote itself: they check what it
-writes. The values were built in a program, without reading anything, written
-with `encode`, and read back by two implementations independent of this
-repository, aiortc and Pion. What both read is the values written, so the
-unit tests compare `encode` of the same values with these octets.
+A record of checking what `encode` writes against two readers independent of
+this repository, aiortc and Pion. The values were built in a program, without
+reading anything, and written with `encode` into files outside the repository;
+both readers read every field as the value written. The files are not
+committed: the unit tests compare `encode` with octets that independent
+implementations wrote (`../pion/rtcp/0004.bin` to `0007.bin`, and
+`../aiortc/rtcp/0005.bin` and `0006.bin`), and the octets read here are the
+same as those Pion wrote from the same values, given beside each file below.
 
-- `rtcp/NNNN.bin`: one compound packet each.
 - Taken on 2026-12-01.
+- One file a packet, or a receiver report followed by one more packet.
 
-| Packet | Contents |
-|---|---|
-| `0000` | sender report with 3 report blocks, of cumulative numbers of packets lost -1, -8388608 and 8388607, and 8 octets of profile-specific extensions |
-| `0001` | receiver report with 31 report blocks |
-| `0002` | receiver report with no report block; a packet of type 210, which this crate has no type for, of count 7 and 8 octets of contents |
+| File | Contents | The same octets as |
+|---|---|---|
+| `0000` | sender report with 3 report blocks, of cumulative numbers of packets lost -1, -8388608 and 8388607, and 8 octets of profile-specific extensions | `../pion/rtcp/0006.bin` |
+| `0001` | receiver report with 31 report blocks | `../pion/rtcp/0005.bin`, `../aiortc/rtcp/0006.bin` |
+| `0002` | receiver report with no report block, then a packet of type 210, which this crate has no type for, of count 7 and 8 octets after its RTCP header | `../pion/rtcp/0007.bin` |
 
 ## Procedure
 
 A Cargo project of its own, outside this repository, with a `[workspace]` of
-its own and `rtsparrow-rtp` as a path dependency. `cargo run -- rtcp` writes
-the files:
+its own and `rtsparrow-rtp` as a path dependency. `cargo run -- <dir>` writes
+the files into `<dir>`:
 
 ```rust
-//! Writes the compound RTCP packets of tests/fixtures/encode/rtcp/ from values.
+//! Writes the RTCP packets of the table from values, into a directory.
 use rtsparrow_rtp::packet::{Ssrc, Timestamp};
 use rtsparrow_rtp::rtcp::{NtpTimestamp, PacketType, ReceiverReport, ReceptionReportBlock, SenderReport, Unknown};
 
@@ -83,10 +86,10 @@ reads a sender or receiver report only when it ends after its report blocks,
 and skips a packet of a type it does not know, so the program finds each packet
 by its length field, gives aiortc the report without its profile-specific
 extensions, and prints the extensions and the other packets as they are.
-`python aiortc_read.py rtcp`:
+`python aiortc_read.py <dir>`:
 
 ```python
-"""Read each compound RTCP packet of <dir>/*.bin with aiortc, and print what it reads.
+"""Read the RTCP packets of each <dir>/*.bin with aiortc, and print what it reads.
 
 aiortc reads a sender or receiver report only when it ends after its report
 blocks, so each packet is found by its length field here, and aiortc is given
@@ -150,7 +153,7 @@ require github.com/pion/rtcp v1.2.20 // indirect
 ```
 
 ```go
-// Reads each compound RTCP packet of <dir>/*.bin with pion/rtcp, and prints
+// Reads the RTCP packets of each <dir>/*.bin with pion/rtcp, and prints
 // what it reads.
 package main
 
@@ -208,7 +211,7 @@ func main() {
 }
 ```
 
-`go run . rtcp` prints what Pion reads. Pion reads the cumulative number of
+`go run . <dir>` prints what Pion reads. Pion reads the cumulative number of
 packets lost as an unsigned 24-bit value: 16777215 is -1, 8388608 is -8388608,
 and 16762216 is -15000:
 

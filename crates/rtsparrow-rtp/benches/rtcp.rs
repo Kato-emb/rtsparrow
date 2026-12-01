@@ -130,8 +130,6 @@ fn main() {
         group.finish();
     }
 
-    // The values to write are read from the same inputs, outside the
-    // measurement.
     let [
         (sender_report_name, sender_report),
         _,
