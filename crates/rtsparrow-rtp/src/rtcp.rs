@@ -1,21 +1,22 @@
 //! RTCP: reading and writing the control packets of an RTP session.
 
 mod application_defined;
+mod error;
 mod goodbye;
 mod header;
 mod report;
 mod source_description;
 
 use core::fmt;
+use core::str::Utf8Error;
 
 pub use application_defined::ApplicationDefined;
+pub use error::{EncodeError, Error};
 pub use goodbye::Goodbye;
 pub use report::{ReceiverReport, ReceptionReportBlock, SenderReport};
-pub use source_description::{Item, ItemType, SourceDescription};
+pub use source_description::{Chunk, Item, ItemType, SourceDescription};
 
 use header::Header;
-
-use crate::packet::Ssrc;
 
 /// RTCP packets sent together in one datagram, read one after another.
 ///
@@ -115,20 +116,28 @@ impl<'a> Packet<'a> {
     ///   goodbye is not null.
     /// - [`Error::ApplicationDefinedTruncated`]: an application-defined packet
     ///   is shorter than its SSRC and its name.
-    ///
-    /// The items of a source description are checked as
-    /// [`SourceDescription::items`] reads them.
+    /// - [`Error::ChunkTruncated`]: a source description ends before a chunk
+    ///   its source count gives, or within the SSRC or CSRC that starts it.
+    /// - [`Error::ChunkUnterminated`]: a source description ends within a
+    ///   chunk, before the item type of zero that ends its list of items.
+    /// - [`Error::ItemHeaderTruncated`]: a source description ends after the
+    ///   type of an item, before its length.
+    /// - [`Error::ItemOverrun`]: the text an item's length gives runs past
+    ///   the end of the source description.
+    /// - [`Error::ChunkAlignmentTruncated`]: a source description ends after
+    ///   the end of the list of items of a chunk, before the next 32-bit
+    ///   boundary.
     pub fn decode(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         let (Header { packet_type, count }, contents, after) = header::decode(bytes)?;
         let packet = match Kind::of(packet_type) {
             Kind::SenderReport => Self::SenderReport(SenderReport::decode(count, contents)?),
             Kind::ReceiverReport => Self::ReceiverReport(ReceiverReport::decode(count, contents)?),
             Kind::SourceDescription => {
-                Self::SourceDescription(SourceDescription::new(count, contents))
+                Self::SourceDescription(SourceDescription::decode(count, contents)?)
             }
-            Kind::Goodbye => Self::Goodbye(Goodbye::parse(count, contents)?),
+            Kind::Goodbye => Self::Goodbye(Goodbye::decode(count, contents)?),
             Kind::ApplicationDefined => {
-                Self::ApplicationDefined(ApplicationDefined::parse(count, contents)?)
+                Self::ApplicationDefined(ApplicationDefined::decode(count, contents)?)
             }
             Kind::Unknown => Self::Unknown(Unknown {
                 packet_type,
@@ -137,6 +146,40 @@ impl<'a> Packet<'a> {
             }),
         };
         Ok((packet, after))
+    }
+
+    /// The octets the packet takes when it is encoded, its RTCP header
+    /// included.
+    ///
+    /// It is the length the encoding would have even when [`Packet::encode`]
+    /// refuses the packet.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::SenderReport(report) => report.encoded_len(),
+            Self::ReceiverReport(report) => report.encoded_len(),
+            Self::SourceDescription(description) => description.encoded_len(),
+            Self::Goodbye(goodbye) => goodbye.encoded_len(),
+            Self::ApplicationDefined(packet) => packet.encoded_len(),
+            Self::Unknown(packet) => packet.encoded_len(),
+        }
+    }
+
+    /// Writes the packet, its RTCP header first, to the start of `dst`, and
+    /// returns the octets written.
+    ///
+    /// # Errors
+    ///
+    /// Each error is one that the `encode` of the packet's type returns, such
+    /// as [`SenderReport::encode`].
+    pub fn encode(&self, dst: &mut [u8]) -> Result<usize, EncodeError> {
+        match self {
+            Self::SenderReport(report) => report.encode(dst),
+            Self::ReceiverReport(report) => report.encode(dst),
+            Self::SourceDescription(description) => description.encode(dst),
+            Self::Goodbye(goodbye) => goodbye.encode(dst),
+            Self::ApplicationDefined(packet) => packet.encode(dst),
+            Self::Unknown(packet) => packet.encode(dst),
+        }
     }
 }
 
@@ -288,113 +331,6 @@ impl fmt::Debug for Unknown<'_> {
     }
 }
 
-/// Why a packet cannot be encoded: it holds a value the packet cannot carry,
-/// or the buffer is too small.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum EncodeError {
-    /// The buffer is shorter than the encoded packet.
-    #[non_exhaustive]
-    BufferTooSmall {
-        /// The octets of the encoded packet.
-        required: usize,
-        /// The octets of the buffer.
-        available: usize,
-    },
-    /// A report has more report blocks than the 5 bits of the reception
-    /// report count can give, 31.
-    #[non_exhaustive]
-    TooManyReportBlocks {
-        /// The report blocks found.
-        count: usize,
-    },
-    /// The cumulative number of packets lost of a report block is not a
-    /// 24-bit signed value, from -8388608 to 8388607.
-    #[non_exhaustive]
-    CumulativeNumberOfPacketsLostOutOfRange {
-        /// The cumulative number of packets lost found.
-        cumulative_number_of_packets_lost: i32,
-    },
-    /// The profile-specific extensions of a report do not end on a 32-bit
-    /// boundary.
-    #[non_exhaustive]
-    ProfileSpecificExtensionsMisaligned {
-        /// The octets of the profile-specific extensions found.
-        length: usize,
-    },
-    /// A packet of a type this crate has no type for is given a packet type
-    /// it has one for.
-    #[non_exhaustive]
-    KnownPacketType {
-        /// The packet type found.
-        packet_type: PacketType,
-    },
-    /// The count of a packet exceeds its 5 bits, 31.
-    #[non_exhaustive]
-    CountOutOfRange {
-        /// The count found.
-        count: u8,
-    },
-    /// The contents of a packet do not end on a 32-bit boundary.
-    #[non_exhaustive]
-    ContentsMisaligned {
-        /// The octets of the contents found.
-        length: usize,
-    },
-    /// The packet is longer than its 16-bit length field can give.
-    #[non_exhaustive]
-    PacketTooLong {
-        /// The octets of the packet, its RTCP header included.
-        length: usize,
-    },
-}
-
-impl fmt::Display for EncodeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::BufferTooSmall {
-                required,
-                available,
-            } => write!(
-                formatter,
-                "the packet of {required} octets does not fit in a buffer of {available}"
-            ),
-            Self::TooManyReportBlocks { count } => write!(
-                formatter,
-                "{count} report blocks exceed the reception report count of 31"
-            ),
-            Self::CumulativeNumberOfPacketsLostOutOfRange {
-                cumulative_number_of_packets_lost,
-            } => write!(
-                formatter,
-                "cumulative number of packets lost {cumulative_number_of_packets_lost} is not a 24-bit signed value"
-            ),
-            Self::ProfileSpecificExtensionsMisaligned { length } => write!(
-                formatter,
-                "the profile-specific extensions of {length} octets do not end on a 32-bit boundary"
-            ),
-            Self::KnownPacketType { packet_type } => write!(
-                formatter,
-                "packet type {} has a type of its own",
-                packet_type.get()
-            ),
-            Self::CountOutOfRange { count } => {
-                write!(formatter, "count {count} exceeds 31")
-            }
-            Self::ContentsMisaligned { length } => write!(
-                formatter,
-                "the contents of {length} octets do not end on a 32-bit boundary"
-            ),
-            Self::PacketTooLong { length } => write!(
-                formatter,
-                "the packet of {length} octets is too long for its length field"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for EncodeError {}
-
 /// A wallclock time, in seconds since 1900 in the upper 32 bits and the
 /// fraction of a second in the lower 32.
 ///
@@ -416,240 +352,108 @@ impl From<u64> for NtpTimestamp {
     }
 }
 
-/// Why the bytes of a compound packet do not hold a well-formed RTCP packet
-/// where one starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Error {
-    /// The bytes end within the four octets that start a packet.
-    #[non_exhaustive]
-    HeaderTruncated {
-        /// The octets left where the packet starts.
-        remaining: usize,
-    },
-    /// The version is not 2.
-    #[non_exhaustive]
-    UnsupportedVersion {
-        /// The version found.
-        version: u8,
-    },
-    /// The packet its length gives runs past the end of the bytes.
-    #[non_exhaustive]
-    PacketOverrun {
-        /// The length found: the length of the packet in 32-bit words minus
-        /// one.
-        length: u16,
-        /// The octets after the four that start the packet.
-        remaining: usize,
-    },
-    /// The padding bit is set, and the padding length is zero or exceeds the
-    /// octets after the header.
-    #[non_exhaustive]
-    PaddingLength {
-        /// The padding length found, in the last octet of the packet.
-        padding_length: u8,
-        /// The octets of the packet after the four that start it.
-        available: usize,
-    },
-    /// A sender report is shorter than its SSRC, its sender info and the
-    /// report blocks its count gives.
-    #[non_exhaustive]
-    SenderReportTruncated {
-        /// The reception report count found.
-        reception_report_count: u8,
-        /// The octets of the packet after the four that start it, without
-        /// padding.
-        available: usize,
-    },
-    /// A receiver report is shorter than its SSRC and the report blocks its
-    /// count gives.
-    #[non_exhaustive]
-    ReceiverReportTruncated {
-        /// The reception report count found.
-        reception_report_count: u8,
-        /// The octets of the packet after the four that start it, without
-        /// padding.
-        available: usize,
-    },
-    /// A source description ends before a chunk its source count gives, or
-    /// within the SSRC or CSRC that starts it.
-    #[non_exhaustive]
-    ChunkTruncated {
-        /// The octets left where the chunk starts.
-        remaining: usize,
-    },
-    /// A source description ends after the item that ends a chunk, before the
-    /// next 32-bit boundary.
-    #[non_exhaustive]
-    ChunkAlignmentTruncated {
-        /// The octets after the item that ends the chunk.
-        remaining: usize,
-    },
-    /// A chunk of a source description ends before the item that ends it.
-    #[non_exhaustive]
-    ChunkUnterminated {
-        /// The SSRC or CSRC of the chunk.
-        ssrc: Ssrc,
-    },
-    /// A source description ends after the type of an item, before its
-    /// length.
-    #[non_exhaustive]
-    ItemHeaderTruncated {
-        /// The item type found.
-        item_type: ItemType,
-    },
-    /// The text an item's length gives runs past the end of the source
-    /// description.
-    #[non_exhaustive]
-    ItemOverrun {
-        /// The item type found.
-        item_type: ItemType,
-        /// The length found.
-        length: u8,
-        /// The octets after the length.
-        remaining: usize,
-    },
-    /// A goodbye is shorter than the SSRC and CSRC identifiers its source
-    /// count gives.
-    #[non_exhaustive]
-    GoodbyeTruncated {
-        /// The source count found.
-        source_count: u8,
-        /// The octets of the packet after the four that start it, without
-        /// padding.
-        available: usize,
-    },
-    /// The reason for leaving of a goodbye runs past the end of the packet.
-    #[non_exhaustive]
-    ReasonForLeavingOverrun {
-        /// The length of the reason found.
-        length: u8,
-        /// The octets after the length.
-        remaining: usize,
-    },
-    /// The octets after the reason for leaving of a goodbye are there, and do
-    /// not run to the next 32-bit boundary: there are more, or fewer.
-    #[non_exhaustive]
-    ReasonForLeavingMisaligned {
-        /// The octets after the reason.
-        remaining: usize,
-    },
-    /// An octet that should be null, padding the reason for leaving of a
-    /// goodbye to a 32-bit boundary, is not.
-    #[non_exhaustive]
-    NonNullPadding {
-        /// The octet found.
-        octet: u8,
-    },
-    /// An application-defined packet is shorter than its SSRC and its name.
-    #[non_exhaustive]
-    ApplicationDefinedTruncated {
-        /// The octets of the packet after the four that start it, without
-        /// padding.
-        available: usize,
-    },
-}
+/// Text an RTCP packet carries, kept as the octets received.
+///
+/// RFC 3550 §6.5 has text in UTF-8; reading does not check that, and
+/// [`Text::to_str`] does. Encoding refuses text that is not UTF-8, so text
+/// that was read may not encode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Text<'a>(&'a [u8]);
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::HeaderTruncated { remaining } => write!(
-                formatter,
-                "the {remaining} octets left end within the four that start an RTCP packet"
-            ),
-            Self::UnsupportedVersion { version } => {
-                write!(formatter, "version {version} is not 2")
-            }
-            Self::PacketOverrun { length, remaining } => write!(
-                formatter,
-                "the RTCP packet of length {length} runs past the {remaining} octets after its header"
-            ),
-            Self::PaddingLength {
-                padding_length,
-                available,
-            } => write!(
-                formatter,
-                "padding length {padding_length} is zero or exceeds the {available} octets after the header"
-            ),
-            Self::SenderReportTruncated {
-                reception_report_count,
-                available,
-            } => write!(
-                formatter,
-                "the sender report of reception report count {reception_report_count} does not fit in {available} octets"
-            ),
-            Self::ReceiverReportTruncated {
-                reception_report_count,
-                available,
-            } => write!(
-                formatter,
-                "the receiver report of reception report count {reception_report_count} does not fit in {available} octets"
-            ),
-            Self::ChunkTruncated { remaining } => write!(
-                formatter,
-                "the {remaining} octets left end where a chunk of the source description should hold its SSRC or CSRC"
-            ),
-            Self::ChunkUnterminated { ssrc } => write!(
-                formatter,
-                "the chunk of SSRC or CSRC {} ends before the item that ends it",
-                ssrc.get()
-            ),
-            Self::ItemHeaderTruncated { item_type } => write!(
-                formatter,
-                "the item of type {} ends before its length",
-                item_type.get()
-            ),
-            Self::ItemOverrun {
-                item_type,
-                length,
-                remaining,
-            } => write!(
-                formatter,
-                "the item of type {} and length {length} runs past the {remaining} octets after its length",
-                item_type.get()
-            ),
-            Self::GoodbyeTruncated {
-                source_count,
-                available,
-            } => write!(
-                formatter,
-                "the goodbye of source count {source_count} does not fit in {available} octets"
-            ),
-            Self::ReasonForLeavingOverrun { length, remaining } => write!(
-                formatter,
-                "the reason for leaving of length {length} runs past the {remaining} octets after its length"
-            ),
-            Self::ReasonForLeavingMisaligned { remaining } => write!(
-                formatter,
-                "the {remaining} octets after the reason for leaving do not run to the next 32-bit boundary"
-            ),
-            Self::ChunkAlignmentTruncated { remaining } => write!(
-                formatter,
-                "the {remaining} octets after the end of a chunk do not reach the next 32-bit boundary"
-            ),
-            Self::NonNullPadding { octet } => write!(
-                formatter,
-                "octet {octet} pads to a 32-bit boundary where a null octet should"
-            ),
-            Self::ApplicationDefinedTruncated { available } => write!(
-                formatter,
-                "the application-defined packet does not fit its SSRC and name in {available} octets"
-            ),
+impl<'a> Text<'a> {
+    /// The text as a string, when it is UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// The error tells where the octets stop being UTF-8.
+    pub fn to_str(self) -> Result<&'a str, Utf8Error> {
+        core::str::from_utf8(self.0)
+    }
+
+    /// The octets of the text, as they were received.
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+
+    /// Checks the text against what its 8-bit length and RFC 3550 §6.5 allow.
+    fn check(self) -> Result<(), EncodeError> {
+        self.check_len()?;
+        self.to_str().map_err(|error| EncodeError::TextNotUtf8 {
+            valid_up_to: error.valid_up_to(),
+        })?;
+        Ok(())
+    }
+
+    /// Checks the text against what its 8-bit length allows.
+    fn check_len(self) -> Result<(), EncodeError> {
+        if self.0.len() > usize::from(u8::MAX) {
+            return Err(EncodeError::TextTooLong {
+                length: self.0.len(),
+            });
         }
+        Ok(())
+    }
+
+    /// The octets of the text when it is encoded: its length, then the text.
+    fn encoded_len(self) -> usize {
+        self.0.len().saturating_add(1)
+    }
+
+    /// The octets of the text after its length, when it is encoded: the
+    /// length, then the text.
+    fn octets(self) -> impl Iterator<Item = u8> + 'a {
+        // `encode` checked the length with `check` before, so the
+        // fallback is never taken.
+        let length = u8::try_from(self.0.len()).unwrap_or(u8::MAX);
+        core::iter::once(length).chain(self.0.iter().copied())
     }
 }
 
-impl core::error::Error for Error {}
+impl<'a> From<&'a str> for Text<'a> {
+    fn from(text: &'a str) -> Self {
+        Self(text.as_bytes())
+    }
+}
+
+impl<'a> From<&'a [u8]> for Text<'a> {
+    fn from(octets: &'a [u8]) -> Self {
+        Self(octets)
+    }
+}
+
+impl fmt::Debug for Text<'_> {
+    /// Prints the text as a string literal: what is UTF-8 as characters, and
+    /// every other octet as `\xNN`.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("\"")?;
+        for chunk in self.0.utf8_chunks() {
+            for character in chunk.valid().chars() {
+                // Why not `escape_debug` on every character: it escapes `'`,
+                // which a string literal holds as it is.
+                if character == '\'' {
+                    formatter.write_str("'")?;
+                } else {
+                    write!(formatter, "{}", character.escape_debug())?;
+                }
+            }
+            for octet in chunk.invalid() {
+                write!(formatter, "\\x{octet:02x}")?;
+            }
+        }
+        formatter.write_str("\"")
+    }
+}
 
 #[cfg(test)]
 mod tests {
     extern crate alloc;
 
+    use alloc::format;
     use alloc::vec;
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::packet::Timestamp;
+    use crate::packet::{Ssrc, Timestamp};
 
     // Sent by FFmpeg; see tests/fixtures/ffmpeg/README.md.
     const FFMPEG: [&[u8]; 4] = [
@@ -682,115 +486,69 @@ mod tests {
     // Written and read by aiortc; see tests/fixtures/aiortc/README.md.
     const AIORTC_SOURCE_DESCRIPTION: &[u8] =
         include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
-    // Written by Pion from the values of `written_values`; see
+    // Written by Pion from the values of `reports_written`; see
     // tests/fixtures/pion/README.md.
-    const PION_WRITTEN: [&[u8]; 4] = [
+    const PION_REPORTS_WRITTEN: [&[u8]; 4] = [
         include_bytes!("../tests/fixtures/pion/rtcp/0004.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0005.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0006.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0007.bin"),
     ];
-    // Written by aiortc from the first two values of `written_values`, which
-    // are all it can write; see tests/fixtures/aiortc/README.md.
-    const AIORTC_WRITTEN: [&[u8]; 2] = [
+    // Written by aiortc from the first two values of `reports_written`,
+    // which are all it can write; see tests/fixtures/aiortc/README.md.
+    const AIORTC_REPORTS_WRITTEN: [&[u8]; 2] = [
         include_bytes!("../tests/fixtures/aiortc/rtcp/0005.bin"),
         include_bytes!("../tests/fixtures/aiortc/rtcp/0006.bin"),
     ];
+    // Written by Pion from the values webrtc-rs wrote into `WEBRTC_RS`; see
+    // tests/fixtures/pion/README.md.
+    const PION_AS_WEBRTC_RS: [&[u8]; 3] = [
+        include_bytes!("../tests/fixtures/pion/rtcp/0008.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0009.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0010.bin"),
+    ];
+    // Written by Pion from the values of `values_written`; see
+    // tests/fixtures/pion/README.md.
+    const PION_VALUES_WRITTEN: [&[u8]; 5] = [
+        include_bytes!("../tests/fixtures/pion/rtcp/0011.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0012.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0013.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0014.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0015.bin"),
+    ];
 
-    /// Everything an SDES item reads as: the SSRC or CSRC, the item type and
-    /// the text.
-    type ReadItem<'a> = Result<(u32, u8, &'a [u8]), Error>;
-
-    /// Everything an RTCP packet reads as.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Read<'a> {
-        SenderReport(SenderReport<'a>),
-        ReceiverReport(ReceiverReport<'a>),
-        SourceDescription {
-            items: Vec<ReadItem<'a>>,
-        },
-        Goodbye {
-            sources: Vec<u32>,
-            reason_for_leaving: Option<&'a [u8]>,
-        },
-        ApplicationDefined {
-            subtype: u8,
-            ssrc: u32,
-            name: [u8; 4],
-            application_dependent_data: &'a [u8],
-        },
-        Unknown(Unknown<'a>),
+    fn read(bytes: &[u8]) -> Vec<Result<Packet<'_>, Error>> {
+        CompoundPacket::new(bytes).iter().collect()
     }
 
-    fn read(bytes: &[u8]) -> Vec<Result<Read<'_>, Error>> {
-        CompoundPacket::new(bytes)
-            .iter()
-            .map(|packet| {
-                packet.map(|packet| match packet {
-                    Packet::SenderReport(report) => Read::SenderReport(report),
-                    Packet::ReceiverReport(report) => Read::ReceiverReport(report),
-                    Packet::SourceDescription(description) => Read::SourceDescription {
-                        items: description
-                            .items()
-                            .map(|item| {
-                                item.map(|item| {
-                                    (item.ssrc().get(), item.item_type().get(), item.text())
-                                })
-                            })
-                            .collect(),
-                    },
-                    Packet::Goodbye(goodbye) => Read::Goodbye {
-                        sources: goodbye.sources().map(Ssrc::get).collect(),
-                        reason_for_leaving: goodbye.reason_for_leaving(),
-                    },
-                    Packet::ApplicationDefined(packet) => Read::ApplicationDefined {
-                        subtype: packet.subtype(),
-                        ssrc: packet.ssrc().get(),
-                        name: packet.name(),
-                        application_dependent_data: packet.application_dependent_data(),
-                    },
-                    Packet::Unknown(packet) => Read::Unknown(packet),
-                })
-            })
-            .collect()
-    }
-
-    /// Encodes a sender report, a receiver report or an unknown packet into a
-    /// buffer of its encoded length, and returns that length with the octets
-    /// written; `None` for a packet that has no `encode`.
-    fn encode_with_len(packet: &Read<'_>) -> Option<(usize, Result<Vec<u8>, EncodeError>)> {
-        let mut dst;
-        let written = match packet {
-            Read::SenderReport(report) => {
-                dst = vec![0; report.encoded_len()];
-                report.encode(&mut dst)
-            }
-            Read::ReceiverReport(report) => {
-                dst = vec![0; report.encoded_len()];
-                report.encode(&mut dst)
-            }
-            Read::Unknown(packet) => {
-                dst = vec![0; packet.encoded_len()];
-                packet.encode(&mut dst)
-            }
-            Read::SourceDescription { .. }
-            | Read::Goodbye { .. }
-            | Read::ApplicationDefined { .. } => return None,
-        };
+    /// Encodes each packet into a buffer of its encoded length, and returns
+    /// that length with the octets written.
+    fn encode_with_len(packet: &Packet<'_>) -> (usize, Result<Vec<u8>, EncodeError>) {
+        // Why not a buffer of null octets: an octet `encode` leaves unwritten
+        // would then pass for the null octets that end a chunk or pad a
+        // reason for leaving.
+        let mut dst = vec![0xff; packet.encoded_len()];
         let encoded_len = dst.len();
-        let encoded = written.map(|written| {
+        let encoded = packet.encode(&mut dst).map(|written| {
             dst.truncate(written);
             dst
         });
-        Some((encoded_len, encoded))
+        (encoded_len, encoded)
     }
 
-    /// The octets [`encode_with_len`] writes; the test fails for a packet that
-    /// has no `encode`.
-    fn encode(packet: &Read<'_>) -> Result<Vec<u8>, EncodeError> {
-        let (_, encoded) = encode_with_len(packet)
-            .expect("only sender reports, receiver reports and unknown packets encode");
-        encoded
+    /// The octets of the packets encoded one after another.
+    fn encode(packets: &[Packet<'_>]) -> Result<Vec<u8>, EncodeError> {
+        let mut octets = Vec::new();
+        for packet in packets {
+            let (_, encoded) = encode_with_len(packet);
+            octets.extend(encoded?);
+        }
+        Ok(octets)
+    }
+
+    /// The packets the bytes read as; the test fails on an error.
+    fn packets(bytes: &[u8]) -> Vec<Packet<'_>> {
+        read(bytes).into_iter().map(Result::unwrap).collect()
     }
 
     fn sender_report<'a>(
@@ -803,8 +561,8 @@ mod tests {
         ),
         report_blocks: Vec<ReceptionReportBlock>,
         profile_specific_extensions: &'a [u8],
-    ) -> Read<'a> {
-        Read::SenderReport(SenderReport {
+    ) -> Packet<'a> {
+        Packet::SenderReport(SenderReport {
             ssrc: Ssrc::from(ssrc),
             ntp_timestamp: NtpTimestamp::from(ntp_timestamp),
             rtp_timestamp: Timestamp::from(rtp_timestamp),
@@ -819,8 +577,8 @@ mod tests {
         ssrc: u32,
         report_blocks: Vec<ReceptionReportBlock>,
         profile_specific_extensions: &[u8],
-    ) -> Read<'_> {
-        Read::ReceiverReport(ReceiverReport {
+    ) -> Packet<'_> {
+        Packet::ReceiverReport(ReceiverReport {
             ssrc: Ssrc::from(ssrc),
             report_blocks,
             profile_specific_extensions,
@@ -848,31 +606,57 @@ mod tests {
         }
     }
 
-    fn unknown(packet_type: u8, count: u8, contents: &[u8]) -> Read<'_> {
-        Read::Unknown(Unknown {
+    fn unknown(packet_type: u8, count: u8, contents: &[u8]) -> Packet<'_> {
+        Packet::Unknown(Unknown {
             packet_type: PacketType::from(packet_type),
             count,
             contents,
         })
     }
 
-    /// A source description whose items all read well.
-    fn source_description<'a>(items: Vec<(u32, u8, &'a [u8])>) -> Read<'a> {
-        Read::SourceDescription {
-            items: items.into_iter().map(Ok).collect(),
+    /// A chunk of the SSRC or CSRC and the items of the item types and texts.
+    fn chunk<'a>(ssrc: u32, items: &[(u8, &'a [u8])]) -> Chunk<'a> {
+        Chunk {
+            ssrc: Ssrc::from(ssrc),
+            items: items
+                .iter()
+                .map(|&(item_type, text)| Item {
+                    item_type: ItemType::from(item_type),
+                    text: Text::from(text),
+                })
+                .collect(),
         }
     }
 
-    fn goodbye<'a>(sources: Vec<u32>, reason_for_leaving: Option<&'a [u8]>) -> Read<'a> {
-        Read::Goodbye {
-            sources,
-            reason_for_leaving,
-        }
+    fn source_description(chunks: Vec<Chunk<'_>>) -> Packet<'_> {
+        Packet::SourceDescription(SourceDescription { chunks })
     }
 
-    /// The packets Pion wrote into `PION_WRITTEN`, and aiortc the first two
-    /// into `AIORTC_WRITTEN`, built from values without reading anything.
-    fn written_values() -> [Vec<Read<'static>>; 4] {
+    fn goodbye(sources: Vec<u32>, reason_for_leaving: Option<&[u8]>) -> Packet<'_> {
+        Packet::Goodbye(Goodbye {
+            sources: sources.into_iter().map(Ssrc::from).collect(),
+            reason_for_leaving: reason_for_leaving.map(Text::from),
+        })
+    }
+
+    fn application_defined(
+        subtype: u8,
+        ssrc: u32,
+        name: [u8; 4],
+        application_dependent_data: &[u8],
+    ) -> Packet<'_> {
+        Packet::ApplicationDefined(ApplicationDefined {
+            subtype,
+            ssrc: Ssrc::from(ssrc),
+            name,
+            application_dependent_data,
+        })
+    }
+
+    /// The packets Pion wrote into `PION_REPORTS_WRITTEN`, and aiortc the
+    /// first two into `AIORTC_REPORTS_WRITTEN`, built from values without
+    /// reading anything.
+    fn reports_written() -> [Vec<Packet<'static>>; 4] {
         let thirty_one_blocks = (0..31_u8)
             .map(|index| {
                 let index32 = u32::from(index);
@@ -931,6 +715,123 @@ mod tests {
         ]
     }
 
+    /// The packets Pion wrote into `PION_VALUES_WRITTEN`, built from values
+    /// without reading anything: source descriptions, goodbyes, a receiver
+    /// report with profile-specific extensions, and private extensions.
+    fn values_written() -> [Vec<Packet<'static>>; 5] {
+        let thirty_one_chunks = (0_u32..)
+            .take(31)
+            .map(|index| {
+                let name = format!("source-{index:02}").leak();
+                chunk(0x0300_0000 | index, &[(1, name.as_bytes())])
+            })
+            .collect();
+        let thirty_one_sources = (0..31).map(|index| 0x0400_0000 | index).collect();
+        let long_prefix = [&[0x80][..], &[b'p'; 128], b"value"].concat().leak();
+        [
+            vec![source_description(vec![
+                chunk(1, &[]),
+                chunk(2, &[(1, b"")]),
+                chunk(3, &[(1, b"a")]),
+                chunk(4, &[(1, b"ab")]),
+                chunk(5, &[(1, b"abc")]),
+                chunk(
+                    6,
+                    &[
+                        (2, "Tōkyō 東京".as_bytes()),
+                        (4, b"+81 3 0000 0000"),
+                        (5, b"Tokyo"),
+                        (8, b"\x03abcxyz"),
+                        (9, b"unregistered"),
+                    ],
+                ),
+                chunk(7, &[(6, &[b'x'; 255])]),
+            ])],
+            vec![source_description(thirty_one_chunks)],
+            vec![
+                goodbye(vec![], None),
+                goodbye(vec![1], Some(b"a")),
+                goodbye(vec![2], Some(b"ab")),
+                goodbye(vec![3], Some(b"abc")),
+                goodbye(vec![4], Some(b"abcd")),
+                goodbye(vec![5], Some("さようなら".as_bytes())),
+                goodbye(thirty_one_sources, Some(&[b'y'; 255])),
+            ],
+            vec![receiver_report(
+                0x0a0b_0c0d,
+                vec![block(
+                    (0x1234_5678, 64, -2),
+                    0x0001_0203,
+                    99,
+                    0x0da0_0123,
+                    0x0001_0000,
+                )],
+                &[
+                    0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb,
+                ],
+            )],
+            vec![source_description(vec![chunk(
+                8,
+                &[
+                    (8, long_prefix),
+                    (8, b"\x00"),
+                    (8, "\x03abcvalue ü".as_bytes()),
+                ],
+            )])],
+        ]
+    }
+
+    /// The application-defined packets Pion wrote into `PION`, built from
+    /// values without reading anything, whose data is a multiple of four
+    /// octets.
+    fn application_defined_written() -> [Vec<Packet<'static>>; 2] {
+        [
+            vec![application_defined(
+                0,
+                0x0a0b_0c0d,
+                *b"name",
+                &[0xde, 0xad, 0xbe, 0xef],
+            )],
+            vec![application_defined(31, 0x8765_4321, *b"abcd", &[])],
+        ]
+    }
+
+    /// The text webrtc-rs wrote into a note: 255 octets of the alphabet over
+    /// and over.
+    fn long_note() -> Vec<u8> {
+        (b'a'..=b'z').cycle().take(255).collect()
+    }
+
+    /// The packets webrtc-rs wrote into `WEBRTC_RS`, as it read them.
+    fn webrtc_rs_values(long_note: &[u8]) -> [Vec<Packet<'_>>; 3] {
+        let empty_receiver_report = || receiver_report(0x0a0b_0c0d, vec![], &[]);
+        [
+            vec![
+                empty_receiver_report(),
+                source_description(vec![
+                    chunk(
+                        0x0a0b_0c0d,
+                        &[
+                            (1, b"receiver@example.test"),
+                            (2, b"Receiver"),
+                            (6, b"webrtc-rs rtcp"),
+                        ],
+                    ),
+                    chunk(0x1234_5678, &[(1, b"a")]),
+                    chunk(0x8765_4321, &[(7, long_note), (3, b"")]),
+                ]),
+            ],
+            vec![
+                empty_receiver_report(),
+                goodbye(vec![0x0a0b_0c0d, 0x1234_5678], Some(b"camera malfunction")),
+            ],
+            vec![
+                empty_receiver_report(),
+                goodbye(vec![0x0a0b_0c0d], Some(b"bye")),
+            ],
+        ]
+    }
+
     #[test]
     fn sender_reports_from_ffmpeg_read_as_aiortc_and_tcpdump_read_them() {
         // The sender info as aiortc read it, and the CNAME given to FFmpeg.
@@ -947,10 +848,10 @@ mod tests {
             .map(|(bytes, sender_info)| {
                 let mut packets = vec![
                     Ok(sender_report(0x1234_5678, sender_info, vec![], &[])),
-                    Ok(source_description(vec![
-                        (0x1234_5678, 1, b"rtsparrow-test"),
-                        (0x1234_5678, 0, b""),
-                    ])),
+                    Ok(source_description(vec![chunk(
+                        0x1234_5678,
+                        &[(1, b"rtsparrow-test")],
+                    )])),
                 ];
                 if bytes.len() == 64 {
                     packets.push(Ok(goodbye(vec![0x1234_5678], None)));
@@ -1009,10 +910,10 @@ mod tests {
                         ],
                         &[],
                     )),
-                    Ok(source_description(vec![
-                        (0x1234_5678, 1, b"rtsparrow-test"),
-                        (0x1234_5678, 0, b""),
-                    ])),
+                    Ok(source_description(vec![chunk(
+                        0x1234_5678,
+                        &[(1, b"rtsparrow-test")]
+                    )])),
                     Ok(goodbye(vec![0x1234_5678], None)),
                 ],
                 vec![
@@ -1027,10 +928,10 @@ mod tests {
                         )],
                         &[],
                     )),
-                    Ok(source_description(vec![
-                        (0x0a0b_0c0d, 1, b"receiver"),
-                        (0x0a0b_0c0d, 0, b""),
-                    ])),
+                    Ok(source_description(vec![chunk(
+                        0x0a0b_0c0d,
+                        &[(1, b"receiver")]
+                    )])),
                 ],
                 vec![
                     Ok(receiver_report(0x0a0b_0c0d, vec![], &[])),
@@ -1042,70 +943,137 @@ mod tests {
     }
 
     #[test]
-    fn reports_written_by_ffmpeg_aiortc_and_webrtc_rs_encode_to_the_octets_they_were_read_from() {
-        let mut found = Vec::new();
-        let mut encoded = Vec::new();
-        for bytes in FFMPEG
+    fn packets_written_as_the_specification_has_them_encode_to_the_octets_they_were_read_from() {
+        let [_, pion_aligned, pion_empty, _] = PION;
+        let written: Vec<&[u8]> = FFMPEG
             .into_iter()
             .chain(AIORTC)
-            .chain([AIORTC_SOURCE_DESCRIPTION])
-            .chain(WEBRTC_RS)
-        {
-            let mut rest = bytes;
-            while !rest.is_empty() {
-                let (packet, after) = Packet::decode(rest).unwrap();
-                let (octets, _) = rest
-                    .split_at_checked(rest.len().checked_sub(after.len()).unwrap())
-                    .unwrap();
-                let read = match packet {
-                    Packet::SenderReport(report) => Some(Read::SenderReport(report)),
-                    Packet::ReceiverReport(report) => Some(Read::ReceiverReport(report)),
-                    Packet::SourceDescription(_)
-                    | Packet::Goodbye(_)
-                    | Packet::ApplicationDefined(_)
-                    | Packet::Unknown(_) => None,
-                };
-                if let Some(read) = read {
-                    found.push(octets.to_vec());
-                    encoded.push(encode(&read).unwrap());
-                }
-                rest = after;
-            }
-        }
-        assert_eq!((encoded.len(), encoded), (12, found));
+            .chain([AIORTC_SOURCE_DESCRIPTION, pion_aligned, pion_empty])
+            .chain(PION_REPORTS_WRITTEN)
+            .chain(PION_AS_WEBRTC_RS)
+            .chain(PION_VALUES_WRITTEN)
+            .collect();
+        let encoded: Vec<_> = written
+            .iter()
+            .map(|bytes| encode(&packets(bytes)).unwrap())
+            .collect();
+        let found: Vec<_> = written.iter().map(|bytes| bytes.to_vec()).collect();
+        assert_eq!((encoded.len(), encoded), (23, found));
     }
 
     #[test]
-    fn reports_built_from_values_encode_to_the_octets_pion_and_aiortc_write_for_them() {
-        let encoded: Vec<_> = written_values()
-            .iter()
-            .map(|packets| {
-                packets
-                    .iter()
-                    .flat_map(|packet| encode(packet).unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let (for_aiortc, _) = encoded.split_at(AIORTC_WRITTEN.len());
-        let written =
-            |bytes: &[&[u8]]| bytes.iter().map(|bytes| bytes.to_vec()).collect::<Vec<_>>();
+    fn non_null_octets_after_the_end_of_a_chunk_are_accepted_as_webrtc_rs_writes_them_and_encode_as_null_octets()
+     {
+        // webrtc-rs pads a chunk to a 32-bit boundary with the number of
+        // padding octets in the last one, where RFC 3550 §6.5 asks for null
+        // octets: here `00 02` after the end of the first chunk. Pion writes
+        // null octets for the same values. See
+        // tests/fixtures/webrtc-rs/README.md and tests/fixtures/pion/README.md.
+        let long_note = long_note();
+        let [several_chunks, _, goodbye_of_one] = WEBRTC_RS;
+        let [pion_several_chunks, _, pion_goodbye_of_one] = PION_AS_WEBRTC_RS;
+        let [expected_several_chunks, _, expected_goodbye_of_one] = webrtc_rs_values(&long_note);
         assert_eq!(
-            (encoded.as_slice(), for_aiortc),
+            [
+                (packets(several_chunks), encode(&packets(several_chunks))),
+                (packets(goodbye_of_one), encode(&packets(goodbye_of_one))),
+            ],
+            [
+                (expected_several_chunks, Ok(pion_several_chunks.to_vec())),
+                (expected_goodbye_of_one, Ok(pion_goodbye_of_one.to_vec())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_padding_length_not_a_multiple_of_four_is_accepted_as_webrtc_rs_and_pion_write_it() {
+        // webrtc-rs pads the reason for leaving of a goodbye with the padding
+        // of the RTCP header: here a padding length of 1 after a reason of 18
+        // octets. Pion writes null octets after the reason for the same
+        // values. See tests/fixtures/webrtc-rs/README.md.
+        let [_, webrtc_rs_goodbye, _] = WEBRTC_RS;
+        let [_, pion_goodbye, _] = PION_AS_WEBRTC_RS;
+        // Pion pads the data of an application-defined packet the same way,
+        // every padding octet holding the padding length: here 2 and 3. RFC
+        // 3550 §6.7 has data of a multiple of 32 bits, so the data read do not
+        // encode. See tests/fixtures/pion/README.md.
+        let [two_padding_octets, _, _, three_padding_octets] = PION;
+        let read = [webrtc_rs_goodbye, two_padding_octets, three_padding_octets].map(packets);
+        let encoded = read.clone().map(|packets| encode(&packets));
+        assert_eq!(
+            (read, encoded),
             (
-                written(&PION_WRITTEN).as_slice(),
-                written(&AIORTC_WRITTEN).as_slice()
+                [
+                    vec![
+                        receiver_report(0x0a0b_0c0d, vec![], &[]),
+                        goodbye(vec![0x0a0b_0c0d, 0x1234_5678], Some(b"camera malfunction")),
+                    ],
+                    vec![application_defined(5, 0x1234_5678, *b"TEST", b"hi")],
+                    vec![application_defined(1, 0x0102_0304, *b"pion", b"three")],
+                ],
+                [
+                    Ok(pion_goodbye.to_vec()),
+                    Err(EncodeError::ApplicationDependentDataMisaligned { length: 2 }),
+                    Err(EncodeError::ApplicationDependentDataMisaligned { length: 5 }),
+                ]
             )
         );
     }
 
     #[test]
+    fn packets_built_from_values_encode_to_the_octets_pion_and_aiortc_write_for_them() {
+        let encoded = |values: &[Vec<Packet<'_>>]| -> Vec<_> {
+            values.iter().map(|packets| encode(packets)).collect()
+        };
+        let written =
+            |bytes: &[&[u8]]| -> Vec<_> { bytes.iter().map(|bytes| Ok(bytes.to_vec())).collect() };
+        let reports = encoded(&reports_written());
+        let (for_aiortc, _) = reports.split_at(AIORTC_REPORTS_WRITTEN.len());
+        let [_, pion_aligned, pion_empty, _] = PION;
+        assert_eq!(
+            [
+                reports.as_slice(),
+                for_aiortc,
+                &encoded(&values_written()),
+                &encoded(&application_defined_written()),
+            ],
+            [
+                written(&PION_REPORTS_WRITTEN).as_slice(),
+                &written(&AIORTC_REPORTS_WRITTEN),
+                &written(&PION_VALUES_WRITTEN),
+                &written(&[pion_aligned, pion_empty]),
+            ]
+        );
+    }
+
+    #[test]
+    fn packets_pion_wrote_read_as_the_values_it_wrote() {
+        let read: Vec<_> = PION_REPORTS_WRITTEN
+            .into_iter()
+            .chain(PION_VALUES_WRITTEN)
+            .map(packets)
+            .collect();
+        let expected: Vec<_> = reports_written()
+            .into_iter()
+            .chain(values_written())
+            .collect();
+        assert_eq!(read, expected);
+    }
+
+    #[test]
     fn encode_writes_as_many_octets_as_encoded_len_gives() {
-        let values = written_values();
-        let lengths: Vec<_> = values
-            .iter()
+        let long_note = long_note();
+        let packets: Vec<_> = reports_written()
+            .into_iter()
+            .chain(values_written())
+            .chain(webrtc_rs_values(&long_note))
+            .chain(application_defined_written())
             .flatten()
+            .collect();
+        let lengths: Vec<_> = packets
+            .iter()
             .map(|packet| {
-                let (encoded_len, encoded) = encode_with_len(packet).unwrap();
+                let (encoded_len, encoded) = encode_with_len(packet);
                 (encoded_len, encoded.map(|octets| octets.len()))
             })
             .collect();
@@ -1114,16 +1082,6 @@ mod tests {
             .map(|&(encoded_len, _)| (encoded_len, Ok(encoded_len)))
             .collect();
         assert_eq!(lengths, expected);
-    }
-
-    #[test]
-    fn packets_pion_wrote_read_as_the_values_it_wrote() {
-        let read: Vec<_> = PION_WRITTEN.iter().map(|bytes| read(bytes)).collect();
-        let expected: Vec<_> = written_values()
-            .into_iter()
-            .map(|packets| packets.into_iter().map(Ok).collect::<Vec<_>>())
-            .collect();
-        assert_eq!(read, expected);
     }
 
     #[test]
@@ -1157,6 +1115,7 @@ mod tests {
         let sender_info = (0, 0, 0, 0);
         let longest = vec![0_u8; 0xffff * 4];
         let too_long = vec![0_u8; 0x1_0000 * 4];
+        let long_text = [b'x'; 256];
         let cases = [
             sender_report(1, sender_info, vec![lost(0); 32], &[]),
             receiver_report(1, vec![lost(0); 32], &[]),
@@ -1168,8 +1127,21 @@ mod tests {
             unknown(205, 32, &[]),
             unknown(205, 0, &[0, 0]),
             unknown(205, 0, &too_long),
+            source_description(vec![chunk(1, &[]); 32]),
+            source_description(vec![chunk(1, &[(1, b"a")]), chunk(2, &[(0, b"")])]),
+            source_description(vec![chunk(1, &[(1, &long_text)])]),
+            source_description(vec![chunk(1, &[(1, b"Tok\xf6")])]),
+            goodbye(vec![1; 32], None),
+            goodbye(vec![1], Some(&long_text)),
+            goodbye(vec![1], Some(b"\xff")),
+            application_defined(32, 1, *b"name", &[]),
+            application_defined(0, 1, *b"name", &[1, 2, 3]),
+            application_defined(0, 1, *b"name", &too_long),
         ];
-        let encoded: Vec<_> = cases.iter().map(|packet| encode(packet).err()).collect();
+        let encoded: Vec<_> = cases
+            .iter()
+            .map(|packet| packet.encode(&mut vec![0; packet.encoded_len()]).err())
+            .collect();
         assert_eq!(
             encoded,
             [
@@ -1191,12 +1163,26 @@ mod tests {
                 EncodeError::PacketTooLong {
                     length: 0x1_0000 * 4 + 4,
                 },
+                EncodeError::TooManyChunks { count: 32 },
+                EncodeError::ItemTypeZero {
+                    ssrc: Ssrc::from(2),
+                },
+                EncodeError::TextTooLong { length: 256 },
+                EncodeError::TextNotUtf8 { valid_up_to: 3 },
+                EncodeError::TooManySources { count: 32 },
+                EncodeError::TextTooLong { length: 256 },
+                EncodeError::TextNotUtf8 { valid_up_to: 0 },
+                EncodeError::SubtypeOutOfRange { subtype: 32 },
+                EncodeError::ApplicationDependentDataMisaligned { length: 3 },
+                EncodeError::PacketTooLong {
+                    length: 0x1_0000 * 4 + 12,
+                },
             ]
             .map(Some)
         );
         // The longest packet the length field can give: 65535 words after the
         // header.
-        let encoded = encode(&unknown(205, 31, &longest)).unwrap();
+        let encoded = encode(&[unknown(205, 31, &longest)]).unwrap();
         assert_eq!(
             (encoded.len(), encoded.first_chunk::<4>()),
             (0x1_0000 * 4, Some(&[0x9f, 205, 0xff, 0xff]))
@@ -1204,42 +1190,79 @@ mod tests {
     }
 
     #[test]
-    fn a_packet_does_not_encode_into_a_buffer_shorter_than_its_encoded_len() {
-        let report = ReceiverReport {
-            ssrc: Ssrc::from(1),
-            report_blocks: vec![],
-            profile_specific_extensions: &[],
-        };
-        let packet = Unknown {
-            packet_type: PacketType::from(205),
-            count: 0,
-            contents: &[0; 4],
-        };
+    fn a_private_extension_encodes_only_with_its_prefix_within_its_text_and_both_strings_utf8() {
+        let private_extension = |text| source_description(vec![chunk(1, &[(8, text)])]);
+        let cases: [&[u8]; 5] = [
+            b"",
+            &[3, b'a'],
+            &[1, 0xff, b'v'],
+            &[1, b'p', b'v', 0xff],
+            &[0x80, 0xff],
+        ];
+        let encoded: Vec<_> = cases
+            .map(private_extension)
+            .iter()
+            .map(|packet| encode(core::slice::from_ref(packet)).err())
+            .collect();
         assert_eq!(
+            encoded,
             [
-                report.encode(&mut [0; 7]),
-                packet.encode(&mut [0; 7]),
-                report.encode(&mut [0; 9]),
-            ],
-            [
-                Err(EncodeError::BufferTooSmall {
-                    required: 8,
-                    available: 7,
-                }),
-                Err(EncodeError::BufferTooSmall {
-                    required: 8,
-                    available: 7,
-                }),
-                Ok(8),
+                EncodeError::PrefixLengthMissing,
+                EncodeError::PrefixOverrun {
+                    prefix_length: 3,
+                    remaining: 1,
+                },
+                EncodeError::TextNotUtf8 { valid_up_to: 1 },
+                EncodeError::TextNotUtf8 { valid_up_to: 3 },
+                EncodeError::PrefixOverrun {
+                    prefix_length: 0x80,
+                    remaining: 1,
+                },
             ]
+            .map(Some)
         );
+    }
+
+    #[test]
+    fn a_packet_does_not_encode_into_a_buffer_shorter_than_its_encoded_len() {
+        let packets = [
+            receiver_report(1, vec![], &[]),
+            unknown(205, 0, &[0; 4]),
+            source_description(vec![chunk(1, &[])]),
+            goodbye(vec![1], None),
+            application_defined(0, 1, *b"name", &[]),
+        ];
+        let encoded: Vec<_> = packets
+            .iter()
+            .map(|packet| {
+                let encoded_len = packet.encoded_len();
+                let too_small = encoded_len.checked_sub(1).unwrap();
+                (
+                    packet.encode(&mut vec![0; too_small]),
+                    packet.encode(&mut vec![0; encoded_len.checked_add(1).unwrap()]),
+                )
+            })
+            .collect();
+        let expected: Vec<_> = [8, 8, 12, 8, 12]
+            .into_iter()
+            .map(|required| {
+                (
+                    Err(EncodeError::BufferTooSmall {
+                        required,
+                        available: required.checked_sub(1).unwrap(),
+                    }),
+                    Ok(required),
+                )
+            })
+            .collect();
+        assert_eq!(encoded, expected);
     }
 
     #[test]
     fn an_unknown_packet_of_a_packet_type_this_crate_has_a_type_for_does_not_encode() {
         let encoded: Vec<_> = [200, 201, 202, 203, 204, 205]
             .into_iter()
-            .map(|packet_type| encode(&unknown(packet_type, 1, &[])))
+            .map(|packet_type| encode(&[unknown(packet_type, 1, &[])]))
             .collect();
         let known = |packet_type| {
             Err(EncodeError::KnownPacketType {
@@ -1264,20 +1287,16 @@ mod tests {
      {
         let receiver_report_bytes = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1];
         let unknown_bytes = [0xa5, 205, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3];
-        let read = [read(&receiver_report_bytes), read(&unknown_bytes)];
-        let encoded: Vec<_> = read
-            .iter()
-            .flatten()
-            .map(|packet| encode(packet.as_ref().unwrap()))
-            .collect();
+        let read = [packets(&receiver_report_bytes), packets(&unknown_bytes)];
+        let encoded = read.clone().map(|packets| encode(&packets));
         assert_eq!(
             (read, encoded),
             (
                 [
-                    vec![Ok(receiver_report(1, vec![], &[0, 0, 0]))],
-                    vec![Ok(unknown(205, 5, &[0, 0, 0, 1, 0]))],
+                    vec![receiver_report(1, vec![], &[0, 0, 0])],
+                    vec![unknown(205, 5, &[0, 0, 0, 1, 0])],
                 ],
-                vec![
+                [
                     Err(EncodeError::ProfileSpecificExtensionsMisaligned { length: 3 }),
                     Err(EncodeError::ContentsMisaligned { length: 5 }),
                 ]
@@ -1289,20 +1308,16 @@ mod tests {
     fn padding_is_not_part_of_a_report_or_an_unknown_packet_and_is_not_encoded() {
         let receiver_report_bytes = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
         let unknown_bytes = [0xa5, 205, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
-        let read = [read(&receiver_report_bytes), read(&unknown_bytes)];
-        let encoded: Vec<_> = read
-            .iter()
-            .flatten()
-            .map(|packet| encode(packet.as_ref().unwrap()))
-            .collect();
+        let read = [packets(&receiver_report_bytes), packets(&unknown_bytes)];
+        let encoded = read.clone().map(|packets| encode(&packets));
         assert_eq!(
             (read, encoded),
             (
                 [
-                    vec![Ok(receiver_report(1, vec![], &[]))],
-                    vec![Ok(unknown(205, 5, &[0, 0, 0, 1]))],
+                    vec![receiver_report(1, vec![], &[])],
+                    vec![unknown(205, 5, &[0, 0, 0, 1])],
                 ],
-                vec![
+                [
                     Ok(vec![0x80, 201, 0, 1, 0, 0, 0, 1]),
                     Ok(vec![0x85, 205, 0, 1, 0, 0, 0, 1]),
                 ]
@@ -1311,93 +1326,22 @@ mod tests {
     }
 
     #[test]
-    fn non_null_octets_after_the_end_of_a_chunk_are_accepted_as_webrtc_rs_writes_them() {
-        let note: Vec<u8> = (b'a'..=b'z').cycle().take(255).collect();
-        // webrtc-rs pads a chunk to a 32-bit boundary with the number of
-        // padding octets in the last one, where RFC 3550 §6.5 asks for null
-        // octets: here `00 02` after the end of the first chunk. See
-        // tests/fixtures/webrtc-rs/README.md. Its items, and its goodbye of
-        // one source, read as webrtc-rs and aiortc read them.
-        let [several_chunks, _, goodbye_of_one] = WEBRTC_RS;
-        assert_eq!(
-            [read(several_chunks), read(goodbye_of_one)],
-            [
-                vec![
-                    Ok(receiver_report(0x0a0b_0c0d, vec![], &[])),
-                    Ok(source_description(vec![
-                        (0x0a0b_0c0d, 1, b"receiver@example.test"),
-                        (0x0a0b_0c0d, 2, b"Receiver"),
-                        (0x0a0b_0c0d, 6, b"webrtc-rs rtcp"),
-                        (0x0a0b_0c0d, 0, b""),
-                        (0x1234_5678, 1, b"a"),
-                        (0x1234_5678, 0, b""),
-                        (0x8765_4321, 7, &note),
-                        (0x8765_4321, 3, b""),
-                        (0x8765_4321, 0, b""),
-                    ])),
-                ],
-                vec![
-                    Ok(receiver_report(0x0a0b_0c0d, vec![], &[])),
-                    Ok(goodbye(vec![0x0a0b_0c0d], Some(b"bye"))),
-                ],
-            ]
-        );
-    }
-
-    #[test]
-    fn a_padding_length_not_a_multiple_of_four_is_accepted_as_webrtc_rs_and_pion_write_it() {
-        // webrtc-rs pads the reason for leaving of a goodbye with the padding
-        // of the header: here a padding length of 1 after a reason of 18
-        // octets. See tests/fixtures/webrtc-rs/README.md.
-        let [_, webrtc_rs_goodbye, _] = WEBRTC_RS;
-        // Pion pads the data of an application-defined packet the same way,
-        // every padding octet holding the padding length: here 2 and 3. See
-        // tests/fixtures/pion/README.md.
-        let [two_padding_octets, _, _, three_padding_octets] = PION;
-        assert_eq!(
-            [
-                read(webrtc_rs_goodbye),
-                read(two_padding_octets),
-                read(three_padding_octets),
-            ],
-            [
-                vec![
-                    Ok(receiver_report(0x0a0b_0c0d, vec![], &[])),
-                    Ok(goodbye(
-                        vec![0x0a0b_0c0d, 0x1234_5678],
-                        Some(b"camera malfunction")
-                    )),
-                ],
-                vec![Ok(Read::ApplicationDefined {
-                    subtype: 5,
-                    ssrc: 0x1234_5678,
-                    name: *b"TEST",
-                    application_dependent_data: b"hi",
-                })],
-                vec![Ok(Read::ApplicationDefined {
-                    subtype: 1,
-                    ssrc: 0x0102_0304,
-                    name: *b"pion",
-                    application_dependent_data: b"three",
-                })],
-            ]
-        );
-    }
-
-    #[test]
-    fn a_chunk_with_no_item_from_aiortc_reads_as_its_end_alone() {
+    fn a_chunk_with_no_item_from_aiortc_reads_as_a_chunk_with_no_items() {
         assert_eq!(
             read(AIORTC_SOURCE_DESCRIPTION),
             vec![
                 Ok(receiver_report(0x0a0b_0c0d, vec![], &[])),
                 Ok(source_description(vec![
-                    (0x0a0b_0c0d, 1, b"aiortc@example.test"),
-                    (0x0a0b_0c0d, 5, b"Tokyo"),
-                    (0x0a0b_0c0d, 8, b"\x03abcxyz"),
-                    (0x0a0b_0c0d, 0, b""),
-                    (0x1111_1111, 0, b""),
-                    (0x2222_2222, 1, b"ab"),
-                    (0x2222_2222, 0, b""),
+                    chunk(
+                        0x0a0b_0c0d,
+                        &[
+                            (1, b"aiortc@example.test"),
+                            (5, b"Tokyo"),
+                            (8, b"\x03abcxyz"),
+                        ]
+                    ),
+                    chunk(0x1111_1111, &[]),
+                    chunk(0x2222_2222, &[(1, b"ab")]),
                 ])),
                 Ok(goodbye(vec![0x0a0b_0c0d, 0x1111_1111, 0x2222_2222], None)),
             ]
@@ -1410,18 +1354,13 @@ mod tests {
         assert_eq!(
             [read(aligned), read(empty)],
             [
-                vec![Ok(Read::ApplicationDefined {
-                    subtype: 0,
-                    ssrc: 0x0a0b_0c0d,
-                    name: *b"name",
-                    application_dependent_data: &[0xde, 0xad, 0xbe, 0xef],
-                })],
-                vec![Ok(Read::ApplicationDefined {
-                    subtype: 31,
-                    ssrc: 0x8765_4321,
-                    name: *b"abcd",
-                    application_dependent_data: &[],
-                })],
+                vec![Ok(application_defined(
+                    0,
+                    0x0a0b_0c0d,
+                    *b"name",
+                    &[0xde, 0xad, 0xbe, 0xef]
+                ))],
+                vec![Ok(application_defined(31, 0x8765_4321, *b"abcd", &[]))],
             ]
         );
     }
@@ -1437,6 +1376,17 @@ mod tests {
                 vec![Ok(goodbye(vec![1], Some(b"")))],
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_reason_for_leaving_encodes_as_its_length_of_zero_padded_with_null_octets() {
+        // No independent writer on hand writes an empty reason: Pion and
+        // webrtc-rs write none in its place, and aiortc writes no reason. Pion
+        // and webrtc-rs read these octets as one source and an empty reason;
+        // see tests/fixtures/encode/README.md.
+        let packet = goodbye(vec![0x0a0b_0c0d], Some(b""));
+        let encoded = encode(core::slice::from_ref(&packet)).unwrap();
+        assert_eq!((packets(&encoded), encoded.len()), (vec![packet], 12));
     }
 
     #[test]
@@ -1468,6 +1418,56 @@ mod tests {
     }
 
     #[test]
+    fn text_that_is_not_utf8_is_read_as_found_and_does_not_encode() {
+        let bytes = [
+            0x81, 202, 0, 4, 0, 0, 0, 1, 1, 4, b'T', b'o', b'k', 0xf6, 2, 1, b'x', 0, 0, 0, //
+            0x81, 203, 0, 2, 0, 0, 0, 1, 2, 0xff, b'!', 0,
+        ];
+        let read = packets(&bytes);
+        let encoded: Vec<_> = read
+            .iter()
+            .map(|packet| encode(core::slice::from_ref(packet)))
+            .collect();
+        let texts: Vec<_> = [&b"Tok\xf6"[..], b"x", b"\xff!"]
+            .map(|text| {
+                Text::from(text)
+                    .to_str()
+                    .map_err(|error| error.valid_up_to())
+            })
+            .to_vec();
+        assert_eq!(
+            (read, encoded, texts),
+            (
+                vec![
+                    source_description(vec![chunk(1, &[(1, b"Tok\xf6"), (2, b"x")])]),
+                    goodbye(vec![1], Some(b"\xff!")),
+                ],
+                vec![
+                    Err(EncodeError::TextNotUtf8 { valid_up_to: 3 }),
+                    Err(EncodeError::TextNotUtf8 { valid_up_to: 0 }),
+                ],
+                vec![Err(3), Ok("x"), Err(0)],
+            )
+        );
+    }
+
+    #[test]
+    fn text_debugs_as_a_string_with_octets_that_are_not_utf8_escaped() {
+        let text = Text::from(&b"Tok\xc3\xb6 \"it's\"\n\xff"[..]);
+        assert_eq!(format!("{text:?}"), r#""Tokö \"it's\"\n\xff""#);
+    }
+
+    #[test]
+    fn an_application_defined_packet_debugs_its_name_as_text_and_the_length_of_its_data() {
+        let [_, aligned, _, _] = PION;
+        let [packet] = <[Packet<'_>; 1]>::try_from(packets(aligned)).unwrap();
+        assert_eq!(
+            format!("{packet:?}"),
+            r#"ApplicationDefined(ApplicationDefined { subtype: 0, ssrc: Ssrc(168496141), name: "name", application_dependent_data_len: 4 })"#
+        );
+    }
+
+    #[test]
     fn no_bytes_hold_no_packet() {
         assert_eq!(read(&[]), vec![]);
     }
@@ -1488,6 +1488,7 @@ mod tests {
             followed_by(&[0x81, 203, 0, 3, 0, 0, 0, 1, 1, b'a', 0, 0, 0, 0, 0, 0]),
             followed_by(&[0xa1, 203, 0, 2, 0, 0, 0, 1, 1, b'a', 0, 1]),
             followed_by(&[0x80, 204, 0, 1, 0, 0, 0, 1]),
+            followed_by(&[0x81, 202, 0, 2, 0, 0, 0, 1, 1, 2, b'a', b'b']),
         ];
         let read: Vec<_> = cases.iter().map(|bytes| read(bytes)).collect();
         let errors = [
@@ -1511,6 +1512,9 @@ mod tests {
             Error::ReasonForLeavingMisaligned { remaining: 6 },
             Error::ReasonForLeavingMisaligned { remaining: 1 },
             Error::ApplicationDefinedTruncated { available: 4 },
+            Error::ChunkUnterminated {
+                ssrc: Ssrc::from(1),
+            },
         ];
         let expected: Vec<_> = errors
             .into_iter()

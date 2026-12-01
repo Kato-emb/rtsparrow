@@ -1,13 +1,15 @@
 //! Reading compound RTCP packets as a receiver does: every packet of a
 //! compound packet; the sender info of a sender report; every reception report
-//! block; and every item of a source description. And writing a sender report
-//! and a receiver report of 31 report blocks.
+//! block; and every item of a source description. And writing a sender
+//! report, a receiver report of 31 report blocks, and source descriptions of
+//! three chunks.
 //!
 //! The inputs are the unit tests' test data: a sender report and a source
 //! description from `FFmpeg`, receiver reports from `aiortc` with 1, 0 and 31
 //! report blocks, each followed by a source description, a goodbye, or
-//! nothing, and source descriptions of three chunks from `aiortc` and
-//! `webrtc-rs`.
+//! nothing, source descriptions of three chunks from `aiortc` and
+//! `webrtc-rs`, and a sender report, a source description and a goodbye from
+//! `FFmpeg`.
 
 use std::hint::black_box;
 
@@ -15,9 +17,11 @@ use criterion::{BenchmarkId, Criterion};
 
 /// What one benchmark group does with each input.
 type Operation = fn(&[u8]);
+/// Which packet of an input the `encode` group writes.
+type Select = fn(&Packet<'_>) -> bool;
 use rtsparrow_rtp::rtcp::{CompoundPacket, Packet, ReceptionReportBlock};
 
-const INPUTS: [(&str, &[u8]); 6] = [
+const INPUTS: [(&str, &[u8]); 7] = [
     (
         "sender_report",
         include_bytes!("../tests/fixtures/ffmpeg/rtcp/0001.bin"),
@@ -41,6 +45,10 @@ const INPUTS: [(&str, &[u8]); 6] = [
     (
         "source_description_9_items",
         include_bytes!("../tests/fixtures/webrtc-rs/rtcp/0000.bin"),
+    ),
+    (
+        "sender_report_goodbye",
+        include_bytes!("../tests/fixtures/ffmpeg/rtcp/0003.bin"),
     ),
 ];
 
@@ -84,11 +92,10 @@ fn read_items(bytes: &[u8]) {
         let Ok(Packet::SourceDescription(description)) = packet else {
             continue;
         };
-        for item in description.items() {
-            let Ok(item) = item else {
-                break;
-            };
-            black_box((item.ssrc(), item.item_type(), item.text()));
+        for chunk in &description.chunks {
+            for item in &chunk.items {
+                black_box((chunk.ssrc, item.item_type, item.text));
+            }
         }
     }
 }
@@ -135,22 +142,38 @@ fn main() {
         _,
         _,
         (receiver_report_name, receiver_report),
-        ..,
+        (aiortc_description_name, aiortc_description),
+        (webrtc_rs_description_name, webrtc_rs_description),
+        _,
     ] = INPUTS;
+    let selected: [(&str, &[u8], Select); 4] = [
+        (sender_report_name, sender_report, |packet| {
+            matches!(packet, Packet::SenderReport(_))
+        }),
+        (receiver_report_name, receiver_report, |packet| {
+            matches!(packet, Packet::ReceiverReport(_))
+        }),
+        (aiortc_description_name, aiortc_description, |packet| {
+            matches!(packet, Packet::SourceDescription(_))
+        }),
+        (
+            webrtc_rs_description_name,
+            webrtc_rs_description,
+            |packet| matches!(packet, Packet::SourceDescription(_)),
+        ),
+    ];
     let mut group = criterion.benchmark_group("encode");
     let mut dst = [0_u8; 1500];
-    if let Ok((Packet::SenderReport(report), _)) = Packet::decode(sender_report) {
-        group.bench_function(BenchmarkId::from_parameter(sender_report_name), |bencher| {
-            bencher.iter(|| black_box(&report).encode(black_box(&mut dst)));
-        });
-    }
-    if let Ok((Packet::ReceiverReport(report), _)) = Packet::decode(receiver_report) {
-        group.bench_function(
-            BenchmarkId::from_parameter(receiver_report_name),
-            |bencher| {
-                bencher.iter(|| black_box(&report).encode(black_box(&mut dst)));
-            },
-        );
+    for (name, input, select) in selected {
+        let packet = CompoundPacket::new(input)
+            .iter()
+            .filter_map(Result::ok)
+            .find(select);
+        if let Some(packet) = packet {
+            group.bench_function(BenchmarkId::from_parameter(name), |bencher| {
+                bencher.iter(|| black_box(&packet).encode(black_box(&mut dst)));
+            });
+        }
     }
     group.finish();
     criterion.final_summary();

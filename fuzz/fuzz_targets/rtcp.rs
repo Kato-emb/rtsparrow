@@ -5,8 +5,7 @@
 //! it is. The target finds where each packet starts and ends by walking the
 //! length fields of the input itself, and one run checks:
 //!
-//! 1. no input panics, and neither does any accessor, encoding, or the
-//!    error's `Display`
+//! 1. no input panics, and neither does encoding or the error's `Display`
 //! 2. the packets read are the packets the walk finds, in order, without
 //!    overlap: each starts where the one before it ended, and is (length + 1)
 //!    × 4 octets long, length being the 16 bits at its third octet; reading
@@ -20,18 +19,20 @@
 //!    the low five bits of its first octet, gives, and its profile-specific
 //!    extensions lie within it
 //! 5. a goodbye has as many sources as the source count (SC), the low five
-//!    bits of its first octet, gives
-//! 6. the items of a source description lie within it, each text as long as
-//!    the octet before it gives; and unless reading them ends in an error,
-//!    there are as many items of type 0, which end the chunks, as the source
-//!    count gives
+//!    bits of its first octet, gives, the 32-bit words after its first four
+//!    octets; and a reason for leaving that lies within it, as long as the
+//!    octet before it gives
+//! 6. a source description has as many chunks as the source count gives; and
+//!    its items lie within it, none of item type 0, which ends a chunk, each
+//!    text as long as the octet before it gives
 //! 7. an application-defined packet has the subtype of the low five bits of
-//!    its first octet, and the name of its octets 8 to 11
-//! 8. a sender report, a receiver report, or a packet of a type with no type
-//!    of its own, when it encodes, encodes to a multiple of four octets whose
+//!    its first octet, the SSRC or CSRC of its octets 4 to 7, and the name of
+//!    its octets 8 to 11
+//! 8. a packet, when it encodes, encodes to a multiple of four octets whose
 //!    length field gives that length, with version 2 and the padding bit
 //!    clear. It may not encode: padding whose length is not a multiple of four
-//!    is accepted on reading, and leaves octets that do not encode
+//!    is accepted on reading, and leaves octets that do not encode, and text
+//!    that is not UTF-8 is read as it is
 
 #![no_main]
 
@@ -64,6 +65,7 @@ fuzz_target!(|bytes: &[u8]| {
             .get(4..8)
             .map(|ssrc| u32::from_be_bytes(ssrc.try_into().unwrap()));
         let count = header[0] & 0x1f;
+        check_encoded(start, packet.encode(&mut dst), &dst);
 
         let (read_ssrc, report_blocks, extensions) = match packet {
             Packet::SenderReport(report) => {
@@ -73,21 +75,17 @@ fuzz_target!(|bytes: &[u8]| {
                     report.sender_packet_count,
                     report.sender_octet_count,
                 ));
-                check_encoded(start, report.encode(&mut dst), &dst);
                 (
                     report.ssrc.get(),
                     read_report_blocks(&report.report_blocks),
                     report.profile_specific_extensions,
                 )
             }
-            Packet::ReceiverReport(report) => {
-                check_encoded(start, report.encode(&mut dst), &dst);
-                (
-                    report.ssrc.get(),
-                    read_report_blocks(&report.report_blocks),
-                    report.profile_specific_extensions,
-                )
-            }
+            Packet::ReceiverReport(report) => (
+                report.ssrc.get(),
+                read_report_blocks(&report.report_blocks),
+                report.profile_specific_extensions,
+            ),
             Packet::Unknown(packet) => {
                 let padding = if header[0] & 0x20 != 0 {
                     usize::from(octets[octets.len() - 1])
@@ -104,66 +102,53 @@ fuzz_target!(|bytes: &[u8]| {
                     (header[1], count),
                     "packet at {start} has another packet type or count"
                 );
-                check_encoded(start, packet.encode(&mut dst), &dst);
                 start = end;
                 continue;
             }
             Packet::Goodbye(goodbye) => {
-                black_box(goodbye.reason_for_leaving());
+                let sources: Vec<u32> = goodbye.sources.iter().map(|source| source.get()).collect();
+                let words: Vec<u32> = octets[4..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(usize::from(count))
+                    .map(|word| u32::from_be_bytes(*word))
+                    .collect();
                 assert_eq!(
-                    goodbye.sources().map(black_box).count(),
-                    usize::from(count),
-                    "goodbye at {start} has another count of sources"
+                    (sources.len(), sources),
+                    (usize::from(count), words),
+                    "goodbye at {start} has other sources"
                 );
+                if let Some(reason) = goodbye.reason_for_leaving {
+                    check_text(start, bytes, octets, reason.as_bytes());
+                }
                 start = end;
                 continue;
             }
             Packet::SourceDescription(description) => {
-                let within = octets.as_ptr_range();
-                let mut ends = 0;
-                let mut failed = false;
-                for item in description.items() {
-                    let item = match item {
-                        Ok(item) => item,
-                        Err(error) => {
-                            black_box(error.to_string());
-                            failed = true;
-                            break;
-                        }
-                    };
-                    black_box(item.ssrc());
-                    if item.item_type().get() == 0 {
-                        ends += 1;
-                        continue;
+                assert_eq!(
+                    description.chunks.len(),
+                    usize::from(count),
+                    "source description at {start} has another count of chunks"
+                );
+                for chunk in &description.chunks {
+                    for item in &chunk.items {
+                        assert_ne!(
+                            item.item_type.get(),
+                            0,
+                            "source description at {start} has an item of item type 0"
+                        );
+                        check_text(start, bytes, octets, item.text.as_bytes());
                     }
-                    let text = item.text().as_ptr_range();
-                    assert!(
-                        within.start < text.start && text.end <= within.end,
-                        "an item of the source description at {start} lies outside it"
-                    );
-                    let length_at = text.start as usize - bytes.as_ptr() as usize - 1;
-                    assert_eq!(
-                        item.text().len(),
-                        usize::from(bytes[length_at]),
-                        "an item of the source description at {start} is not as long as its length gives"
-                    );
-                }
-                if !failed {
-                    assert_eq!(
-                        ends,
-                        usize::from(count),
-                        "source description at {start} ends another count of chunks"
-                    );
                 }
                 start = end;
                 continue;
             }
             Packet::ApplicationDefined(packet) => {
-                black_box((packet.ssrc(), packet.application_dependent_data()));
                 assert_eq!(
-                    (packet.subtype(), packet.name()),
-                    (count, octets[8..12].try_into().unwrap()),
-                    "application-defined packet at {start} has another subtype or name"
+                    (packet.subtype, packet.ssrc.get(), packet.name),
+                    (count, ssrc.unwrap(), octets[8..12].try_into().unwrap()),
+                    "application-defined packet at {start} has another subtype, SSRC or name"
                 );
                 start = end;
                 continue;
@@ -197,6 +182,24 @@ fn read_report_blocks(blocks: &[ReceptionReportBlock]) -> usize {
         black_box(block);
     }
     blocks.len()
+}
+
+/// Checks that the text of an item or a reason for leaving lies within the
+/// octets of the packet at `start`, and is as long as the octet before it
+/// gives.
+fn check_text(start: usize, bytes: &[u8], octets: &[u8], text: &[u8]) {
+    let within = octets.as_ptr_range();
+    let range = text.as_ptr_range();
+    assert!(
+        within.start < range.start && range.end <= within.end,
+        "a text of the packet at {start} lies outside it"
+    );
+    let length_at = range.start as usize - bytes.as_ptr() as usize - 1;
+    assert_eq!(
+        text.len(),
+        usize::from(bytes[length_at]),
+        "a text of the packet at {start} is not as long as its length gives"
+    );
 }
 
 /// Checks a packet encoded into `dst`, when it encodes.
