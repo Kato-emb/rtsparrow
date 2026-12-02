@@ -400,3 +400,53 @@ What aiortc read, in the form of the table of `0004`; each CNAME is
 {"file": "0012.bin", "length": 36, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "SDES", "chunks": [["0x03000030", [[1, "member-03000030"]]]]}]}
 {"file": "0013.bin", "length": 20, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x44444444"]}, {"type": "BYE", "sources": []}]}
 ```
+
+## The middle 32 bits of an NTP timestamp
+
+When aiortc's `RTCRtpReceiver` receives a sender report, it keeps the middle 32
+bits of its NTP timestamp, to send back as the last SR timestamp of its
+reception report blocks. `python aiortc_compact.py ../ffmpeg/rtcp
+0123456789abcdef ffff00000000ffff 0000ffffffff0000` passes it, unchanged, the
+sender reports of `../ffmpeg/rtcp/` as `RtcpPacket.parse` reads them, then one
+sender report for each NTP timestamp given in hexadecimal, and prints what the
+receiver keeps for each. Only the transport is a stand-in: the receiver reads
+nothing of it for a sender report but its `state` and `_stats_id`. Taken on
+2026-12-02, with the same aiortc.
+
+```python
+import asyncio, json, pathlib, sys
+from aiortc import rtp
+from aiortc.rtcrtpreceiver import RTCRtpReceiver
+
+class Transport:
+    """Stands in for RTCDtlsTransport: the receiver reads only these two attributes on a sender report."""
+    state = "new"
+    _stats_id = "transport"
+
+async def main(directory, extra):
+    receiver = RTCRtpReceiver("audio", Transport())
+    reports = []
+    for path in sorted(pathlib.Path(directory).glob("*.bin")):
+        reports += [(path.name, p) for p in rtp.RtcpPacket.parse(path.read_bytes())
+                    if isinstance(p, rtp.RtcpSrPacket)]
+    for ntp in extra:
+        info = rtp.RtcpSenderInfo(ntp_timestamp=ntp, rtp_timestamp=0, packet_count=0, octet_count=0)
+        reports.append(("-", rtp.RtcpSrPacket(ssrc=1, sender_info=info)))
+    for name, report in reports:
+        await receiver._handle_rtcp_packet(report)
+        lsr = receiver._RTCRtpReceiver__lsr[report.ssrc]
+        print(json.dumps({"file": name, "ntp_timestamp": f"0x{report.sender_info.ntp_timestamp:016x}",
+                          "last_sr": f"0x{lsr:08x}"}))
+
+asyncio.run(main(sys.argv[1], [int(value, 16) for value in sys.argv[2:]]))
+```
+
+```
+{"file": "0000.bin", "ntp_timestamp": "0xeeb80d92d8d4fdf3", "last_sr": "0x0d92d8d4"}
+{"file": "0001.bin", "ntp_timestamp": "0xeeb80d97d9999999", "last_sr": "0x0d97d999"}
+{"file": "0002.bin", "ntp_timestamp": "0xeeb80d9cf851eb85", "last_sr": "0x0d9cf851"}
+{"file": "0003.bin", "ntp_timestamp": "0xeeb80d9e8189374b", "last_sr": "0x0d9e8189"}
+{"file": "-", "ntp_timestamp": "0x0123456789abcdef", "last_sr": "0x456789ab"}
+{"file": "-", "ntp_timestamp": "0xffff00000000ffff", "last_sr": "0x00000000"}
+{"file": "-", "ntp_timestamp": "0x0000ffffffff0000", "last_sr": "0xffffffff"}
+```

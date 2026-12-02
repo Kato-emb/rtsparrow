@@ -9,6 +9,9 @@ repository.workspace = true
 readme.workspace = true
 license.workspace = true
 
+[features]
+std = []
+
 [lints]
 workspace = true
 

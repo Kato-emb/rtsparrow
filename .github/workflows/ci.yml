@@ -33,8 +33,9 @@ jobs:
       - run: cargo fmt --all --check
       - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
 
-  # The crates have no features, so one run over the workspace lints every
-  # path. Warnings fail the job: the lint table leaves some lints at warn.
+  # A run without features and one with all of them lint every path: a feature
+  # only adds code, and the code without it must stand alone. Warnings fail the
+  # job: the lint table leaves some lints at warn.
   clippy:
     runs-on: ubuntu-latest
     steps:
@@ -49,6 +50,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   # The tests run instrumented, so one run both gates and measures. Coverage is
   # reported, never gated on: a threshold rewards tests that execute lines
@@ -69,7 +71,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Both runs add to one report: the tests of a feature run only with it.
       - run: cargo llvm-cov nextest --no-report --workspace --no-tests=pass
+      - run: cargo llvm-cov nextest --no-report --workspace --no-tests=pass --all-features
       # The report informs and never gates, so it cannot fail the job either; it
       # has nothing to report while no code is covered, as in a crate with no
       # items.
@@ -106,6 +110,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo nextest run --workspace --no-tests=pass
+      - run: cargo nextest run --workspace --no-tests=pass --all-features
 
   # The MSRV is read from Cargo.toml, so it is stated once and this job cannot
   # drift from it.
@@ -124,6 +129,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets
+      - run: cargo check --workspace --all-targets --all-features
 
   # The host jobs link std for their test binaries whatever a crate declares, so
   # std creeping into a library crate — a dropped `#![no_std]`, a dependency that
@@ -164,7 +170,11 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings --cfg docsrs"
+      - run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings --cfg docsrs"
       - run: cargo test --doc --workspace
+      - run: cargo test --doc --workspace --all-features
 
   # Advisories, license policy, banned crates and sources, per deny.toml.
   deny:

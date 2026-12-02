@@ -137,3 +137,32 @@ and the sender's packet and octet counts:
 {"file": "0002.bin", "length": 56, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d9cf851eb85", "0xe629ef9d", 83, 84992], "reports": 0}, {"type": "RtcpSdesPacket"}]}
 {"file": "0003.bin", "length": 64, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d9e8189374b", "0xe62a1f9d", 94, 96000], "reports": 0}, {"type": "RtcpSdesPacket"}, {"type": "RtcpByePacket"}]}
 ```
+
+### The two parts of the NTP timestamp
+
+tcpdump prints the NTP timestamp of a sender report with two decimals, which
+gives the integer part exactly but not the 32 bits of the fractional part.
+`python3 -I ntp_parts.py rtcp` splits the NTP timestamp of the sender report
+that starts each file into its first and last 32 bits with the standard library
+of Python 3.14, and prints the fraction they make, rounded to two decimals as
+tcpdump prints it:
+
+```python
+"""Print the NTP timestamp of the sender report that starts each <dir>/*.bin, split into its first and last 32 bits."""
+import pathlib, struct, sys
+for path in sorted(pathlib.Path(sys.argv[1]).glob("*.bin")):
+    data = path.read_bytes()
+    assert data[1] == 200, "not a sender report"
+    integer, fraction = struct.unpack("!II", data[8:16])
+    print(f"{path.name} integer {integer} fractional {fraction} (0x{fraction:08x}) fraction/2^32 {fraction / 2**32:.2f}")
+```
+
+```
+0000.bin integer 4005039506 fractional 3637837299 (0xd8d4fdf3) fraction/2^32 0.85
+0001.bin integer 4005039511 fractional 3650722201 (0xd9999999) fraction/2^32 0.85
+0002.bin integer 4005039516 fractional 4166118277 (0xf851eb85) fraction/2^32 0.97
+0003.bin integer 4005039518 fractional 2173253451 (0x8189374b) fraction/2^32 0.51
+```
+
+Every integer part is the one tcpdump printed, and every fraction, rounded to
+two decimals, is the one it printed after it.
