@@ -853,9 +853,11 @@ impl Staged {
     }
 
     /// Stages the source `ssrc`, where it is tracked (`is_tracked`) or fits,
-    /// and returns what is learned of it. A source not tracked and not staged
-    /// before takes one of the room left; where none is left, it is not
-    /// staged, the first such source is recorded, and `None` is returned.
+    /// and returns what is learned of it.
+    ///
+    /// A source not tracked and not staged before takes one of the room left;
+    /// where none is left, it is not staged, the first such source is recorded,
+    /// and `None` is returned.
     fn stage(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
         match self.sources.entry(ssrc.get()) {
             Entry::Occupied(entry) => Some(entry.into_mut()),

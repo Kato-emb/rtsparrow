@@ -121,13 +121,13 @@ impl Transmission {
         if now < self.next_scheduled {
             return;
         }
-        let random = self.random.next_u32();
-        let interval = self.interval(membership, random);
+        let random_sample = self.random.next_u32();
+        let interval = self.interval(membership, random_sample);
         if self.last_transmitted.saturating_add(interval) <= now {
             self.due = Due::CompoundRtcpPacket;
             self.last_transmitted = now;
-            let random = self.random.next_u32();
-            self.next_scheduled = now.saturating_add(self.interval(membership, random));
+            let random_sample = self.random.next_u32();
+            self.next_scheduled = now.saturating_add(self.interval(membership, random_sample));
         } else {
             self.next_scheduled = self.last_transmitted.saturating_add(interval);
         }
@@ -163,14 +163,14 @@ impl Transmission {
             .saturating_add(scaled.saturating_mul(15) / AVERAGE_SCALE);
     }
 
-    /// The calculated interval, randomized with `random`.
-    fn interval(&self, membership: Membership, random: u32) -> Duration {
+    /// The calculated interval, randomized with `random_sample`.
+    fn interval(&self, membership: Membership, random_sample: u32) -> Duration {
         calculated_interval(
             membership,
             self.rtcp_bandwidth,
             self.scaled_average_compound_rtcp_packet_size,
             self.sent,
-            random,
+            random_sample,
         )
     }
 }
