@@ -8,13 +8,18 @@
 //! The short series are the unit tests' test data: the H.264 packets `FFmpeg`
 //! sent, and those taking turns with its PCMU packets. The long series are
 //! built here, as headers alone: one source, and 16 sources taking turns.
+//!
+//! Writing the compound RTCP packet due after the series of one source and of
+//! 16 sources is measured per compound packet; the session has taken the
+//! series and its transmission timer has made the packet due before the
+//! measurement.
 
 use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use rtsparrow_rtp::packet::PayloadType;
-use rtsparrow_rtp::session::{ClockRate, Config, Session};
+use rtsparrow_rtp::session::{ClockRate, Cname, Config, LowerLayerHeadersLen, Session};
 
 const H264: [&[u8]; 9] = [
     include_bytes!("../tests/fixtures/ffmpeg/h264/0000.bin"),
@@ -72,17 +77,21 @@ fn main() {
 
     #[expect(
         clippy::unwrap_used,
-        reason = "96 and 0 are payload types, and the clock rates are above 0"
+        reason = "96 and 0 are payload types, the clock rates are above 0, and the CNAME is short"
     )]
-    let config = Config::new()
-        .with_clock_rate(
-            PayloadType::try_from(96).unwrap(),
-            ClockRate::try_from(90_000).unwrap(),
-        )
-        .with_clock_rate(
-            PayloadType::try_from(0).unwrap(),
-            ClockRate::try_from(8000).unwrap(),
-        );
+    let config = Config::new(
+        [1; 32],
+        Cname::try_from(String::from("receiver@example.com")).unwrap(),
+        LowerLayerHeadersLen::UDP_IPV4,
+    )
+    .with_clock_rate(
+        PayloadType::try_from(96).unwrap(),
+        ClockRate::try_from(90_000).unwrap(),
+    )
+    .with_clock_rate(
+        PayloadType::try_from(0).unwrap(),
+        ClockRate::try_from(8000).unwrap(),
+    );
 
     let mut group = criterion.benchmark_group("handle_rtp_packet");
     for (name, packets) in series {
@@ -94,7 +103,7 @@ fn main() {
             packets,
             |bencher, packets| {
                 bencher.iter_batched_ref(
-                    || Session::new(config.clone()),
+                    || Session::join(Duration::ZERO, config.clone()),
                     |session| {
                         let mut now = Duration::ZERO;
                         for bytes in packets {
@@ -103,6 +112,43 @@ fn main() {
                                 session.handle_rtp_packet(black_box(now), black_box(bytes)),
                             );
                         }
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+
+    let mut group = criterion.benchmark_group("poll_transmit");
+    for (name, packets) in [
+        ("one_source", &H264[..]),
+        ("sixteen_sources_long", &sixteen_sources_long),
+    ] {
+        let mut session = Session::join(Duration::ZERO, config.clone());
+        for bytes in packets {
+            let _ = session.handle_rtp_packet(Duration::ZERO, bytes);
+        }
+        let mut buffer = [0; 1500];
+        let now = loop {
+            let Some(now) = session.poll_timeout() else {
+                return;
+            };
+            session.handle_timeout(now);
+            if let Ok(Some(_)) = session.clone().poll_transmit(now, &mut buffer) {
+                break now;
+            }
+        };
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            &session,
+            |bencher, session| {
+                bencher.iter_batched_ref(
+                    || session.clone(),
+                    |session| {
+                        let _ = black_box(
+                            session.poll_transmit(black_box(now), black_box(&mut buffer)),
+                        );
                     },
                     BatchSize::SmallInput,
                 );

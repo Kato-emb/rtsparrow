@@ -3,9 +3,10 @@
 The seeds of the `rtp_session` fuzz target, which the session unit tests also
 read. Each file under `streams/` is one input of the target: the number of
 sources the session tracks, in one octet, then datagrams, each after five
-octets: one that is 1 for a compound RTCP packet and 0 for an RTP packet, two
-that give the milliseconds since the datagram before, and two that give its
-length, both in network byte order.
+octets: one whose lowest bit is 1 for a compound RTCP packet and 0 for an RTP
+packet, and whose next bit, where it is 1, passes the time to the transmission
+timer after the datagram; two that give the milliseconds since the datagram
+before; and two that give its length, both in network byte order.
 
 The datagrams are the packets FFmpeg sent, under `../ffmpeg/` (see its
 README), unchanged:
@@ -19,8 +20,11 @@ README), unchanged:
   description), the nine H.264 packets, then the second compound RTCP packet
   five seconds later, 64 sources. The RTCP packets were sent with the same
   SSRC as the H.264 packets, in another run of FFmpeg.
+- `0006.bin`: the datagrams of `0005.bin`, each followed by the time passed to
+  the transmission timer.
 
-The RTP packets are 20 ms apart. They were written by this program, run as
+The RTP packets are 20 ms apart. They were written by this program (`0006.bin`
+added on 2026-12-02, when it wrote the others again as the same octets), run as
 `python3 streams.py crates/rtsparrow-rtp/tests/fixtures`:
 
 ```python
@@ -30,7 +34,7 @@ fixtures = pathlib.Path(sys.argv[1])
 def read(directory):
     return [p.read_bytes() for p in sorted((fixtures / directory).glob("*.bin"))]
 h264, pcmu, rtcp = read("ffmpeg/h264"), read("ffmpeg/pcmu"), read("ffmpeg/rtcp")
-RTP, RTCP = 0, 1
+RTP, RTCP, TIMER = 0, 1, 2
 def series(max_sources, datagrams, kind=RTP, milliseconds=20):
     return bytes([max_sources]) + b"".join(
         bytes([k]) + ms.to_bytes(2, "big") + len(d).to_bytes(2, "big") + d
@@ -44,9 +48,54 @@ streams = [
     series(64, interleaved),
     series(1, interleaved),
     series(64, sender_report_first),
+    series(64, [(kind | TIMER, ms, d) for kind, ms, d in sender_report_first]),
 ]
 out = fixtures / "session/streams"
 out.mkdir(parents=True, exist_ok=True)
 for index, stream in enumerate(streams):
     (out / f"{index:04}.bin").write_bytes(stream)
 ```
+
+# RTP packets of the session tests: `packets/`
+
+The session tests of receiver reports pass these packets to the session. They
+were written by aiortc 1.17.0 (see `../aiortc/README.md`), not by this
+repository. Each file holds the packets of one test, one after another, each a
+version 2 fixed header of 12 octets with no payload and an RTP timestamp of 0.
+They are not seeds of the fuzz target.
+
+- `thirty_two_sources.bin`: SSRC 1 to 32, each with sequence numbers 1000 and
+  1001, of payload type 96, source by source;
+- `members_and_senders.bin`: SSRC 1 with sequence numbers 1000 and 1001, of
+  payload type 96; then SSRC 2 with sequence number 1000, of payload type 97.
+
+Taken on 2026-12-02, with `python session_packets.py packets` in the virtual
+environment of `../aiortc/README.md`:
+
+```python
+"""Write, with aiortc, the RTP packets of the session tests to <out>/<name>.bin: version 2 fixed headers with no payload, 12 octets each, one after another, RTP timestamp 0. Reads each file back with aiortc and prints what it read."""
+import pathlib, sys
+from aiortc.rtp import RtpPacket
+out = pathlib.Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+def write(name, packets):
+    data = b"".join(RtpPacket(payload_type=pt, sequence_number=seq, timestamp=0, ssrc=ssrc).serialize() for ssrc, pt, seq in packets)
+    (out / f"{name}.bin").write_bytes(data)
+    read = [RtpPacket.parse(data[i:i + 12]) for i in range(0, len(data), 12)]
+    shown = read if len(read) <= 6 else read[:3] + read[-3:]
+    print(name, len(read), [(p.version, p.payload_type, p.sequence_number, p.timestamp, p.ssrc) for p in shown])
+# 32 sources, each with sequence numbers 1000 and 1001, of payload type 96, source by source.
+write("thirty_two_sources", [(ssrc, 96, seq) for ssrc in range(1, 33) for seq in (1000, 1001)])
+# Source 1 with 1000 and 1001 of payload type 96; source 2 with 1000 of payload type 97.
+write("members_and_senders", [(1, 96, 1000), (1, 96, 1001), (2, 97, 1000)])
+```
+
+What aiortc read back from each file: its name, the number of packets, and the
+version, payload type, sequence number, RTP timestamp and SSRC of each (the
+first and last three of a long file):
+
+```
+thirty_two_sources 64 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 96, 1000, 0, 2), (2, 96, 1001, 0, 31), (2, 96, 1000, 0, 32), (2, 96, 1001, 0, 32)]
+members_and_senders 3 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 97, 1000, 0, 2)]
+```
+

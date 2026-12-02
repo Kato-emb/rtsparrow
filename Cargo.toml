@@ -77,6 +77,11 @@ cast_sign_loss = "deny"
 cast_lossless = "deny"
 checked_conversions = "deny"
 
+# Determinism across targets: a float result can differ in its last bits
+# between platforms and compiler versions, and an embedded target may have no
+# floating-point unit. Times and intervals are computed in integers.
+float_arithmetic = "deny"
+
 # Byte order: RTP, RTCP and the interleaved frame are big-endian on the wire;
 # a symmetric le/ne mistake in encode+decode cancels out in round-trip tests,
 # so this bug class must be caught by lint.
