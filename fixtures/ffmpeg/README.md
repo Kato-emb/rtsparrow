@@ -93,6 +93,45 @@ udp/rtp 160 c0  0 3742691481 2271560481
 None of the packets has padding, a header extension or a CSRC list: FFmpeg
 does not send them.
 
+### The CSRC count, the padding bit and the extension bit
+
+tcpdump prints `+` after the payload type when the extension bit is set, and
+none of the lines above has one; it prints neither the CSRC count nor the
+padding bit. `python3 -I rtp_parts.py h264` and `python3 -I rtp_parts.py pcmu`
+read the three from the first octet of each file with Python 3.14, and count
+the octets after the first twelve:
+
+```python
+"""Print the CSRC count, the padding bit, the extension bit and the octets after the first twelve of each <dir>/*.bin."""
+import pathlib, sys
+for path in sorted(pathlib.Path(sys.argv[1]).glob("*.bin")):
+    data = path.read_bytes()
+    first = data[0]
+    print(f"{path.name} CSRC count {first & 0x0f} padding {first >> 5 & 1} extension {first >> 4 & 1} after the first twelve {len(data) - 12}")
+```
+
+```
+0000.bin CSRC count 0 padding 0 extension 0 after the first twelve 625
+0001.bin CSRC count 0 padding 0 extension 0 after the first twelve 1460
+0002.bin CSRC count 0 padding 0 extension 0 after the first twelve 837
+0003.bin CSRC count 0 padding 0 extension 0 after the first twelve 1434
+0004.bin CSRC count 0 padding 0 extension 0 after the first twelve 1460
+0005.bin CSRC count 0 padding 0 extension 0 after the first twelve 1460
+0006.bin CSRC count 0 padding 0 extension 0 after the first twelve 1180
+0007.bin CSRC count 0 padding 0 extension 0 after the first twelve 689
+0008.bin CSRC count 0 padding 0 extension 0 after the first twelve 1017
+```
+
+```
+0000.bin CSRC count 0 padding 0 extension 0 after the first twelve 160
+0001.bin CSRC count 0 padding 0 extension 0 after the first twelve 160
+0002.bin CSRC count 0 padding 0 extension 0 after the first twelve 160
+```
+
+With no CSRC list, header extension or padding, the payload is every octet
+after the first twelve, and their number is the payload length tcpdump
+printed for each packet.
+
 ## RTCP: `rtcp/`
 
 Each `.bin` file is one compound RTCP packet, as received, that FFmpeg's RTP

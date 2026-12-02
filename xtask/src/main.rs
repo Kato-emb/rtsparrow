@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask check                # every check
 //! cargo xtask check dependencies
+//! cargo xtask check byte-order
 //! cargo xtask check todo
 //! cargo xtask check pr-body        # the description in PR_BODY
 //! ```
@@ -13,8 +14,10 @@
 //! Each violation is printed to standard error, and the process exits with a
 //! non-zero status when there is any.
 
+mod byte_order;
 mod dependencies;
 mod pr_body;
+mod source;
 mod todo;
 
 use std::env;
@@ -22,7 +25,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask check [dependencies | todo | pr-body]";
+const USAGE: &str = "usage: cargo xtask check [dependencies | todo | byte-order | pr-body]";
 
 /// The environment variable that holds the description of a pull request.
 const PR_BODY: &str = "PR_BODY";
@@ -32,6 +35,7 @@ const PR_BODY: &str = "PR_BODY";
 enum Check {
     Dependencies,
     Todo,
+    ByteOrder,
     PrBody,
 }
 
@@ -73,9 +77,10 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["check"] => &[Check::Dependencies, Check::Todo],
+        ["check"] => &[Check::Dependencies, Check::Todo, Check::ByteOrder],
         ["check", "dependencies"] => &[Check::Dependencies],
         ["check", "todo"] => &[Check::Todo],
+        ["check", "byte-order"] => &[Check::ByteOrder],
         ["check", "pr-body"] => &[Check::PrBody],
         _ => {
             eprintln!("{USAGE}");
@@ -89,7 +94,12 @@ fn main() -> ExitCode {
     for check in checks {
         let found = match check {
             Check::Dependencies => run_dependencies(workspace_root),
-            Check::Todo => run_todo(workspace_root),
+            Check::Todo => source::run(workspace_root, |_| true, todo::violations),
+            Check::ByteOrder => source::run(
+                workspace_root,
+                byte_order::is_checked,
+                byte_order::violations,
+            ),
             Check::PrBody => env::var(PR_BODY)
                 .map_err(|_| Error::Environment(PR_BODY))
                 .map(|description| {
@@ -135,46 +145,4 @@ fn run_dependencies(workspace_root: &Path) -> Result<Vec<String>, Error> {
     let violations = dependencies::violations(&output.stdout, &dependencies::EXCEPTIONS)
         .map_err(Error::Metadata)?;
     Ok(violations.iter().map(ToString::to_string).collect())
-}
-
-fn run_todo(workspace_root: &Path) -> Result<Vec<String>, Error> {
-    let mut files = Vec::new();
-    collect_rust_files(workspace_root, &mut files)?;
-    let mut violations = Vec::new();
-    for file in files {
-        let source = std::fs::read_to_string(&file)
-            .map_err(|error| Error::Read(file.clone(), error.to_string()))?;
-        let relative = file.strip_prefix(workspace_root).unwrap_or(&file);
-        violations.extend(
-            todo::violations(&source)
-                .iter()
-                .map(|violation| format!("{}:{violation}", relative.display())),
-        );
-    }
-    Ok(violations)
-}
-
-/// Collects the `.rs` files under `directory`, in path order, leaving out
-/// `target/` and `.git/` and not following symbolic links.
-fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), Error> {
-    let read_error =
-        |error: std::io::Error| Error::Read(directory.to_path_buf(), error.to_string());
-    let mut entries = std::fs::read_dir(directory)
-        .map_err(read_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(read_error)?;
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(read_error)?;
-        if file_type.is_dir() {
-            if entry.file_name() != "target" && entry.file_name() != ".git" {
-                collect_rust_files(&path, files)?;
-            }
-        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "rs")
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
 }

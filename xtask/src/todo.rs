@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use crate::source::is_identifier;
+
 const MARKERS: [&str; 2] = ["TODO", "FIXME"];
 
 /// A marker that names no issue and no URL.
@@ -68,10 +70,6 @@ pub(crate) fn violations(source: &str) -> Vec<Violation> {
         }
     }
     violations
-}
-
-fn is_identifier(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
 }
 
 /// Returns what follows the issue number or the URL in parentheses that
@@ -150,6 +148,28 @@ fn decode() {{}} // {FIXME_MARKER}: off by one
                 Violation {
                     line: 3,
                     marker: "TODO"
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_marker_next_to_a_symbol_outside_ascii_fails() {
+        let source = format!(
+            "\
+// {TODO_MARKER}：later
+// 「{FIXME_MARKER}」"
+        );
+        assert_eq!(
+            violations(&source),
+            vec![
+                Violation {
+                    line: 1,
+                    marker: "TODO"
+                },
+                Violation {
+                    line: 2,
+                    marker: "FIXME"
                 },
             ]
         );

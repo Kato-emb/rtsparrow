@@ -8,7 +8,7 @@ const RESERVED_PAYLOAD_TYPES: RangeInclusive<u8> = 72..=73;
 
 /// The most identifiers a CSRC list holds: "0 to 15 items", as many as the 4
 /// bits of the CSRC count can give.
-const MAX_CSRC_COUNT: usize = 15;
+pub(crate) const MAX_CSRC_COUNT: usize = 15;
 
 /// The header at the start of every RTP packet, up to the list of the sources
 /// that contributed to its payload.
@@ -20,13 +20,14 @@ const MAX_CSRC_COUNT: usize = 15;
 /// (RFC 3550 §5.3): an octet of the marker and the payload type redefined, or
 /// additional fixed fields after the SSRC field.
 ///
-/// It holds the fields of RFC 3550 §5.1 but four. The version is always 2.
+/// It holds the fields of RFC 3550 §5.1 but four. The version is [`VERSION`].
 /// The CSRC count is the [`CsrcList::len`] of `csrc_list`. The padding bit and
 /// the extension bit tell whether the packet has padding and a header
 /// extension, which lie outside the header: [`RtpPacket::padding_bit`] and
 /// [`RtpPacket::extension_bit`] report them. Every combination of the fields
 /// is a valid RTP header.
 ///
+/// [`VERSION`]: crate::VERSION
 /// [`RtpPacket::padding_bit`]: crate::RtpPacket::padding_bit
 /// [`RtpPacket::extension_bit`]: crate::RtpPacket::extension_bit
 #[doc(alias = "RTP data header")]

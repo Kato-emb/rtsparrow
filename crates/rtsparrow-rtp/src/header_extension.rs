@@ -1,7 +1,7 @@
 use core::fmt;
 
 /// The number of octets in a 32-bit word, the unit of the length field.
-const OCTETS_PER_WORD: usize = 4;
+pub(crate) const OCTETS_PER_WORD: usize = 4;
 
 /// Additional information appended to the RTP header of a packet, in a format
 /// that a profile defines.
