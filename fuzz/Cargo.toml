@@ -1,0 +1,26 @@
+[package]
+name = "rtsparrow-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Kept out of the workspace above: the targets need a nightly toolchain and
+# libFuzzer, neither of which the library itself takes on. Without this table
+# cargo walks up to the workspace manifest and refuses a package it does not
+# list.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+rtsparrow-rtp = { path = "../crates/rtsparrow-rtp" }
+
+[[bin]]
+name = "rtp_packet"
+path = "fuzz_targets/rtp_packet.rs"
+test = false
+doc = false
+bench = false

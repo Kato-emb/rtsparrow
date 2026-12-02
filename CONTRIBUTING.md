@@ -39,10 +39,9 @@ dev-dependencies are free. An exception is added to the `EXCEPTIONS` table in
 
 Each parser has a fuzz target in `fuzz/`, run with
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) on a pinned nightly by a
-`fuzz` job of `.github/workflows/ci.yml`, one per target. There is no parser
-yet: the first one adds `fuzz/`, with its target, and the job. A target's seeds
-are the test data of the unit tests, under `fixtures/`, which the job lists for
-each target; pass the directories after a corpus directory of your own:
+`fuzz` job of `.github/workflows/ci.yml`, one per target. A target's seeds are
+the test data of the unit tests, under `fixtures/`, which the job lists for each
+target; pass the directories after a corpus directory of your own:
 
 ```sh
 mkdir -p fuzz/corpus/<target>
