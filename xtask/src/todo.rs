@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use crate::source::is_identifier;
+
 const MARKERS: [&str; 2] = ["TODO", "FIXME"];
 
 /// A marker that names no issue and no URL.
@@ -68,11 +70,6 @@ pub(crate) fn violations(source: &str) -> Vec<Violation> {
         }
     }
     violations
-}
-
-/// Whether `character` can be part of an identifier.
-pub(crate) fn is_identifier(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
 }
 
 /// Returns what follows the issue number or the URL in parentheses that

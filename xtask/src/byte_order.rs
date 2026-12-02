@@ -5,7 +5,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::todo::is_identifier;
+use crate::source::is_identifier;
 
 /// The functions of the standard library that convert an integer from or to
 /// big-endian, or swap its octets.
@@ -37,6 +37,10 @@ impl fmt::Display for Violation {
 
 /// Returns each name of a byte order conversion in `source`, as a whole
 /// identifier, in comments and string literals as well as in code.
+///
+/// A name is whole when the characters before and after it are not part of an
+/// identifier, as `source::is_identifier` tells: a name next to a character
+/// outside ASCII is not reported.
 pub(crate) fn violations(source: &str) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (line, text) in (1..).zip(source.lines()) {
@@ -118,7 +122,9 @@ let text = \"swap_bytes\";";
         let source = "\
 let items_to_be_read = 1;
 let from_bezier = from_be_bytes_count;
-// octets to be sent";
+// octets to be sent
+let to_be\u{301} = 1;
+// 「to_be」と書く";
         assert_eq!(violations(source), vec![]);
     }
 }

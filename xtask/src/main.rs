@@ -17,6 +17,7 @@
 mod byte_order;
 mod dependencies;
 mod pr_body;
+mod source;
 mod todo;
 
 use std::env;
@@ -93,8 +94,12 @@ fn main() -> ExitCode {
     for check in checks {
         let found = match check {
             Check::Dependencies => run_dependencies(workspace_root),
-            Check::Todo => run_todo(workspace_root),
-            Check::ByteOrder => run_byte_order(workspace_root),
+            Check::Todo => source::run(workspace_root, |_| true, todo::violations),
+            Check::ByteOrder => source::run(
+                workspace_root,
+                byte_order::is_checked,
+                byte_order::violations,
+            ),
             Check::PrBody => env::var(PR_BODY)
                 .map_err(|_| Error::Environment(PR_BODY))
                 .map(|description| {
@@ -140,68 +145,4 @@ fn run_dependencies(workspace_root: &Path) -> Result<Vec<String>, Error> {
     let violations = dependencies::violations(&output.stdout, &dependencies::EXCEPTIONS)
         .map_err(Error::Metadata)?;
     Ok(violations.iter().map(ToString::to_string).collect())
-}
-
-fn run_todo(workspace_root: &Path) -> Result<Vec<String>, Error> {
-    run_source_check(workspace_root, |_| true, todo::violations)
-}
-
-fn run_byte_order(workspace_root: &Path) -> Result<Vec<String>, Error> {
-    run_source_check(
-        workspace_root,
-        byte_order::is_checked,
-        byte_order::violations,
-    )
-}
-
-/// Runs `violations` on each `.rs` file of the workspace whose path from the
-/// workspace root `is_checked` keeps, and prefixes each violation with that
-/// path.
-fn run_source_check<Violation: fmt::Display>(
-    workspace_root: &Path,
-    is_checked: fn(&Path) -> bool,
-    violations: fn(&str) -> Vec<Violation>,
-) -> Result<Vec<String>, Error> {
-    let mut files = Vec::new();
-    collect_rust_files(workspace_root, &mut files)?;
-    let mut found = Vec::new();
-    for file in files {
-        let relative = file.strip_prefix(workspace_root).unwrap_or(&file);
-        if !is_checked(relative) {
-            continue;
-        }
-        let source = std::fs::read_to_string(&file)
-            .map_err(|error| Error::Read(file.clone(), error.to_string()))?;
-        found.extend(
-            violations(&source)
-                .iter()
-                .map(|violation| format!("{}:{violation}", relative.display())),
-        );
-    }
-    Ok(found)
-}
-
-/// Collects the `.rs` files under `directory`, in path order, leaving out
-/// `target/` and `.git/` and not following symbolic links.
-fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), Error> {
-    let read_error =
-        |error: std::io::Error| Error::Read(directory.to_path_buf(), error.to_string());
-    let mut entries = std::fs::read_dir(directory)
-        .map_err(read_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(read_error)?;
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(read_error)?;
-        if file_type.is_dir() {
-            if entry.file_name() != "target" && entry.file_name() != ".git" {
-                collect_rust_files(&path, files)?;
-            }
-        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "rs")
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
 }

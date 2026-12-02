@@ -307,10 +307,10 @@ pub enum InvalidRtpPacket {
 impl fmt::Display for InvalidRtpPacket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TruncatedHeader => formatter.write_str("RTP header truncated"),
+            Self::TruncatedHeader => formatter.write_str("truncated RTP header"),
             Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
             Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
-            Self::TruncatedHeaderExtension => formatter.write_str("header extension truncated"),
+            Self::TruncatedHeaderExtension => formatter.write_str("truncated header extension"),
             Self::MissingPadding => formatter.write_str("padding bit set with no padding octet"),
             Self::InvalidPaddingOctetCount(octet_count) => {
                 write!(formatter, "invalid padding octet count {octet_count}")
@@ -576,10 +576,10 @@ mod tests {
         }
     }
 
+    /// The extension data and the payloads as the README of
+    /// `fixtures/aiortc` prints them.
     #[test]
     fn packets_that_aiortc_wrote_read_as_aiortc_read_them() {
-        // The extension data and the payloads as the README of
-        // `fixtures/aiortc` prints them.
         let data_0000 = octets("1010ef202122232425262728292a2b2c2d2e2f7130310000");
         let data_0002 = octets("03000000");
         let data_0003 = octets("22010203");
@@ -614,12 +614,12 @@ mod tests {
         }
     }
 
+    /// RFC 3550 §4 has padding octets zero; aiortc fills those before the
+    /// last with random octets. The README of `fixtures/aiortc` prints what
+    /// aiortc read back; the padding is the last three octets of the file
+    /// as Python reads them: d8 7d 03.
     #[test]
     fn deviation_padding_that_aiortc_fills_with_nonzero_octets_is_accepted_as_found() {
-        // RFC 3550 §4 has padding octets zero; aiortc fills those before the
-        // last with random octets. The README of `fixtures/aiortc` prints what
-        // aiortc read back; the padding is the last three octets of the file
-        // as Python reads them: d8 7d 03.
         let csrc_list: Vec<u32> = (1..=15).map(|index| 0x1111_1111 * index).collect();
         let data = octets("0f00c80540414243440111505152535455565758595a5b5c5d5e5f60");
         let payload = octets("cc");
@@ -666,9 +666,11 @@ mod tests {
 
     /// A packet in `fixtures/ffmpeg/`, with the values that tcpdump read from
     /// `input`. The README there reads, with Python, that none has a CSRC list
-    /// or padding, so the payload is every octet after the first twelve.
+    /// or padding, so the payload is the `payload_length` octets after the
+    /// first twelve.
     fn ffmpeg_packet(
         input: &[u8],
+        payload_length: usize,
         payload_type: u8,
         marker: bool,
         sequence_number: u16,
@@ -685,16 +687,21 @@ mod tests {
                 csrc_list: CsrcList::new(),
             },
             header_extension: None,
-            payload: RtpPayload::from(input.get(12..).unwrap()),
+            payload: RtpPayload::from(
+                input
+                    .get(12..)
+                    .and_then(|after_header| after_header.get(..payload_length))
+                    .unwrap(),
+            ),
             padding: None,
         }
     }
 
+    /// Each file with what tcpdump printed for it: the payload length, the
+    /// payload type, the marker, the sequence number, the timestamp and
+    /// the SSRC.
     #[test]
     fn packets_that_ffmpeg_sent_read_as_tcpdump_read_them() {
-        // Each file with what tcpdump printed for it: the payload length, the
-        // payload type, the marker, the sequence number, the timestamp and
-        // the SSRC.
         let cases = [
             (
                 include_bytes!("../../../fixtures/ffmpeg/h264/0000.bin").as_slice(),
@@ -748,22 +755,17 @@ mod tests {
         for (input, (payload_length, payload_type, marker, sequence_number, timestamp, ssrc)) in
             cases
         {
-            let packet = RtpPacket::decode(input);
             assert_eq!(
-                packet,
+                RtpPacket::decode(input),
                 Ok(ffmpeg_packet(
                     input,
+                    payload_length,
                     payload_type,
                     marker,
                     sequence_number,
                     timestamp,
                     ssrc
                 )),
-                "{sequence_number}"
-            );
-            assert_eq!(
-                packet.map(|packet| packet.payload.as_bytes().len()),
-                Ok(payload_length),
                 "{sequence_number}"
             );
         }
@@ -869,9 +871,9 @@ mod tests {
         }
     }
 
+    /// 15 CSRC identifiers follow the first twelve octets of 0001.
     #[test]
     fn octets_that_end_within_the_csrc_list_are_a_truncated_header() {
-        // 15 CSRC identifiers follow the first twelve octets of 0001.
         let reserved = changed(RTPDEC_0001, 1, |_| 200);
         for length in 12..72 {
             for packet in [RTPDEC_0001, reserved.as_slice()] {
@@ -888,9 +890,9 @@ mod tests {
         );
     }
 
+    /// The header of 0000 with the extension bit set, and nothing after.
     #[test]
     fn payload_types_72_and_73_are_reserved_with_or_without_the_marker() {
-        // The header of 0000 with the extension bit set, and nothing after.
         let with_extension_bit = changed(truncated(RTPDEC_0000, 20), 0, |octet| octet | 0x10);
         for (second_octet, payload_type) in [(72, 72), (73, 73), (200, 72), (201, 73)] {
             for packet in [RTPDEC_0000, with_extension_bit.as_slice()] {
@@ -905,10 +907,10 @@ mod tests {
         }
     }
 
+    /// The header extension of 0002 is the 4 octets of its first 16 bits
+    /// and its length field, then 2 words.
     #[test]
     fn octets_that_end_within_the_header_extension_are_a_truncated_header_extension() {
-        // The header extension of 0002 is the 4 octets of its first 16 bits
-        // and its length field, then 2 words.
         let with_padding_bit = changed(RTPDEC_0002, 0, |octet| octet | 0x20);
         for length in 12..24 {
             for packet in [RTPDEC_0002, with_padding_bit.as_slice()] {
@@ -931,9 +933,9 @@ mod tests {
         );
     }
 
+    /// 0000 up to its CSRC list, and 0002 up to its header extension.
     #[test]
     fn the_padding_bit_with_no_octet_after_the_header_is_missing_padding() {
-        // 0000 up to its CSRC list, and 0002 up to its header extension.
         for packet in [truncated(RTPDEC_0000, 20), truncated(RTPDEC_0002, 24)] {
             assert_eq!(
                 RtpPacket::decode(&changed(packet, 0, |octet| octet | 0x20)),
@@ -942,10 +944,10 @@ mod tests {
         }
     }
 
+    /// 11 octets follow the RTP header of 0004, and 10 the header
+    /// extension of 0005.
     #[test]
     fn a_padding_octet_count_of_zero_or_beyond_the_octets_after_the_header_is_invalid() {
-        // 11 octets follow the RTP header of 0004, and 10 the header
-        // extension of 0005.
         for (packet, octet_count) in [
             (RTPDEC_0004, 0),
             (RTPDEC_0004, 12),
@@ -961,12 +963,12 @@ mod tests {
         }
     }
 
+    /// The payload of 0005 and the zero before its last octet become the
+    /// padding.
     #[test]
     fn padding_may_take_every_octet_after_the_header_and_leave_the_payload_empty() {
         let only_padding = with_last_octet(RTPDEC_0005, 10);
         let mut expected = rtpdec_packet(6, 2, Some(&[9, 9, 9, 9]), &[], None);
-        // The payload of 0005 and the zero before its last octet become the
-        // padding.
         let padding = [0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x00];
         expected.padding = Some(Padding(&padding));
         assert_eq!(RtpPacket::decode(&only_padding), Ok(expected));
@@ -979,7 +981,7 @@ mod tests {
         let cases = [
             (
                 InvalidRtpPacket::TruncatedHeader,
-                "RTP header truncated",
+                "truncated RTP header",
                 None,
             ),
             (
@@ -994,7 +996,7 @@ mod tests {
             ),
             (
                 InvalidRtpPacket::TruncatedHeaderExtension,
-                "header extension truncated",
+                "truncated header extension",
                 None,
             ),
             (
