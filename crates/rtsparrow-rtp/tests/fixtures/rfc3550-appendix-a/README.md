@@ -724,3 +724,113 @@ the test.
 The last two lines have an RTCP bandwidth so large that `n*C` is far below the
 minimum interval. The session with no RTCP bandwidth gives the same intervals
 for them.
+
+## Reverse reconsideration: `OnReceive`
+
+The test of reverse reconsideration (`src/session/transmission.rs`) compares
+it with what `OnReceive` of RFC 3550 Appendix A.7 does with a BYE of a member,
+while the participant has not left: the members after it, pmembers, the time
+the next report is rescheduled for and tp. The code is an independent
+implementation of §6.3.4, copied out of the RFC, built and run as below, and
+not committed. Timing out a member (§6.3.5) has no code in Appendix A; the
+session tests of it work out the expected times from §6.3.5, as each test
+states.
+
+- Compilers: `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` and `Ubuntu clang version
+  21.1.8 (6ubuntu1)`, with `-std=c99 -Wall`. Both printed the same output.
+- Taken on 2026-12-02.
+
+This program writes `rfc3550_a7_receive.c`, run as `python3
+extract_a7_receive.py rfc3550.txt .`:
+
+```python
+"""Write, into <out>/rfc3550_a7_receive.c, the function OnReceive of RFC 3550 <rfc> Appendix A.7, as the RFC prints it, without the page headers and footers that fall inside it."""
+import sys, pathlib, re
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+out = pathlib.Path(sys.argv[2])
+def find(pat, after=0):
+    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
+a7 = find(r"^A\.7 Computing the RTCP Transmission Interval")
+start = find(r"^   void OnReceive\(packet p,$", a7)
+end = find(r"^   \}$", start)
+code = [l for l in lines[start:end + 1] if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
+(out / "rfc3550_a7_receive.c").write_text("\n".join(code) + "\n")
+```
+
+`OnReceive` calls functions the RFC leaves to the application. The program that
+drives it defines them for a BYE of a member that is not a sender: the packet
+is a BYE, the member is in the member table, and `Reschedule` keeps the time it
+is given. The times are in nanoseconds, which the formulas of §6.3.4 do not
+depend on:
+
+```c
+/* Reads lines of
+ *   <members> <pmembers> <tc> <tn> <tp>
+ * from standard input, members counting the member that leaves and the times
+ * in nanoseconds, and for each passes OnReceive of RFC 3550 Appendix A.7 a
+ * BYE of a member that is not a sender, while the participant has not left.
+ * Prints the input, then members, pmembers, the time the next report is
+ * rescheduled for (tn where it is not) and tp, in nanoseconds to three
+ * decimals. */
+#include <stdio.h>
+typedef int packet;
+typedef int event;
+enum { FALSE = 0, TRUE = 1 };
+enum { PACKET_RTCP_REPORT, PACKET_RTP, PACKET_BYE };
+enum { EVENT_REPORT, EVENT_BYE };
+static double rescheduled;
+static int PacketType(packet p) { (void)p; return PACKET_BYE; }
+static event TypeOfEvent(event e) { return e; }
+static int NewMember(packet p) { (void)p; return FALSE; }
+static int NewSender(packet p) { (void)p; return TRUE; }
+static void AddMember(packet p) { (void)p; }
+static void AddSender(packet p) { (void)p; }
+static void RemoveMember(packet p) { (void)p; }
+static void RemoveSender(packet p) { (void)p; }
+static double ReceivedPacketSize(packet p) { (void)p; return 0; }
+static void Reschedule(double tn, event e) { (void)e; rescheduled = tn; }
+#include "rfc3550_a7_receive.c"
+int main(void) {
+    int members, pmembers, senders = 0; long long tc, tn, tp;
+    while (scanf("%d %d %lld %lld %lld", &members, &pmembers, &tc, &tn, &tp) == 5) {
+        int m = members, pm = pmembers; double avg = 0, p = (double)tp;
+        rescheduled = (double)tn;
+        OnReceive(0, EVENT_REPORT, &m, &pm, &senders, &avg, &p, (double)tc, (double)tn);
+        printf("%d %d %lld %lld %lld %d %d %.3f %.3f\n", members, pmembers, tc, tn, tp, m, pm, rescheduled, p);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o a7r harness_receive.c` (and the same with
+`clang`), it was given these lines on standard input; members counts the
+member that leaves:
+
+```
+3 3 10000000000 13000000000 7000000000
+5 7 10000000001 12345678901 4444444443
+2 2 1000000000 1000000000 0
+4 3 10000000000 13000000000 7000000000
+3 3 20000000000 19000000000 15000000000
+100 150 1000000000000 1500000000007 900000000003
+```
+
+Each line of the output is the input, then members, pmembers, the time the
+next report is rescheduled for (tn where it is not) and tp, in nanoseconds to
+three decimals:
+
+```
+3 3 10000000000 13000000000 7000000000 2 2 12000000000.000 8000000000.000
+5 7 10000000001 12345678901 4444444443 4 4 11340387943.857 6825396825.000
+2 2 1000000000 1000000000 0 1 1 1000000000.000 500000000.000
+4 3 10000000000 13000000000 7000000000 3 3 13000000000.000 7000000000.000
+3 3 20000000000 19000000000 15000000000 2 2 19333333333.333 16666666666.667
+100 150 1000000000000 1500000000007 900000000003 99 99 1330000000004.620 934000000001.980
+```
+
+The fourth line leaves members at pmembers, and nothing moves. In the fifth,
+the next report was due before `tc`, and it moves toward `tc` as well. The
+session computes in integers, multiplying before it divides, and drops the
+fraction of a nanosecond toward `tc`; the test expects each time at most as
+far from `tc` as the output, and less than a nanosecond nearer, the rounding of
+the output to a picosecond allowed each way.

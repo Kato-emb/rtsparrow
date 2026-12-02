@@ -9,8 +9,8 @@ mod random;
 mod sequence_numbers;
 mod transmission;
 
-use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -34,6 +34,12 @@ const MAX_REPORT_BLOCKS: usize = 31;
 const DELAY_UNITS_PER_SECOND: u128 = 65_536;
 /// Nanoseconds in a second.
 const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
+/// The timeout multiplier M of RFC 3550 §6.3.5: a member times out after M
+/// deterministic calculated intervals unheard.
+const TIMEOUT_MULTIPLIER: u32 = 5;
+/// A sender leaves the sender table after this many calculated intervals
+/// without an RTP packet (RFC 3550 §6.3.5).
+const SENDER_TIMEOUT_MULTIPLIER: u32 = 2;
 
 /// The state of one participant of an RTP session that receives.
 ///
@@ -58,7 +64,8 @@ const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 /// jitter.
 ///
 /// A source is created by its first RTP packet, which is returned as any
-/// other, or by a sender report or a CNAME it is described by. Following the
+/// other, by a sender report or a CNAME it is described by, or by the CSRC list
+/// of an RTP packet of a valid source that lists it. Following the
 /// procedure of RFC 3550 Appendix A.1, the sequence numbers of a source are
 /// checked against a range once they have been consecutive; until then, every
 /// packet of it is returned, whatever its sequence number, and none is
@@ -68,7 +75,8 @@ const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 /// [`Config::with_max_sources`] sources; when that many are tracked, a
 /// datagram that would add one is rejected with
 /// [`Rejected::SourceIdentifierTableFull`], and the sources already tracked are
-/// kept.
+/// kept; a CSRC that does not fit is not tracked, and its RTP packet is
+/// accepted as any other.
 ///
 /// # Receiver reports
 ///
@@ -84,10 +92,38 @@ const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 /// `poll_transmit` has written the one waiting, one still waits.
 ///
 /// The session counts among the members of the session itself and each valid
-/// source, and among the senders each source an RTP packet has been accepted
-/// from. A participant that only sends receiver reports, and a contributing
-/// source, are not counted yet, so the number of members can be below that of
-/// the session.
+/// source not marked as having received a BYE, and among the senders each
+/// source in the sender table: one an RTP packet has been accepted from, and
+/// not since timed out as a sender or marked as having received a BYE.
+///
+/// # Sources that leave
+///
+/// A source leaves by a BYE, or by timing out (RFC 3550 §6.3.4, §6.3.5). A
+/// BYE that lists a source the session tracks marks it as having received a
+/// BYE ([`Source::has_received_bye`]), once; the source is no longer counted
+/// among the members and the senders, whatever packets of it follow, which
+/// are taken as before. Each time the transmission timer expires
+/// ([`handle_timeout`](Self::handle_timeout)), every source not heard for 5
+/// deterministic calculated intervals, valid or not, is removed: heard by an
+/// RTP packet of it accepted, a CSRC list of an accepted RTP packet of a valid
+/// source that lists it, or an RTCP packet that carries its SSRC other than
+/// in a report block, the creation of its entry counted. A source marked as
+/// having received a BYE is removed the same way. A sender that has sent no
+/// RTP packet accepted for twice the calculated interval leaves the senders,
+/// and stays tracked. Where fewer members are left than when the next
+/// transmission was scheduled, the next transmission is brought forward
+/// (reverse reconsideration), so [`poll_timeout`](Self::poll_timeout) is
+/// called again after each input. A packet of a source removed creates it
+/// anew.
+///
+/// After each input, [`poll_event`](Self::poll_event) is called until it
+/// returns `None`: it gives an [`Event`] for each source marked as having
+/// received a BYE, and for each source removed that was not, in the order of
+/// the inputs, and of their SSRC within one. The session
+/// holds at most [`Config::with_max_sources`] events not taken out; at that
+/// many, each new one drops the earliest. One input gives at most as many
+/// events as the sources tracked, so a caller that takes out every event after
+/// each input loses none.
 #[derive(Debug, Clone)]
 pub struct Session {
     ssrc: Ssrc,
@@ -98,6 +134,9 @@ pub struct Session {
     transmission: Transmission,
     /// The SSRC of the source of the last report block written, if any.
     last_reported: Option<Ssrc>,
+    /// What has happened that [`Session::poll_event`] has not taken out yet,
+    /// at most `max_sources`.
+    events: VecDeque<Event>,
 }
 
 impl Session {
@@ -123,6 +162,7 @@ impl Session {
             clock_rates: config.clock_rates,
             sources: BTreeMap::new(),
             last_reported: None,
+            events: VecDeque::new(),
         }
     }
 
@@ -142,6 +182,11 @@ impl Session {
     /// Each packet accepted from the packet that makes the sequence numbers
     /// valid on is counted in the reception statistics of its source, which
     /// [`Source`] reads.
+    ///
+    /// A packet accepted puts its source in the sender table, unless it is
+    /// marked as having received a BYE. Where the source is valid, each CSRC
+    /// of the packet is heard at `now`, and created, not valid until a CNAME
+    /// describes it, where the session does not track it and has room.
     ///
     /// # Errors
     ///
@@ -186,7 +231,7 @@ impl Session {
             Entry::Vacant(_) if is_full => {
                 return Err(Rejected::SourceIdentifierTableFull { ssrc });
             }
-            Entry::Vacant(entry) => entry.insert(Source::new()),
+            Entry::Vacant(entry) => entry.insert(Source::new(now)),
         };
         let outcome = match &mut source.sequence_numbers {
             Some(sequence_numbers) => sequence_numbers.handle(sequence_number, arrival),
@@ -196,16 +241,38 @@ impl Session {
                 outcome
             }
         };
-        match outcome {
-            Outcome::Accepted(extended_sequence_number) => Ok(Received {
-                packet,
-                extended_sequence_number,
-            }),
-            Outcome::InvalidSequenceNumber => Err(Rejected::InvalidSequenceNumber {
-                ssrc,
-                sequence_number,
-            }),
+        let extended_sequence_number = match outcome {
+            Outcome::Accepted(extended_sequence_number) => extended_sequence_number,
+            Outcome::InvalidSequenceNumber => {
+                return Err(Rejected::InvalidSequenceNumber {
+                    ssrc,
+                    sequence_number,
+                });
+            }
+        };
+        source.last_heard = now;
+        source.participation = match source.participation {
+            Participation::Sender { .. } | Participation::NotSender => Participation::Sender {
+                last_rtp_packet_received: now,
+            },
+            Participation::ByeReceived => Participation::ByeReceived,
+        };
+        if source.is_valid() {
+            for csrc in packet.csrc_list() {
+                let is_full = self.sources.len() >= self.max_sources;
+                match self.sources.entry(csrc.get()) {
+                    Entry::Occupied(entry) => entry.into_mut().last_heard = now,
+                    Entry::Vacant(_) if is_full => {}
+                    Entry::Vacant(entry) => {
+                        entry.insert(Source::new(now));
+                    }
+                }
+            }
         }
+        Ok(Received {
+            packet,
+            extended_sequence_number,
+        })
     }
 
     /// Takes one datagram that arrived at `now` as a compound RTCP packet.
@@ -217,9 +284,18 @@ impl Session {
     ///   which [`Source::last_sender_report`] reads, received at `now`;
     /// - a chunk of a source description that carries a CNAME makes its
     ///   source valid. The CNAME itself is not kept;
-    /// - every other packet, and every other chunk, changes nothing.
+    /// - a goodbye marks each source it lists as having received a BYE, where
+    ///   the session tracks it or an earlier packet of the datagram creates it,
+    ///   and gives an [`Event::Goodbye`] for each not marked before, in the
+    ///   order of their SSRC. Where
+    ///   that leaves fewer members than when the next transmission was
+    ///   scheduled, the next transmission is brought forward;
+    /// - every other packet, and every other chunk, changes nothing but when
+    ///   its source was last heard.
     ///
-    /// Both create the source when the session has not heard it. The length
+    /// The first two create the source when the session has not heard it,
+    /// and each source the datagram carries the SSRC of, other than in a
+    /// report block, is heard at `now`. The length
     /// of the datagram, with the lower-layer headers of
     /// [`Config::new`], counts in the average compound RTCP packet size that
     /// the RTCP transmission interval is computed from. Which packet
@@ -258,37 +334,69 @@ impl Session {
                         });
                     }
                 }
+                rtcp::Packet::ReceiverReport(report) => {
+                    let is_tracked = self.sources.contains_key(&report.ssrc.get());
+                    staged.stage_without_adding(report.ssrc, is_tracked);
+                }
                 rtcp::Packet::SourceDescription(description) => {
-                    for chunk in description.chunks.iter().filter(|chunk| {
-                        chunk
+                    for chunk in &description.chunks {
+                        let is_tracked = self.sources.contains_key(&chunk.ssrc.get());
+                        if chunk
                             .items
                             .iter()
                             .any(|item| item.item_type == rtcp::ItemType::CNAME)
-                    }) {
-                        let is_tracked = self.sources.contains_key(&chunk.ssrc.get());
-                        if let Some(learned) = staged.stage(chunk.ssrc, is_tracked) {
-                            learned.cname = CnameReceipt::Received;
+                        {
+                            if let Some(learned) = staged.stage(chunk.ssrc, is_tracked) {
+                                learned.cname = CnameReceipt::Received;
+                            }
+                        } else {
+                            staged.stage_without_adding(chunk.ssrc, is_tracked);
                         }
                     }
                 }
-                rtcp::Packet::ReceiverReport(_)
-                | rtcp::Packet::Goodbye(_)
-                | rtcp::Packet::ApplicationDefined(_)
-                | rtcp::Packet::Unknown(_) => {}
+                rtcp::Packet::Goodbye(goodbye) => {
+                    for &ssrc in &goodbye.sources {
+                        let is_tracked = self.sources.contains_key(&ssrc.get());
+                        if let Some(learned) = staged.stage_without_adding(ssrc, is_tracked) {
+                            learned.bye = ByeReceipt::Received;
+                        }
+                    }
+                }
+                rtcp::Packet::ApplicationDefined(_) | rtcp::Packet::Unknown(_) => {}
             }
         }
         if let Some(ssrc) = staged.first_that_does_not_fit {
             return Err(Rejected::SourceIdentifierTableFull { ssrc });
         }
         for (ssrc, learned) in staged.sources {
-            let source = self.sources.entry(ssrc).or_insert_with(Source::new);
+            let source = self.sources.entry(ssrc).or_insert_with(|| Source::new(now));
+            source.last_heard = now;
             if let Some(report) = learned.last_sender_report {
                 source.last_sender_report = Some(report);
             }
             if learned.cname == CnameReceipt::Received {
                 source.cname = CnameReceipt::Received;
             }
+            match (source.participation, learned.bye) {
+                (Participation::Sender { .. } | Participation::NotSender, ByeReceipt::Received) => {
+                    source.participation = Participation::ByeReceived;
+                    push_event(
+                        &mut self.events,
+                        self.max_sources,
+                        Event::Goodbye {
+                            ssrc: Ssrc::from(ssrc),
+                        },
+                    );
+                }
+                (Participation::ByeReceived, ByeReceipt::Received)
+                | (_, ByeReceipt::NotReceived) => {}
+            }
         }
+        // Only a BYE takes members away here, so the members are below
+        // pmembers exactly where a BYE has left them so.
+        let members = self.membership().members;
+        self.transmission
+            .perform_reverse_reconsideration(now, members);
         self.transmission.received(bytes.len());
         Ok(())
     }
@@ -328,9 +436,72 @@ impl Session {
     /// half and one and a half times, and divided by 1.21828. With an RTCP
     /// bandwidth, it grows with the members and the average compound RTCP
     /// packet size.
+    ///
+    /// Then the sources time out (RFC 3550 §6.3.5), against the
+    /// deterministic calculated interval and the calculated interval of the
+    /// members and senders counted before: a source not heard for 5 times
+    /// the one is removed, and a sender that has sent no RTP packet for twice
+    /// the other leaves the senders. Where a valid source not marked as
+    /// having received a BYE is removed, the next transmission is brought
+    /// forward by the members left over the members counted before (reverse
+    /// reconsideration, RFC 3550 §6.3.4).
     pub fn handle_timeout(&mut self, now: Duration) {
+        if now < self.transmission.next_scheduled() {
+            return;
+        }
         let membership = self.membership();
-        self.transmission.handle_timeout(now, membership);
+        let member_timeout = self
+            .transmission
+            .deterministic_interval(membership)
+            .saturating_mul(TIMEOUT_MULTIPLIER);
+        // Timing out after the whole of §6.3.6, not before it: the next
+        // transmission time it computes would otherwise overwrite the one
+        // reverse reconsideration brings forward, and leave only the last
+        // transmission time moved toward `now`, which puts the next one off.
+        let interval = self.transmission.expire(now, membership);
+        let heard_since = now.saturating_sub(member_timeout);
+        let sent_since = now.saturating_sub(interval.saturating_mul(SENDER_TIMEOUT_MULTIPLIER));
+        let Self {
+            sources,
+            events,
+            max_sources,
+            ..
+        } = self;
+        sources.retain(|&ssrc, source| {
+            match (
+                source.participation,
+                source.timeout(heard_since, sent_since),
+            ) {
+                (Participation::Sender { .. } | Participation::NotSender, Timeout::Member) => {
+                    push_event(
+                        events,
+                        *max_sources,
+                        Event::Timeout {
+                            ssrc: Ssrc::from(ssrc),
+                        },
+                    );
+                    false
+                }
+                (Participation::ByeReceived, Timeout::Member) => false,
+                (Participation::Sender { .. }, Timeout::Sender) => {
+                    source.participation = Participation::NotSender;
+                    true
+                }
+                (Participation::NotSender | Participation::ByeReceived, Timeout::Sender)
+                | (_, Timeout::Neither) => true,
+            }
+        });
+        // pmembers is the members counted before the sources timed out, so
+        // the members left are below it exactly where a member timed out.
+        let members = self.membership().members;
+        self.transmission
+            .perform_reverse_reconsideration(now, members);
+    }
+
+    /// Takes out the earliest of what has happened in the session that is
+    /// not taken out yet; `None` when there is nothing.
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
     }
 
     /// Writes the compound RTCP packet that is due, if any, to the start of
@@ -419,20 +590,51 @@ impl Session {
     }
 
     /// The members and senders of the session: the session itself and each
-    /// valid source; each source an RTP packet has been accepted from.
+    /// valid source not marked as having received a BYE; each source in the
+    /// sender table.
     fn membership(&self) -> Membership {
         let sources = self.sources.values();
         Membership {
             members: sources
                 .clone()
-                .filter(|source| source.is_valid())
+                .filter(|source| {
+                    source.is_valid() && source.participation != Participation::ByeReceived
+                })
                 .count()
                 .saturating_add(1),
             senders: sources
-                .filter(|source| source.sequence_numbers.is_some())
+                .filter(|source| matches!(source.participation, Participation::Sender { .. }))
                 .count(),
         }
     }
+}
+
+/// Adds `event` to `events`, the earliest dropped first where `bound` are
+/// there already.
+fn push_event(events: &mut VecDeque<Event>, bound: usize, event: Event) {
+    if events.len() >= bound {
+        events.pop_front();
+    }
+    events.push_back(event);
+}
+
+/// What has happened in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Event {
+    /// A BYE has been received for the source: it has left the session.
+    #[non_exhaustive]
+    Goodbye {
+        /// The SSRC of the source.
+        ssrc: Ssrc,
+    },
+    /// The source has not been heard for the time a member times out after,
+    /// and the session no longer tracks it.
+    #[non_exhaustive]
+    Timeout {
+        /// The SSRC of the source.
+        ssrc: Ssrc,
+    },
 }
 
 /// The RTCP packets of a compound RTCP packet from `ssrc`, described by
@@ -595,6 +797,11 @@ pub struct Source {
     sequence_numbers: Option<SequenceNumbers>,
     cname: CnameReceipt,
     last_sender_report: Option<LastSenderReport>,
+    /// The last time the source was heard: an RTP packet of it accepted, or
+    /// listing it as a CSRC; an RTCP packet with its SSRC; or the entry
+    /// created.
+    last_heard: Duration,
+    participation: Participation,
 }
 
 impl Source {
@@ -651,6 +858,15 @@ impl Source {
         self.last_sender_report
     }
 
+    /// Whether a BYE has been received for the source.
+    ///
+    /// The source is then no longer counted among the members and the
+    /// senders, whatever packets of it follow, and its entry is removed once
+    /// it has not been heard for the time a member times out after.
+    pub fn has_received_bye(&self) -> bool {
+        self.participation == Participation::ByeReceived
+    }
+
     /// The reception report block of the source `ssrc` in a report sent at
     /// `now`; `None` where no RTP packet has been counted since the last
     /// report.
@@ -699,14 +915,44 @@ impl Source {
         }
     }
 
-    /// A source no packet has come from yet.
-    fn new() -> Self {
+    /// How the source has timed out by an expiry of the transmission timer,
+    /// where it was to be heard after `heard_since` as a member, and to send
+    /// an RTP packet after `sent_since` as a sender (RFC 3550 §6.3.5).
+    fn timeout(&self, heard_since: Duration, sent_since: Duration) -> Timeout {
+        match self.participation {
+            _ if self.last_heard < heard_since => Timeout::Member,
+            Participation::Sender {
+                last_rtp_packet_received,
+            } if last_rtp_packet_received < sent_since => Timeout::Sender,
+            Participation::Sender { .. }
+            | Participation::NotSender
+            | Participation::ByeReceived => Timeout::Neither,
+        }
+    }
+
+    /// A source no packet has come from yet, its entry created at `now`.
+    fn new(now: Duration) -> Self {
         Self {
             sequence_numbers: None,
             cname: CnameReceipt::NotReceived,
             last_sender_report: None,
+            last_heard: now,
+            participation: Participation::NotSender,
         }
     }
+}
+
+/// Where a source stands in the session: in the sender table, out of it, or
+/// marked as having received a BYE (RFC 3550 §6.2.1, §6.3.3, §6.3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Participation {
+    /// In the sender table, with the time its last RTP packet was accepted.
+    Sender { last_rtp_packet_received: Duration },
+    /// Not in the sender table.
+    NotSender,
+    /// Marked as having received a BYE; counted neither as a member nor as a
+    /// sender.
+    ByeReceived,
 }
 
 /// What a session keeps of the last sender report of a source: the times it
@@ -824,9 +1070,28 @@ impl core::error::Error for Rejected {
     }
 }
 
+/// How a source has timed out by an expiry of the transmission timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timeout {
+    /// Unheard for the time a member times out after.
+    Member,
+    /// Heard, but in the sender table with no RTP packet for the time a
+    /// sender times out after.
+    Sender,
+    /// Neither.
+    Neither,
+}
+
 /// Whether a source description has carried a CNAME for a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CnameReceipt {
+    NotReceived,
+    Received,
+}
+
+/// Whether a BYE packet of a compound packet has listed a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByeReceipt {
     NotReceived,
     Received,
 }
@@ -874,20 +1139,33 @@ impl Staged {
             },
         }
     }
+
+    /// Stages the source `ssrc` where it is tracked (`is_tracked`) or staged
+    /// already, and returns what is learned of it; `None` otherwise.
+    fn stage_without_adding(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
+        if is_tracked || self.sources.contains_key(&ssrc.get()) {
+            self.stage(ssrc, true)
+        } else {
+            None
+        }
+    }
 }
 
-/// What the RTCP packets of a compound packet tell of one source: the last
-/// sender report among them, and whether one carried a CNAME for it.
+/// What the RTCP packets of a compound packet tell of one source, which
+/// they all show to have been heard: the last sender report among them,
+/// whether one carried a CNAME for it, and whether a BYE listed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Learned {
     last_sender_report: Option<LastSenderReport>,
     cname: CnameReceipt,
+    bye: ByeReceipt,
 }
 
 impl Learned {
     const NOTHING: Self = Self {
         last_sender_report: None,
         cname: CnameReceipt::NotReceived,
+        bye: ByeReceipt::NotReceived,
     };
 }
 
@@ -1164,6 +1442,64 @@ mod tests {
     }
 
     #[test]
+    fn a_series_of_sources_that_leave_gives_a_goodbye_and_times_out_the_sources_unheard() {
+        // Datagrams aiortc wrote, each followed by the time passed to
+        // `handle_timeout`; see tests/fixtures/session/README.md. Source 1
+        // lists 0x11111111 and 0x22222222, which a CNAME makes valid with
+        // 0x0a0b0c0d; source 1 leaves; 60 seconds later, more than
+        // `MEMBER_TIMEOUT`, only 0x0a0b0c0d has been heard again.
+        let (max_sources, series) =
+            split_series(include_bytes!("../tests/fixtures/session/streams/0007.bin"));
+        let mut session = Session::join(Duration::ZERO, config().with_max_sources(max_sources));
+        let mut now = Duration::ZERO;
+        let mut after_each = vec![];
+        for &(kind, since, datagram) in &series {
+            now = now.checked_add(since).unwrap();
+            let accepted = if kind & 1 == 1 {
+                session.handle_compound_rtcp_packet(now, datagram).is_ok()
+            } else {
+                session.handle_rtp_packet(now, datagram).is_ok()
+            };
+            session.handle_timeout(now);
+            while session
+                .poll_transmit(now, &mut [0; 1500])
+                .unwrap()
+                .is_some()
+            {}
+            after_each.push((kind, accepted, events(&mut session)));
+        }
+        let tracked: Vec<_> = session.sources().map(|(ssrc, _)| ssrc.get()).collect();
+        assert_eq!(
+            (max_sources, after_each, tracked),
+            (
+                64,
+                vec![
+                    (2, true, vec![]),
+                    (2, true, vec![]),
+                    (3, true, vec![]),
+                    (
+                        3,
+                        true,
+                        vec![Event::Goodbye {
+                            ssrc: Ssrc::from(1)
+                        }]
+                    ),
+                    (
+                        3,
+                        true,
+                        [0x1111_1111, 0x2222_2222]
+                            .map(|ssrc| Event::Timeout {
+                                ssrc: Ssrc::from(ssrc)
+                            })
+                            .to_vec()
+                    ),
+                ],
+                vec![0x0a0b_0c0d]
+            )
+        );
+    }
+
+    #[test]
     fn a_series_with_the_timer_passed_after_each_datagram_reports_on_the_source_at_the_last_one() {
         // The datagrams of the series 0005, each followed by the time passed
         // to `handle_timeout`; see tests/fixtures/session/README.md. The
@@ -1343,11 +1679,11 @@ mod tests {
         include_bytes!("../tests/fixtures/ffmpeg/h264/0007.bin"),
         include_bytes!("../tests/fixtures/ffmpeg/h264/0008.bin"),
     ];
-    /// An empty receiver report of SSRC 0x0a0b0c0d; a source description of
-    /// three chunks: 0x0a0b0c0d with a CNAME, 0x11111111 with no item, and
-    /// 0x22222222 with a CNAME; and a goodbye of the three, as aiortc wrote
-    /// them; see tests/fixtures/aiortc/README.md.
-    const AIORTC_CNAMES: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0004.bin");
+    /// An empty receiver report of SSRC 0x0a0b0c0d, and a source description
+    /// of three chunks: 0x0a0b0c0d with a CNAME, 0x11111111 with no item, and
+    /// 0x22222222 with a CNAME, as aiortc wrote them; see
+    /// tests/fixtures/aiortc/README.md.
+    const AIORTC_CNAMES: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0007.bin");
 
     /// What a session knows of a source, read through its accessors.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1605,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn receiver_reports_goodbyes_application_defined_packets_and_chunks_without_a_cname_change_nothing()
+    fn receiver_reports_goodbyes_application_defined_packets_and_chunks_without_a_cname_add_no_source()
      {
         // An application-defined packet that Pion wrote, and a receiver report
         // and a goodbye that aiortc wrote; see tests/fixtures/pion/README.md
@@ -1807,9 +2143,9 @@ mod tests {
             timeline(&mut session, 4),
             [
                 (nanoseconds(8_259_539_162), None),
-                (nanoseconds(29_317_945_792), Some(40)),
-                (nanoseconds(57_934_534_213), None),
-                (nanoseconds(62_340_072_948), Some(40)),
+                (nanoseconds(28_494_985_910), Some(40)),
+                (nanoseconds(56_308_301_673), None),
+                (nanoseconds(60_645_049_849), Some(40)),
             ]
         );
     }
@@ -2068,11 +2404,12 @@ mod tests {
 
     #[test]
     fn the_average_compound_rtcp_packet_size_counts_the_octets_written() {
-        // Three sources reported in a compound packet of 112 octets; then
-        // packets of the three, with room for two blocks (88 octets written),
-        // or for all (112); and packets of two, with room for all (88). With an
-        // RTCP bandwidth, the next compound packet comes at the same time
-        // after the same octets written.
+        // Three sources reported in a compound packet of 112 octets; then,
+        // when the next is due, packets of the three, with room for two blocks
+        // (88 octets written), or for all (112); and packets of two, with room
+        // for all (88). With an RTCP bandwidth, the transmission the next
+        // expiry schedules comes at the same time after the same octets
+        // written.
         let packets: Vec<&[u8]> =
             include_bytes!("../tests/fixtures/session/packets/three_sources.bin")
                 .chunks_exact(12)
@@ -2084,9 +2421,14 @@ mod tests {
             let mut session = Session::join(Duration::ZERO, config.clone());
             handle_all(&mut session, valid);
             next_compound_rtcp_packet(&mut session);
-            handle_all(&mut session, packets);
-            let (_, written) = next_compound_rtcp_packet_within(&mut session, len);
-            (written.len(), next_compound_rtcp_packet(&mut session).0)
+            let now = due(&mut session);
+            for bytes in packets {
+                session.handle_rtp_packet(now, bytes).unwrap();
+            }
+            let written = session.poll_transmit(now, &mut vec![0xff; len]).unwrap();
+            let expiry = session.poll_timeout().unwrap();
+            session.handle_timeout(expiry);
+            (written, session.poll_timeout())
         };
         let (subset, all, two) = (
             next_after(next, TWO_REPORT_BLOCKS),
@@ -2095,7 +2437,7 @@ mod tests {
         );
         assert_eq!(
             (subset.0, all.0, two.0, subset.1 == two.1, subset.1 == all.1),
-            (88, 112, 88, true, false)
+            (Some(88), Some(112), Some(88), true, false)
         );
     }
 
@@ -2166,6 +2508,575 @@ mod tests {
             after,
             [(1, 0), (1, 1), (2, 1), (4, 1), (4, 1)]
                 .map(|(members, senders)| Membership { members, senders })
+        );
+    }
+
+    /// The packets of sources 1 to 3 of `three_sources.bin`: 1000 and 1001
+    /// of each, source by source, then 1002 of each and 1003 of each, as
+    /// aiortc wrote them; see tests/fixtures/session/README.md.
+    fn three_sources() -> [&'static [u8]; 12] {
+        include_bytes!("../tests/fixtures/session/packets/three_sources.bin")
+            .chunks_exact(12)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+    /// The packets of source 1 of sequence numbers 1000, 1001 and 1002, each
+    /// with the CSRC list 0x11111111, 0x22222222, as aiortc wrote them; see
+    /// tests/fixtures/session/README.md.
+    fn contributing_sources() -> [&'static [u8]; 3] {
+        include_bytes!("../tests/fixtures/session/packets/contributing_sources.bin")
+            .chunks_exact(20)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+    /// An empty receiver report of SSRC 0x0a0b0c0d and a goodbye of
+    /// 0x22222222; and one of a goodbye of 1, 1 again and 0x33333333, as
+    /// aiortc wrote them; see tests/fixtures/aiortc/README.md.
+    const AIORTC_GOODBYE: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0008.bin");
+    const AIORTC_GOODBYES: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0009.bin");
+    /// A receiver report of SSRC 0x0a0b0c0d with 31 report blocks, alone, as
+    /// aiortc wrote it.
+    const AIORTC_RECEIVER_REPORT: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0003.bin");
+    /// How long a member stays unheard before it times out, once a compound
+    /// RTCP packet has been sent, without an RTCP bandwidth: M = 5 times the
+    /// deterministic calculated interval Td, the minimum of 5 seconds (RFC
+    /// 3550 §6.3.1, §6.3.5).
+    const MEMBER_TIMEOUT: Duration = Duration::from_secs(25);
+    /// The calculated interval after the first compound RTCP packet without
+    /// an RTCP bandwidth is below this: 5 seconds times 1.5, divided by
+    /// 1.21828; so is the time from one expiry to the next.
+    const LONGEST_INTERVAL: Duration = Duration::from_nanos(6_156_220_244);
+
+    /// The events `session` holds, taken out in order.
+    fn events(session: &mut Session) -> Vec<Event> {
+        core::iter::from_fn(|| session.poll_event()).collect()
+    }
+
+    /// The first 20 expiries of the transmission timer of a session that
+    /// hears no source, without an RTCP bandwidth.
+    fn expiries_alone() -> Vec<Duration> {
+        timeline(&mut Session::join(Duration::ZERO, config()), 20)
+            .into_iter()
+            .map(|(now, _)| now)
+            .collect()
+    }
+
+    /// Passes `session` each time its transmission timer gives up to
+    /// `until`, and writes each compound RTCP packet due.
+    fn expire_until(session: &mut Session, until: Duration) {
+        while let Some(now) = session.poll_timeout().filter(|&now| now <= until) {
+            session.handle_timeout(now);
+            while session
+                .poll_transmit(now, &mut [0; 1500])
+                .unwrap()
+                .is_some()
+            {}
+        }
+    }
+
+    /// Passes `session` each time its transmission timer gives, and writes
+    /// each compound RTCP packet due, until it no longer tracks `ssrc`; and
+    /// returns that time.
+    fn removal(session: &mut Session, ssrc: u32) -> Duration {
+        (0..100)
+            .find_map(|_| {
+                let now = session.poll_timeout().unwrap();
+                expire_until(session, now);
+                session.source(Ssrc::from(ssrc)).is_none().then_some(now)
+            })
+            .unwrap()
+    }
+
+    /// Whether `removed` is the time of the first expiry more than
+    /// `MEMBER_TIMEOUT` after `heard`: after it, and within an interval.
+    fn is_first_expiry_after_the_member_timeout(heard: Duration, removed: Duration) -> bool {
+        let timeout = heard.checked_add(MEMBER_TIMEOUT).unwrap();
+        timeout < removed && removed <= timeout.checked_add(LONGEST_INTERVAL).unwrap()
+    }
+
+    #[test]
+    fn a_source_unheard_for_five_deterministic_calculated_intervals_times_out_and_not_before() {
+        // RFC 3550 §6.3.5: a member that has sent nothing since tc - M Td is
+        // timed out. Without an RTCP bandwidth, the expiries of the
+        // transmission timer do not depend on the sources, so they are those
+        // of a session that has heard none. Source 1 is heard 1 ns more than
+        // `MEMBER_TIMEOUT` before one of them, and times out at it; source 2
+        // exactly `MEMBER_TIMEOUT` before it, and times out at the next. Each
+        // sends one packet, so neither is valid yet.
+        let expiries = expiries_alone();
+        let (index, &expiry) = expiries
+            .iter()
+            .enumerate()
+            .find(|&(_, &expiry)| expiry > MEMBER_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+        let next = *expiries.get(index + 1).unwrap();
+        let heard = expiry - MEMBER_TIMEOUT;
+        let [first, _, second, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        expire_until(&mut session, heard - nanoseconds(1));
+        session
+            .handle_rtp_packet(heard - nanoseconds(1), first)
+            .unwrap();
+        session.handle_rtp_packet(heard, second).unwrap();
+        let mut after = vec![];
+        for until in [expiry - nanoseconds(1), expiry, next] {
+            expire_until(&mut session, until);
+            after.push(events(&mut session));
+        }
+        assert_eq!(
+            after,
+            [
+                vec![],
+                vec![Event::Timeout {
+                    ssrc: Ssrc::from(1)
+                }],
+                vec![Event::Timeout {
+                    ssrc: Ssrc::from(2)
+                }],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_source_that_stops_sending_rtp_packets_leaves_the_senders_and_stays_a_member() {
+        // RFC 3550 §6.3.5: a sender that has sent no RTP packet since tc - 2T
+        // leaves the sender table. T is below `LONGEST_INTERVAL`, so at an
+        // expiry after twice that the source has left; before
+        // `MEMBER_TIMEOUT`, it is still a member, with its statistics.
+        let [first, second, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        let before = (session.membership(), known(&session));
+        expire_until(&mut session, LONGEST_INTERVAL * 3);
+        assert_eq!(
+            (
+                before,
+                (session.membership(), known(&session)),
+                events(&mut session)
+            ),
+            (
+                (
+                    Membership {
+                        members: 2,
+                        senders: 1
+                    },
+                    known(&session)
+                ),
+                (
+                    Membership {
+                        members: 2,
+                        senders: 0
+                    },
+                    known(&session)
+                ),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn a_bye_marks_each_source_it_lists_once_and_counts_it_neither_as_a_member_nor_as_a_sender() {
+        // Source 1 is valid and a sender; 0x0a0b0c0d and 0x22222222 are valid
+        // by their CNAME. The goodbyes list 1 twice, 0x33333333, which is not
+        // tracked, and 0x22222222.
+        let [first, second, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+            .unwrap();
+        let before = session.membership();
+        let results = [AIORTC_GOODBYES, AIORTC_GOODBYE]
+            .map(|bytes| session.handle_compound_rtcp_packet(Duration::from_secs(1), bytes));
+        let marked: Vec<_> = session
+            .sources()
+            .map(|(ssrc, source)| (ssrc.get(), source.has_received_bye()))
+            .collect();
+        assert_eq!(
+            (
+                before,
+                results,
+                events(&mut session),
+                marked,
+                session.membership()
+            ),
+            (
+                Membership {
+                    members: 4,
+                    senders: 1
+                },
+                [Ok(()), Ok(())],
+                vec![
+                    Event::Goodbye {
+                        ssrc: Ssrc::from(1)
+                    },
+                    Event::Goodbye {
+                        ssrc: Ssrc::from(0x2222_2222)
+                    },
+                ],
+                vec![(1, true), (0x0a0b_0c0d, false), (0x2222_2222, true)],
+                Membership {
+                    members: 2,
+                    senders: 0
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn packets_after_a_bye_are_returned_and_the_entry_leaves_unheard_without_a_timeout() {
+        let [first, second, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        session
+            .handle_compound_rtcp_packet(Duration::from_secs(1), AIORTC_GOODBYES)
+            .unwrap();
+        let heard = Duration::from_secs(2);
+        let [.., after_bye, _, _, _, _, _] = three_sources();
+        let result = session.handle_rtp_packet(heard, after_bye);
+        let after = (
+            session.source(Ssrc::from(1)).map(Source::has_received_bye),
+            session.membership(),
+        );
+        let removed = removal(&mut session, 1);
+        assert_eq!(
+            (
+                result,
+                after,
+                events(&mut session),
+                is_first_expiry_after_the_member_timeout(heard, removed)
+            ),
+            (
+                Ok(received(after_bye, extended(0, 1002))),
+                (
+                    Some(true),
+                    Membership {
+                        members: 1,
+                        senders: 0
+                    }
+                ),
+                vec![Event::Goodbye {
+                    ssrc: Ssrc::from(1)
+                }],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_bye_that_leaves_fewer_members_than_when_the_transmission_was_scheduled_brings_it_forward()
+    {
+        // RFC 3550 §6.3.4: tn = tc + (members / pmembers) * (tn - tc), the
+        // fraction of a nanosecond dropped. 0x0a0b0c0d and 0x22222222 join
+        // by their CNAME; at the first expiry, pmembers becomes 3. Before
+        // it, pmembers is 1, and a goodbye of 0x22222222 leaves 2 members,
+        // not fewer, so nothing moves.
+        let scheduled = |expiries: usize| {
+            let mut session = Session::join(Duration::ZERO, config());
+            session
+                .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+                .unwrap();
+            let mut now = Duration::ZERO;
+            for _ in 0..expiries {
+                now = session.poll_timeout().unwrap();
+                expire_until(&mut session, now);
+            }
+            let before = session.poll_timeout().unwrap();
+            session
+                .handle_compound_rtcp_packet(now, AIORTC_GOODBYE)
+                .unwrap();
+            (now, before, session.poll_timeout().unwrap())
+        };
+        let (_, before_any, after_before_any) = scheduled(0);
+        let (now, before, after) = scheduled(1);
+        let distance = u64::try_from((before - now).as_nanos() * 2 / 3).unwrap();
+        assert_eq!(
+            (after_before_any, after),
+            (before_any, now + nanoseconds(distance))
+        );
+    }
+
+    #[test]
+    fn a_member_that_times_out_brings_the_next_transmission_forward_by_the_members_left() {
+        // RFC 3550 §6.3.5 and §6.3.4: at the expiry where source 1, heard
+        // last at 0, times out, the next transmission time that the expiry
+        // computes is brought forward to tc + (members / pmembers) * (tn -
+        // tc), the fraction of a nanosecond dropped: pmembers is the 4
+        // members counted at the expiry, 0x0a0b0c0d and 0x22222222 having
+        // joined by their CNAME since the expiry before, and members the 3
+        // left. Without an RTCP bandwidth, the expiries and the times they
+        // compute do not depend on the sources, so tn is the time a session
+        // without source 1 schedules.
+        let expiries = expiries_alone();
+        let index = expiries
+            .iter()
+            .position(|&expiry| expiry > MEMBER_TIMEOUT)
+            .unwrap();
+        let (expiry, previous) = (
+            *expiries.get(index).unwrap(),
+            *expiries.get(index.checked_sub(1).unwrap()).unwrap(),
+        );
+        let [first, second, ..] = three_sources();
+        let scheduled = |source_1: bool| {
+            let mut session = Session::join(Duration::ZERO, config());
+            if source_1 {
+                handle_all(&mut session, &[first, second]);
+            }
+            expire_until(&mut session, previous);
+            session
+                .handle_compound_rtcp_packet(previous, AIORTC_CNAMES)
+                .unwrap();
+            expire_until(&mut session, expiry);
+            (session.poll_timeout().unwrap(), events(&mut session))
+        };
+        let (without, _) = scheduled(false);
+        let distance = u64::try_from(
+            (without - expiry)
+                .as_nanos()
+                .checked_mul(3)
+                .unwrap()
+                .checked_div(4)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            scheduled(true),
+            (
+                expiry + nanoseconds(distance),
+                vec![Event::Timeout {
+                    ssrc: Ssrc::from(1)
+                }]
+            )
+        );
+    }
+
+    #[test]
+    fn the_contributing_sources_of_a_valid_source_are_tracked_and_valid_once_described_by_a_cname()
+    {
+        // RFC 3550 §6.3.3: as each CSRC in a validated RTP packet. The first
+        // packet of source 1 does not make it valid; the second does.
+        let [first, second, _] = contributing_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        let validity = |session: &Session| {
+            session
+                .sources()
+                .map(|(ssrc, source)| (ssrc.get(), source.is_valid()))
+                .collect::<Vec<_>>()
+        };
+        let mut after = vec![];
+        for bytes in [first, second] {
+            session.handle_rtp_packet(Duration::ZERO, bytes).unwrap();
+            after.push(validity(&session));
+        }
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+            .unwrap();
+        after.push(validity(&session));
+        assert_eq!(
+            (after, session.membership()),
+            (
+                vec![
+                    vec![(1, false)],
+                    vec![(1, true), (0x1111_1111, false), (0x2222_2222, false)],
+                    vec![
+                        (1, true),
+                        (0x0a0b_0c0d, true),
+                        (0x1111_1111, false),
+                        (0x2222_2222, true)
+                    ],
+                ],
+                Membership {
+                    members: 4,
+                    senders: 1
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_contributing_source_that_does_not_fit_is_not_tracked_and_its_packet_is_accepted() {
+        let packets = contributing_sources();
+        let [first, second, third] = packets;
+        let mut session = Session::join(Duration::ZERO, config().with_max_sources(2));
+        let results = handle_all(&mut session, &packets);
+        let tracked: Vec<_> = session.sources().map(|(ssrc, _)| ssrc.get()).collect();
+        assert_eq!(
+            (results, tracked),
+            (
+                vec![
+                    Ok(received(first, extended(0, 1000))),
+                    Ok(received(second, extended(0, 1001))),
+                    Ok(received(third, extended(0, 1002))),
+                ],
+                vec![1, 0x1111_1111]
+            )
+        );
+    }
+
+    #[test]
+    fn contributing_sources_are_heard_with_each_packet_that_lists_them_and_time_out_unheard() {
+        let [first, second, third] = contributing_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        let heard = Duration::from_secs(10);
+        session.handle_rtp_packet(heard, third).unwrap();
+        let removed = removal(&mut session, 0x2222_2222);
+        assert_eq!(
+            (
+                is_first_expiry_after_the_member_timeout(heard, removed),
+                events(&mut session),
+                session.sources().count()
+            ),
+            (
+                true,
+                [1, 0x1111_1111, 0x2222_2222]
+                    .map(|ssrc| Event::Timeout {
+                        ssrc: Ssrc::from(ssrc)
+                    })
+                    .to_vec(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_receiver_report_keeps_its_sender_heard() {
+        // 0x0a0b0c0d and 0x22222222 join by their CNAME; only 0x0a0b0c0d
+        // sends a receiver report after.
+        let mut session = Session::join(Duration::ZERO, config());
+        session
+            .handle_compound_rtcp_packet(Duration::ZERO, AIORTC_CNAMES)
+            .unwrap();
+        let heard = Duration::from_secs(10);
+        session
+            .handle_compound_rtcp_packet(heard, AIORTC_RECEIVER_REPORT)
+            .unwrap();
+        let removed = removal(&mut session, 0x0a0b_0c0d);
+        assert_eq!(
+            (
+                is_first_expiry_after_the_member_timeout(heard, removed),
+                events(&mut session)
+            ),
+            (
+                true,
+                [0x2222_2222, 0x0a0b_0c0d]
+                    .map(|ssrc| Event::Timeout {
+                        ssrc: Ssrc::from(ssrc)
+                    })
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn a_chunk_without_a_cname_keeps_its_source_heard() {
+        // Source 1 lists 0x11111111; then a source description has a chunk
+        // of 0x11111111 with no item.
+        let [first, second, _] = contributing_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        let heard = Duration::from_secs(10);
+        session
+            .handle_compound_rtcp_packet(heard, AIORTC_CNAMES)
+            .unwrap();
+        let removed = removal(&mut session, 0x1111_1111);
+        assert_eq!(
+            (
+                is_first_expiry_after_the_member_timeout(heard, removed),
+                session.source(Ssrc::from(1)).is_none()
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn a_second_bye_keeps_its_source_heard() {
+        let [first, second, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        let heard = Duration::from_secs(10);
+        for now in [Duration::from_secs(1), heard] {
+            session
+                .handle_compound_rtcp_packet(now, AIORTC_GOODBYES)
+                .unwrap();
+        }
+        let removed = removal(&mut session, 1);
+        assert_eq!(
+            (
+                is_first_expiry_after_the_member_timeout(heard, removed),
+                events(&mut session)
+            ),
+            (
+                true,
+                vec![Event::Goodbye {
+                    ssrc: Ssrc::from(1)
+                }]
+            )
+        );
+    }
+
+    #[test]
+    fn rejected_datagrams_leave_their_source_unheard() {
+        // Source 1 of 1000 and 1001, then 40000, out of the acceptable range,
+        // as aiortc wrote them; see tests/fixtures/session/README.md. A
+        // goodbye of it, truncated.
+        let [first, second, out_of_range]: [&[u8]; 3] =
+            include_bytes!("../tests/fixtures/session/packets/out_of_range.bin")
+                .chunks_exact(12)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+        let truncated = [AIORTC_GOODBYES, &[0x80]].concat();
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, &[first, second]);
+        let later = Duration::from_secs(10);
+        let results = (
+            session.handle_rtp_packet(later, out_of_range),
+            session.handle_compound_rtcp_packet(later, &truncated),
+        );
+        let removed = removal(&mut session, 1);
+        assert_eq!(
+            (
+                results,
+                is_first_expiry_after_the_member_timeout(Duration::ZERO, removed),
+                events(&mut session)
+            ),
+            (
+                (
+                    Err(Rejected::InvalidSequenceNumber {
+                        ssrc: Ssrc::from(1),
+                        sequence_number: 40000
+                    }),
+                    Err(Rejected::InvalidRtcpPacket(rtcp::Error::HeaderTruncated {
+                        remaining: 1
+                    }))
+                ),
+                true,
+                vec![Event::Timeout {
+                    ssrc: Ssrc::from(1)
+                }]
+            )
+        );
+    }
+
+    #[test]
+    fn events_beyond_the_sources_tracked_drop_the_earliest() {
+        // At most two sources are tracked, so at most two events are held:
+        // sources 1 and 2 time out, then 3, none taken out.
+        let [first, _, second, _, third, ..] = three_sources();
+        let mut session = Session::join(Duration::ZERO, config().with_max_sources(2));
+        session.handle_rtp_packet(Duration::ZERO, first).unwrap();
+        session.handle_rtp_packet(Duration::ZERO, second).unwrap();
+        let removed = removal(&mut session, 2);
+        session.handle_rtp_packet(removed, third).unwrap();
+        removal(&mut session, 3);
+        assert_eq!(
+            events(&mut session),
+            [2, 3].map(|ssrc| Event::Timeout {
+                ssrc: Ssrc::from(ssrc)
+            })
         );
     }
 }

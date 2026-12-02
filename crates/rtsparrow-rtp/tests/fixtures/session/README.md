@@ -22,6 +22,13 @@ README), unchanged:
   SSRC as the H.264 packets, in another run of FFmpeg.
 - `0006.bin`: the datagrams of `0005.bin`, each followed by the time passed to
   the transmission timer.
+- `0007.bin`: datagrams aiortc wrote, under `../aiortc/` and `packets/`, each
+  followed by the time passed to the transmission timer, 64 sources: two RTP
+  packets of source 1 that list the CSRC identifiers 0x11111111 and
+  0x22222222 (`packets/contributing_sources.bin`); a source description with a
+  CNAME of 0x0a0b0c0d and of 0x22222222 (`rtcp/0007.bin`); a goodbye of source
+  1 (`rtcp/0009.bin`); and, 60 seconds later, a receiver report of
+  0x0a0b0c0d (`rtcp/0003.bin`). Added on 2026-12-02.
 
 The RTP packets are 20 ms apart. They were written by this program (`0006.bin`
 added on 2026-12-02, when it wrote the others again as the same octets), run as
@@ -34,6 +41,8 @@ fixtures = pathlib.Path(sys.argv[1])
 def read(directory):
     return [p.read_bytes() for p in sorted((fixtures / directory).glob("*.bin"))]
 h264, pcmu, rtcp = read("ffmpeg/h264"), read("ffmpeg/pcmu"), read("ffmpeg/rtcp")
+aiortc = read("aiortc/rtcp")
+csrc = (fixtures / "session/packets/contributing_sources.bin").read_bytes()
 RTP, RTCP, TIMER = 0, 1, 2
 def series(max_sources, datagrams, kind=RTP, milliseconds=20):
     return bytes([max_sources]) + b"".join(
@@ -49,6 +58,8 @@ streams = [
     series(1, interleaved),
     series(64, sender_report_first),
     series(64, [(kind | TIMER, ms, d) for kind, ms, d in sender_report_first]),
+    series(64, [(RTP | TIMER, 20, csrc[:20]), (RTP | TIMER, 20, csrc[20:40]), (RTCP | TIMER, 20, aiortc[7]),
+                (RTCP | TIMER, 20, aiortc[9]), (RTCP | TIMER, 60000, aiortc[3])]),
 ]
 out = fixtures / "session/streams"
 out.mkdir(parents=True, exist_ok=True)
@@ -105,3 +116,40 @@ members_and_senders 3 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 97, 1000, 0
 three_sources 12 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 96, 1000, 0, 2), (2, 96, 1003, 0, 1), (2, 96, 1003, 0, 2), (2, 96, 1003, 0, 3)]
 ```
 
+
+The tests of sources that leave pass these, written later, on 2026-12-02, by
+`python session_departures.py packets` in the same virtual environment:
+
+- `contributing_sources.bin`: SSRC 1 with sequence numbers 1000, 1001 and
+  1002, of payload type 96, each with the CSRC list 0x11111111, 0x22222222;
+  20 octets each;
+- `out_of_range.bin`: SSRC 1 with sequence numbers 1000, 1001 and 40000, of
+  payload type 96; 12 octets each.
+
+```python
+"""Write, with aiortc, the RTP packets of the session tests of sources that leave to <out>/<name>.bin, one after another, RTP timestamp 0, no payload. Reads each file back with aiortc and prints what it read."""
+import pathlib, sys
+from aiortc.rtp import RtpPacket
+out = pathlib.Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+def write(name, packets, size):
+    data = b""
+    for ssrc, seq, csrc in packets:
+        packet = RtpPacket(payload_type=96, sequence_number=seq, timestamp=0, ssrc=ssrc)
+        packet.csrc = csrc
+        data += packet.serialize()
+    (out / f"{name}.bin").write_bytes(data)
+    read = [RtpPacket.parse(data[i:i + size]) for i in range(0, len(data), size)]
+    print(name, len(read), [(p.version, p.payload_type, p.sequence_number, p.timestamp, p.ssrc, [f"0x{c:08x}" for c in p.csrc]) for p in read])
+# Source 1 with 1000, 1001 and 1002, each listing 0x11111111 and 0x22222222: 20 octets each.
+write("contributing_sources", [(1, seq, [0x11111111, 0x22222222]) for seq in (1000, 1001, 1002)], 20)
+# Source 1 with 1000 and 1001, then 40000, out of the acceptable range: 12 octets each.
+write("out_of_range", [(1, 1000, []), (1, 1001, []), (1, 40000, [])], 12)
+```
+
+What aiortc read back, with the CSRC list of each packet:
+
+```
+contributing_sources 3 [(2, 96, 1000, 0, 1, ['0x11111111', '0x22222222']), (2, 96, 1001, 0, 1, ['0x11111111', '0x22222222']), (2, 96, 1002, 0, 1, ['0x11111111', '0x22222222'])]
+out_of_range 3 [(2, 96, 1000, 0, 1, []), (2, 96, 1001, 0, 1, []), (2, 96, 40000, 0, 1, [])]
+```
