@@ -20,12 +20,15 @@ const MAX_CSRC_COUNT: usize = 15;
 /// (RFC 3550 §5.3): an octet of the marker and the payload type redefined, or
 /// additional fixed fields after the SSRC field.
 ///
-/// Four fields of the header are not stored, so that no value can contradict
-/// another: the version is always 2, the CSRC count follows from the CSRC list
-/// (see [`CsrcList::len`]), and the padding bit and the
-/// extension bit follow from whether the packet has padding and a header
-/// extension, which lie outside the header. Every combination of the stored
-/// values is a valid RTP header.
+/// It holds the fields of RFC 3550 §5.1 but four. The version is always 2.
+/// The CSRC count is the [`CsrcList::len`] of `csrc_list`. The padding bit and
+/// the extension bit tell whether the packet has padding and a header
+/// extension, which lie outside the header: [`RtpPacket::padding_bit`] and
+/// [`RtpPacket::extension_bit`] report them. Every combination of the fields
+/// is a valid RTP header.
+///
+/// [`RtpPacket::padding_bit`]: crate::RtpPacket::padding_bit
+/// [`RtpPacket::extension_bit`]: crate::RtpPacket::extension_bit
 #[doc(alias = "RTP data header")]
 #[expect(
     clippy::exhaustive_structs,

@@ -12,8 +12,7 @@ const OCTETS_PER_WORD: usize = 4;
 /// this type holds both without interpreting them. Any first 16 bits with any
 /// data make a valid header extension.
 ///
-/// The length field is not stored, so that it cannot contradict the data: see
-/// [`HeaderExtension::length`].
+/// [`HeaderExtension::length`] gives the value of the length field.
 #[doc(alias = "RTP header extension")]
 #[expect(
     clippy::exhaustive_structs,
