@@ -20,6 +20,25 @@ pub(super) struct Statistics {
     /// late and duplicate ones included.
     number_of_packets_received: u64,
     interarrival_jitter: InterarrivalJitter,
+    /// The packets expected and received when the last reception report was
+    /// sent.
+    at_last_report: Counts,
+}
+
+/// Packets expected and received, counted from the initial sequence number
+/// received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    expected: u64,
+    received: u64,
+}
+
+impl Counts {
+    /// Before any packet.
+    const NONE: Self = Self {
+        expected: 0,
+        received: 0,
+    };
 }
 
 impl Statistics {
@@ -30,6 +49,7 @@ impl Statistics {
             initial_sequence_number_received: extended,
             number_of_packets_received: 1,
             interarrival_jitter: InterarrivalJitter::new(arrival),
+            at_last_report: Counts::NONE,
         }
     }
 
@@ -45,19 +65,69 @@ impl Statistics {
     pub(super) fn start_over(&mut self, extended: ExtendedSequenceNumber, arrival: Arrival) {
         self.initial_sequence_number_received = extended;
         self.number_of_packets_received = 1;
+        self.at_last_report = Counts::NONE;
         self.interarrival_jitter.update(arrival);
+    }
+
+    /// Whether a packet has been received since the last reception report
+    /// was sent.
+    pub(super) fn has_received_since_last_report(&self) -> bool {
+        self.number_of_packets_received > self.at_last_report.received
+    }
+
+    /// The fraction of the packets expected since the last reception report
+    /// that were lost, times 256, with the highest sequence number received
+    /// at `highest`; 0 where none were expected, or duplicates outnumber the
+    /// losses.
+    pub(super) fn fraction_lost(&self, highest: ExtendedSequenceNumber) -> u8 {
+        let now = self.counts(highest);
+        // Both counts only grow from the last report on, as the restart of
+        // the counts (`start_over`) restarts the last report too.
+        let expected = now.expected.saturating_sub(self.at_last_report.expected);
+        let received = now.received.saturating_sub(self.at_last_report.received);
+        // Duplicates outnumbering the losses leave `lost` at 0. While a
+        // packet was received since the last report, `lost` is below
+        // `expected`, and the fraction below 256; with none expected, it is 0.
+        let lost = expected.saturating_sub(received);
+        u8::try_from(
+            u128::from(lost)
+                .saturating_mul(256)
+                .checked_div(u128::from(expected))
+                .unwrap_or_default(),
+        )
+        .unwrap_or(u8::MAX)
+    }
+
+    /// Takes a reception report sent with the highest sequence number
+    /// received at `highest`.
+    pub(super) fn reported(&mut self, highest: ExtendedSequenceNumber) {
+        self.at_last_report = self.counts(highest);
+    }
+
+    /// The packets expected and received, with the highest sequence number
+    /// received at `highest`.
+    fn counts(&self, highest: ExtendedSequenceNumber) -> Counts {
+        Counts {
+            expected: self.expected(highest),
+            received: self.number_of_packets_received,
+        }
+    }
+
+    /// The packets expected, with the highest sequence number received at
+    /// `highest`.
+    fn expected(&self, highest: ExtendedSequenceNumber) -> u64 {
+        // The highest sequence number received only moves ahead from the
+        // initial one, so the difference does not saturate.
+        highest
+            .0
+            .saturating_sub(self.initial_sequence_number_received.0)
+            .saturating_add(1)
     }
 
     /// The cumulative number of packets lost, with the highest sequence
     /// number received at `highest`.
     pub(super) fn cumulative_number_of_packets_lost(&self, highest: ExtendedSequenceNumber) -> i32 {
-        // The highest sequence number received only moves ahead from the
-        // initial one, so the difference does not saturate.
-        let expected = highest
-            .0
-            .saturating_sub(self.initial_sequence_number_received.0)
-            .saturating_add(1);
-        let lost = i128::from(expected)
+        let lost = i128::from(self.expected(highest))
             .saturating_sub(i128::from(self.number_of_packets_received))
             .clamp(
                 i128::from(*CUMULATIVE_NUMBER_OF_PACKETS_LOST.start()),
@@ -177,7 +247,7 @@ mod tests {
     use super::*;
     use crate::packet::Packet;
     use crate::packet::Ssrc;
-    use crate::session::tests::{SSRC, config};
+    use crate::session::tests::{SSRC, config, next_compound_rtcp_packet, report_blocks};
     use crate::session::{Session, Source};
 
     /// What a session returned for a packet, and what it reads of the source
@@ -363,7 +433,7 @@ mod tests {
     /// arriving at `now` of its time of arrival, in RTP timestamp units of
     /// 8000 Hz.
     fn readings<'a>(packets: impl IntoIterator<Item = (&'a [u8], u32)>) -> Vec<Reading> {
-        let mut session = Session::new(config());
+        let mut session = Session::join(Duration::ZERO, config());
         packets
             .into_iter()
             .map(|(bytes, arrival)| {
@@ -409,6 +479,101 @@ mod tests {
                 steps.iter().map(AppendixAStep::reading).collect::<Vec<_>>()
             )
         );
+    }
+
+    /// What the code of RFC 3550 Appendix A.3 computed at a reception
+    /// report; see tests/fixtures/rfc3550-appendix-a/README.md.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct A3Report {
+        fraction: u8,
+        expected_interval: u32,
+        received_interval: u32,
+    }
+
+    impl A3Report {
+        const fn new(fraction: u8, expected_interval: u32, received_interval: u32) -> Self {
+            Self {
+                fraction,
+                expected_interval,
+                received_interval,
+            }
+        }
+
+        /// The fraction lost of the report block of the source, where a
+        /// packet has been received since the last report: the code computes
+        /// a fraction for every report, the session writes a block only then.
+        fn fraction_lost(&self) -> Option<u8> {
+            (self.received_interval > 0).then_some(self.fraction)
+        }
+    }
+
+    /// The fraction lost a session reports for packets of one source, with a
+    /// compound RTCP packet written after each packet whose index
+    /// `reported_after` holds, once for each time it holds it; `None` where
+    /// the compound packet has no block.
+    fn fractions_lost(packets: &[&[u8]], reported_after: &[usize]) -> Vec<Option<u8>> {
+        let mut session = Session::join(Duration::ZERO, config());
+        let mut fractions = vec![];
+        for (index, bytes) in packets.iter().enumerate() {
+            let _ = session.handle_rtp_packet(Duration::ZERO, bytes);
+            for _ in reported_after.iter().filter(|&&after| after == index) {
+                let (_, compound) = next_compound_rtcp_packet(&mut session);
+                let blocks = report_blocks(&compound);
+                fractions.push(blocks.first().map(|block| block.fraction_lost));
+            }
+        }
+        fractions
+    }
+
+    #[test]
+    fn the_fraction_lost_counts_the_packets_expected_and_received_since_the_last_report() {
+        // Output of the code of RFC 3550 Appendix A.3, with reports between
+        // the packets of four series; see
+        // tests/fixtures/rfc3550-appendix-a/README.md.
+        let series: [(&[u8], &[usize], &[A3Report]); 4] = [
+            (
+                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
+                &[2, 4, 6, 6],
+                &[
+                    A3Report::new(0, 2, 2),
+                    A3Report::new(85, 3, 2),
+                    A3Report::new(128, 4, 2),
+                    A3Report::new(0, 0, 0),
+                ],
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"),
+                &[2, 4, 5],
+                &[
+                    A3Report::new(0, 2, 2),
+                    A3Report::new(0, 0, 2),
+                    A3Report::new(0, 1, 1),
+                ],
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"),
+                &[2, 4, 6],
+                &[
+                    A3Report::new(0, 2, 2),
+                    A3Report::new(0, 1, 1),
+                    A3Report::new(0, 2, 2),
+                ],
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
+                &[2, 5],
+                &[A3Report::new(0, 2, 2), A3Report::new(64, 4, 3)],
+            ),
+        ];
+        for (bytes, reported_after, reports) in series {
+            assert_eq!(
+                fractions_lost(&packets(bytes), reported_after),
+                reports
+                    .iter()
+                    .map(A3Report::fraction_lost)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -551,7 +716,7 @@ mod tests {
         let packets = packets(include_bytes!(
             "../../../tests/fixtures/rfc3550-appendix-a/packets/clock_rate_change.bin"
         ));
-        let mut session = Session::new(config());
+        let mut session = Session::join(Duration::ZERO, config());
         let jitter: Vec<u32> = packets
             .iter()
             .zip([0, 20, 40, 60, 80, 100])

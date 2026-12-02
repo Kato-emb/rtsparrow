@@ -1,4 +1,4 @@
-# Sequence numbers and reception statistics through the code of RFC 3550 Appendix A
+# Sequence numbers, reception statistics and RTCP intervals through the code of RFC 3550 Appendix A
 
 The session tests (`src/session.rs`) compare what a session returns for a
 series of sequence numbers with what the code of RFC 3550 Appendix A.1,
@@ -517,9 +517,196 @@ clamped_negative 2 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 0, '0x12345678')
   time at a new packet sequence: the first packet of it updates the jitter
   against the last packet before.
 
+## The fraction lost: Appendix A.3
+
+The test of the fraction lost (`src/session/sequence_numbers/statistics.rs`)
+compares the fraction lost of the report block a session writes, at reports
+between the packets of four of the series above, with what the statements of
+Appendix A.3 compute at the same points. Built and run as above, on
+2026-12-02.
+
+`extract.py` above, with these two lines added at its end, also writes the
+seven statements of A.3 that compute the fraction lost:
+
+```python
+first = find(r"^      expected_interval = expected - s->expected_prior;$", a3)
+(out/"rfc3550_a3_fraction.inc").write_text("\n".join(lines[first:first+7]) + "\n")
+```
+
+```c
+/* Reads the packets of one source from standard input, one per line, as
+ *   <sequence number> <RTP timestamp> <arrival, in RTP timestamp units>
+ * with lines "report" between them, and passes each packet to update_seq of
+ * RFC 3550 Appendix A.1, after the initialization the appendix gives for a new
+ * source. At each "report", computes the fraction lost by the statements of
+ * Appendix A.3, after extended_max and expected, and prints
+ *   report <fraction> <expected_interval> <received_interval>
+ * The timestamps and arrivals are read and not used. */
+#include <stdio.h>
+#include <string.h>
+#include "rfc3550_a1.c"
+int main(void) {
+    source state, *s = &state; char word[16]; unsigned ts, arrival; int first = 1;
+    while (scanf("%15s", word) == 1) {
+        if (strcmp(word, "report") == 0) {
+            u_int32 extended_max, expected; int lost;
+#include "rfc3550_a3.inc"
+            (void)lost;
+            u_int32 expected_interval, received_interval; int lost_interval, fraction;
+#include "rfc3550_a3_fraction.inc"
+            printf("report %d %u %u\n", fraction, expected_interval, received_interval);
+            continue;
+        }
+        unsigned seq; sscanf(word, "%u", &seq);
+        if (scanf("%u %u", &ts, &arrival) != 2) return 1;
+        if (first) {
+            init_seq(s, seq);
+            s->max_seq = seq - 1;
+            s->probation = 2; /* MIN_SEQUENTIAL */
+            first = 0;
+        }
+        update_seq(s, (u_int16)seq);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o fraction fraction.c` (and the same with
+`clang`), it was given each series on standard input. The packets are those
+of `packets/<name>.bin`; `report` marks where the test writes a compound RTCP
+packet:
+
+```
+lost: 1000 0 0 1001 160 160 1002 320 320 report 1004 640 640 1005 800 800 report 1008 1280 1280 1009 1440 1440 report report
+duplicated: 1000 0 0 1001 160 160 1002 320 320 report 1002 320 330 1002 320 340 report 1003 480 480 report
+restarted: 1000 0 0 1001 160 160 1002 320 320 report 20000 9000 480 20001 50000 640 report 20002 50160 800 20003 50320 960 report
+wrapped: 65533 0 0 65534 160 160 65535 320 320 report 0 480 480 1 640 640 3 960 960 report
+```
+
+```
+== lost
+report 0 2 2
+report 85 3 2
+report 128 4 2
+report 0 0 0
+== duplicated
+report 0 2 2
+report 0 0 2
+report 0 1 1
+== restarted
+report 0 2 2
+report 0 1 1
+report 0 2 2
+== wrapped
+report 0 2 2
+report 64 4 3
+```
+
+The code computes a fraction at every report. The session writes a report
+block for the source only where a packet has been received since the last
+report, so the test expects no block where `received_interval` is 0, and the
+fraction of the code otherwise. Before the source is valid, the code computes
+from the state of before, and the session writes no block; no report falls
+there.
+
 ## The clock rate changing
 
 The code has a single clock rate. The test
 `the_jitter_takes_the_relative_transit_time_of_the_packet_before_in_its_clock_rate`
 instead takes its expected values from the formula of RFC 7160 §4.3, worked
 by hand in the comment of the test.
+
+# The RTCP transmission interval: Appendix A.7
+
+The test of the calculated interval (`src/session/transmission.rs`) compares
+it with what `rtcp_interval` of RFC 3550 Appendix A.7 returns for the same
+members, senders, RTCP bandwidth, average compound RTCP packet size and
+`initial`, with `we_sent` 0. The code is an independent implementation of
+§6.3.1, copied out of the RFC, built and run as below, and not committed.
+
+- Compilers: `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` and `Ubuntu clang version
+  21.1.8 (6ubuntu1)`, with `-std=c99 -Wall`. Both printed the same output.
+- Taken on 2026-12-02.
+
+This program writes `rfc3550_a7.c`, run as `python3 extract_a7.py rfc3550.txt .`:
+
+```python
+"""Write, into <out>/rfc3550_a7.c, the function rtcp_interval of RFC 3550 <rfc> Appendix A.7, as the RFC prints it, without the page headers and footers that fall inside it."""
+import sys, pathlib, re
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+out = pathlib.Path(sys.argv[2])
+def find(pat, after=0):
+    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
+a7 = find(r"^A\.7 Computing the RTCP Transmission Interval")
+start = find(r"^   double rtcp_interval\(int members,$", a7)
+end = find(r"^   \}$", find(r"^       return t;$", start))
+code = [l for l in lines[start:end + 1] if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
+(out / "rfc3550_a7.c").write_text("\n".join(code) + "\n")
+```
+
+The code draws its random number from `drand48`. The program that drives it
+replaces that with `r / 2^32`, `r` a 32-bit number given with each line,
+which a `double` holds exactly: the session takes the same 32-bit number as
+the factor `(r + 2^31) / 2^32`. The session keeps the average compound RTCP
+packet size scaled by 16, and each line gives it so; the program divides it by
+16, which a `double` also holds exactly.
+
+```c
+/* Reads lines of
+ *   <members> <senders> <rtcp_bw> <avg_rtcp_size times 16> <initial> <r>
+ * from standard input, and for each prints the interval that rtcp_interval of
+ * RFC 3550 Appendix A.7 returns, with we_sent 0, in nanoseconds to three
+ * decimals. drand48 is replaced by r / 2^32, r a 32-bit number. */
+#include <stdio.h>
+static double random_fraction;
+#define drand48() random_fraction
+#include "rfc3550_a7.c"
+int main(void) {
+    int members, senders, initial; double rtcp_bw; unsigned long long scaled_avg; unsigned r;
+    while (scanf("%d %d %lf %llu %d %u", &members, &senders, &rtcp_bw, &scaled_avg, &initial, &r) == 6) {
+        random_fraction = r / 4294967296.0;
+        double t = rtcp_interval(members, senders, rtcp_bw, 0, scaled_avg / 16.0, initial);
+        printf("%d %d %.0f %llu %d %u %.3f\n", members, senders, rtcp_bw, scaled_avg, initial, r, t * 1e9);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o a7 harness.c` (and the same with `clang`;
+both warn of the `/*` inside a comment of the code, as the RFC prints it), it
+was given these lines on standard input:
+
+```
+1 0 500 1216 1 0
+2 1 500 1216 0 4294967295
+100 2 500 1607 0 2147483648
+100 30 1000 1300 1 12345
+4 1 50 1600 0 3735928559
+5 2 50 1600 0 1
+64 64 4294967295 1049328 0 2147483647
+1 0 4294967295 1216 1 4294967295
+```
+
+Each line of the output is the input, then the interval in nanoseconds, to
+three decimals:
+
+```
+1 0 500 1216 1 0 1026036707.489
+2 1 500 1216 0 4294967295 6156220243.980
+100 2 500 1607 0 2147483648 21544855588.754
+100 30 1000 1300 1 12345 3334638468.695
+4 1 50 1600 0 3735928559 8995230331.529
+5 2 50 1600 0 1 4104146831.868
+64 64 4294967295 1049328 0 2147483647 4104146829.001
+1 0 4294967295 1216 1 4294967295 3078110121.990
+```
+
+The session computes in integers, in nanoseconds, and drops the fraction of a
+nanosecond twice: from the deterministic calculated interval, and from the
+interval. The test takes the output as picoseconds and expects the session to
+be less than 2233 picoseconds below it, and not more than one above it; see
+the test.
+
+The last two lines have an RTCP bandwidth so large that `n*C` is far below the
+minimum interval. The session with no RTCP bandwidth gives the same intervals
+for them.

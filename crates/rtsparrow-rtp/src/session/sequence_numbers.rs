@@ -197,6 +197,32 @@ impl SequenceNumbers {
             .map_or(0, |(statistics, _)| statistics.interarrival_jitter())
     }
 
+    /// Whether a packet has been counted since the last reception report was
+    /// sent; never before the sequence numbers are valid.
+    pub(super) fn has_received_since_last_report(&self) -> bool {
+        self.statistics()
+            .is_some_and(|(statistics, _)| statistics.has_received_since_last_report())
+    }
+
+    /// The fraction lost since the last reception report; 0 before the
+    /// sequence numbers are valid.
+    pub(super) fn fraction_lost(&self) -> u8 {
+        self.statistics()
+            .map_or(0, |(statistics, highest)| statistics.fraction_lost(highest))
+    }
+
+    /// Takes a reception report sent; nothing before the sequence numbers
+    /// are valid.
+    pub(super) fn reported(&mut self) {
+        let highest = extend(self.cycles, self.highest_sequence_number);
+        match &mut self.state {
+            State::NotValid { .. } => {}
+            State::Valid { statistics } | State::ValidAfterBadSequenceNumber { statistics, .. } => {
+                statistics.reported(highest);
+            }
+        }
+    }
+
     /// The reception statistics, with the extended sequence number of the
     /// highest sequence number received, once the sequence numbers are valid.
     fn statistics(&self) -> Option<(&Statistics, ExtendedSequenceNumber)> {
@@ -274,6 +300,7 @@ fn classify(highest: u16, next_higher: Option<u16>, sequence_number: u16) -> Obs
 pub(super) mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
+    use core::time::Duration;
 
     use super::*;
     use crate::packet::{Packet, Ssrc};
@@ -515,7 +542,7 @@ pub(super) mod tests {
             .map(|step| packet(SSRC, step.sequence_number))
             .collect();
         assert_eq!(
-            handle_all(&mut Session::new(config()), &packets),
+            handle_all(&mut Session::join(Duration::ZERO, config()), &packets),
             expected_from_a1(&packets, steps)
         );
     }
@@ -578,7 +605,7 @@ pub(super) mod tests {
         ];
         for (packets, steps) in orders {
             assert_eq!(
-                handle_all(&mut Session::new(config()), &packets),
+                handle_all(&mut Session::join(Duration::ZERO, config()), &packets),
                 expected_from_a1(&packets, &steps)
             );
         }
@@ -589,7 +616,10 @@ pub(super) mod tests {
         let [first, second, third] =
             [65535, 0, 20000].map(|sequence_number| packet(SSRC, sequence_number));
         assert_eq!(
-            handle_all(&mut Session::new(config()), &[&first, &second, &third]),
+            handle_all(
+                &mut Session::join(Duration::ZERO, config()),
+                &[&first, &second, &third]
+            ),
             [
                 Ok(received(&first, extended(0, 0xffff))),
                 Ok(received(&second, extended(1, 0x0000))),
@@ -645,7 +675,7 @@ pub(super) mod tests {
         assert_eq!(
             series
                 .each_ref()
-                .map(|packets| handle_all(&mut Session::new(config()), packets)),
+                .map(|packets| handle_all(&mut Session::join(Duration::ZERO, config()), packets)),
             expected.map(Vec::from)
         );
     }
@@ -674,7 +704,7 @@ pub(super) mod tests {
         assert_eq!(
             (
                 sequence_numbers.last(),
-                handle_all(&mut Session::new(config()), &packets)
+                handle_all(&mut Session::join(Duration::ZERO, config()), &packets)
             ),
             (Some(&(-2, 65522)), expected)
         );
@@ -686,7 +716,7 @@ pub(super) mod tests {
             .map(|sequence_number| packet(SSRC, sequence_number));
         let [first, second, _, fourth, fifth] = &packets;
         assert_eq!(
-            handle_all(&mut Session::new(config()), &packets),
+            handle_all(&mut Session::join(Duration::ZERO, config()), &packets),
             [
                 Ok(received(first, extended(0, 0xc350))),
                 Ok(received(second, extended(0, 0xc351))),

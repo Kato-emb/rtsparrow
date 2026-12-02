@@ -15,6 +15,9 @@ independent of this repository, and read back by it.
   report with profile-specific extensions and private extensions, written
   later the same day (`0015.bin` on 2026-12-02); see
   [Source descriptions and goodbyes](#source-descriptions-and-goodbyes).
+- `rtcp/0016.bin` to `0019.bin`: the compound RTCP packets a receiving session
+  is to write, written on 2026-12-02; see
+  [Compound packets of a receiving session](#compound-packets-of-a-receiving-session).
 
 Pion pads data whose length is not a multiple of four with the padding of the
 RTCP header, every padding octet holding the padding length, where RFC 3550
@@ -563,3 +566,215 @@ as in [Sender and receiver reports](#sender-and-receiver-reports):
    item 8 len 1 "\x00"
    item 8 len 12 "\x03abcvalue ü"
 ```
+
+## Compound packets of a receiving session
+
+`rtcp/0016.bin` to `0019.bin` hold the compound RTCP packet that the session
+tests (`src/session.rs`) expect `Session::poll_transmit` to write, as
+`rtcp.Marshal` wrote it from values: a receiver report, or two, and a source
+description of one chunk with the CNAME `receiver@example.com`, both from SSRC
+0x11131517, the SSRC the tests' seed (the octets 1 to 32) draws. The tests
+compare what the session writes with these octets.
+
+| File | Report blocks |
+|---|---|
+| `0016` | none: an empty receiver report |
+| `0017` | SSRC 0x12345678: fraction lost 0, cumulative number of packets lost 0, extended highest sequence number received 1008, interarrival jitter 1308, last SR timestamp 0x0d92d8d4 (the middle 32 bits of the NTP timestamp 0xeeb80d92d8d4fdf3 of the sender report in `../ffmpeg/rtcp/0000.bin`), delay since last SR 103006 (1.57174963 s in units of 1/65536 s) |
+| `0018` | SSRC 1 to 32, each with extended highest sequence number received 1001 and every other field 0: 31 in the first receiver report, 1 in a second |
+| `0019` | SSRC 0x12345678: fraction lost 85 (3 of 9 packets expected lost, times 256), cumulative number of packets lost 3, extended highest sequence number received 1009, every other field 0 |
+
+The values come from the inputs of each test, as its comment works out; the
+interarrival jitter of `0017` is what the session reads of the source, which
+the reception statistics tests check against RFC 3550 Appendix A.8.
+
+A module of its own, as above:
+
+```
+module pion-session-reports
+
+go 1.27.4
+
+require github.com/pion/rtcp v1.2.20 // indirect
+```
+
+```go
+// Writes, with pion/rtcp, the compound RTCP packets a receiving session is
+// expected to write ("write <dir>"), or reads compound RTCP packets and prints
+// every field Pion reads ("read <files>...").
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pion/rtcp"
+)
+
+const ssrc = 0x11131517
+
+func cname() *rtcp.SourceDescription {
+	return &rtcp.SourceDescription{Chunks: []rtcp.SourceDescriptionChunk{
+		{Source: ssrc, Items: []rtcp.SourceDescriptionItem{{Type: rtcp.SDESCNAME, Text: "receiver@example.com"}}},
+	}}
+}
+
+func main() {
+	if os.Args[1] == "read" {
+		for _, path := range os.Args[2:] {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				panic(err)
+			}
+			packets, err := rtcp.Unmarshal(data)
+			if err != nil {
+				panic(err)
+			}
+			fmt.Printf("%s (%d octets):\n", filepath.Base(path), len(data))
+			for _, packet := range packets {
+				switch p := packet.(type) {
+				case *rtcp.ReceiverReport:
+					fmt.Printf(" RR ssrc 0x%08x blocks %d extensions %d\n", p.SSRC, len(p.Reports), len(p.ProfileExtensions))
+					for _, r := range p.Reports {
+						fmt.Printf("  block ssrc 0x%08x fraction %d lost %d highest %d jitter %d lsr 0x%08x dlsr %d\n",
+							r.SSRC, r.FractionLost, r.TotalLost, r.LastSequenceNumber, r.Jitter, r.LastSenderReport, r.Delay)
+					}
+				case *rtcp.SourceDescription:
+					fmt.Printf(" SDES chunks %d\n", len(p.Chunks))
+					for _, c := range p.Chunks {
+						for _, i := range c.Items {
+							fmt.Printf("  chunk 0x%08x item %d %q\n", c.Source, i.Type, i.Text)
+						}
+					}
+				default:
+					fmt.Printf(" %T\n", p)
+				}
+			}
+		}
+		return
+	}
+	out := os.Args[2]
+	var thirtyOne, one []rtcp.ReceptionReport
+	for source := uint32(1); source <= 32; source++ {
+		block := rtcp.ReceptionReport{SSRC: source, LastSequenceNumber: 1001}
+		if source <= 31 {
+			thirtyOne = append(thirtyOne, block)
+		} else {
+			one = append(one, block)
+		}
+	}
+	files := [][]rtcp.Packet{
+		// No source heard: an empty receiver report.
+		{&rtcp.ReceiverReport{SSRC: ssrc}, cname()},
+		// A source that sent a sender report and RTP packets.
+		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{
+			{SSRC: 0x12345678, FractionLost: 0, TotalLost: 0, LastSequenceNumber: 1008, Jitter: 1308,
+				LastSenderReport: 0x0d92d8d4, Delay: 103006},
+		}}, cname()},
+		// 32 sources: 31 report blocks, then one more receiver report.
+		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: thirtyOne}, &rtcp.ReceiverReport{SSRC: ssrc, Reports: one}, cname()},
+		// A source of which 3 of the 9 packets expected were lost.
+		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{
+			{SSRC: 0x12345678, FractionLost: 85, TotalLost: 3, LastSequenceNumber: 1009, Jitter: 0,
+				LastSenderReport: 0, Delay: 0},
+		}}, cname()},
+	}
+	for index, packets := range files {
+		data, err := rtcp.Marshal(packets)
+		if err != nil {
+			panic(err)
+		}
+		name := fmt.Sprintf("%04d.bin", index+16)
+		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s (%d octets)\n", name, len(data))
+	}
+}
+```
+
+`go run . write rtcp` writes the files. `go run . read <files>` reads compound
+RTCP packets: given what the session wrote in each of the four tests, Pion
+read:
+
+```
+written0.bin (40 octets):
+ RR ssrc 0x11131517 blocks 0 extensions 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+written1.bin (64 octets):
+ RR ssrc 0x11131517 blocks 1 extensions 0
+  block ssrc 0x12345678 fraction 0 lost 0 highest 1008 jitter 1308 lsr 0x0d92d8d4 dlsr 103006
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+written2.bin (816 octets):
+ RR ssrc 0x11131517 blocks 31 extensions 0
+  block ssrc 0x00000001 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+  block ssrc 0x00000002 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+  ... (28 more blocks of the same values, SSRC counting up)
+  block ssrc 0x0000001f fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+ RR ssrc 0x11131517 blocks 1 extensions 0
+  block ssrc 0x00000020 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+written3.bin (64 octets):
+ RR ssrc 0x11131517 blocks 1 extensions 0
+  block ssrc 0x12345678 fraction 85 lost 3 highest 1009 jitter 0 lsr 0x00000000 dlsr 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+```
+
+aiortc 1.17.0 read the same octets as the same values, with this program, run
+as `python read.py <files>` in the virtual environment of `../aiortc/README.md`:
+
+```python
+"""Read each compound RTCP packet file given with aiortc 1.17.0, and print every field it reads."""
+import pathlib, sys
+from aiortc.rtp import RtcpPacket, RtcpRrPacket, RtcpSdesPacket
+for name in sys.argv[1:]:
+    data = pathlib.Path(name).read_bytes()
+    print(f"{pathlib.Path(name).name} ({len(data)} octets):")
+    for packet in RtcpPacket.parse(data):
+        if isinstance(packet, RtcpRrPacket):
+            print(f" RR ssrc {packet.ssrc:#010x} blocks {len(packet.reports)}")
+            for r in packet.reports:
+                print(f"  block ssrc {r.ssrc:#010x} fraction {r.fraction_lost} lost {r.packets_lost} highest {r.highest_sequence} jitter {r.jitter} lsr {r.lsr:#010x} dlsr {r.dlsr}")
+        elif isinstance(packet, RtcpSdesPacket):
+            print(f" SDES chunks {len(packet.chunks)}")
+            for chunk in packet.chunks:
+                for item_type, value in chunk.items:
+                    print(f"  chunk {chunk.ssrc:#010x} item {item_type} {value!r}")
+        else:
+            print(f" {type(packet).__name__}")
+```
+
+```
+written0.bin (40 octets):
+ RR ssrc 0x11131517 blocks 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+written1.bin (64 octets):
+ RR ssrc 0x11131517 blocks 1
+  block ssrc 0x12345678 fraction 0 lost 0 highest 1008 jitter 1308 lsr 0x0d92d8d4 dlsr 103006
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+written2.bin (816 octets):
+ RR ssrc 0x11131517 blocks 31
+  block ssrc 0x00000001 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+  block ssrc 0x00000002 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+  ... (28 more blocks of the same values, SSRC counting up)
+  block ssrc 0x0000001f fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+ RR ssrc 0x11131517 blocks 1
+  block ssrc 0x00000020 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+written3.bin (64 octets):
+ RR ssrc 0x11131517 blocks 1
+  block ssrc 0x12345678 fraction 85 lost 3 highest 1009 jitter 0 lsr 0x00000000 dlsr 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+```
+
+What the session wrote in each test was the same octets as the file of that
+test.
+

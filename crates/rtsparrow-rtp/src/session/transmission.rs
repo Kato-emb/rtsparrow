@@ -1,0 +1,404 @@
+//! When a participant transmits its compound RTCP packets: the calculated
+//! interval, the transmission timer and its timer reconsideration, and the
+//! state they keep (RFC 3550 §6.3).
+
+use core::time::Duration;
+
+use super::config::{LowerLayerHeadersLen, RtcpBandwidth};
+use super::random::Xoshiro256PlusPlus;
+
+/// Nanoseconds in a second.
+const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
+/// The minimum interval before the first compound RTCP packet is
+/// transmitted, in nanoseconds: 2.5 seconds (RFC 3550 §6.3.1).
+const INITIAL_MINIMUM_INTERVAL: u128 = 2_500_000_000;
+/// The minimum interval after it, in nanoseconds: 5 seconds.
+const MINIMUM_INTERVAL: u128 = 5_000_000_000;
+/// What the average compound RTCP packet size is scaled by.
+const AVERAGE_SCALE: u64 = 16;
+/// The compensation the calculated interval is divided by, e - 3/2 =
+/// 1.21828 as RFC 3550 §6.3.1 gives it, as a fraction.
+const COMPENSATION_NUMERATOR: u128 = 121_828;
+const COMPENSATION_DENOMINATOR: u128 = 100_000;
+/// The randomization takes a 32-bit number `r` as the factor
+/// `(r + 2^31) / 2^32`, from 0.5 up to 1.5.
+const RANDOMIZATION_OFFSET: u128 = 1 << 31;
+const RANDOMIZATION_DENOMINATOR: u128 = 1 << 32;
+/// The denominators of the randomization and of the compensation, times
+/// each other.
+const RANDOMIZATION_TIMES_COMPENSATION: u128 = RANDOMIZATION_DENOMINATOR * COMPENSATION_NUMERATOR;
+
+/// The state a participant keeps to transmit its compound RTCP packets.
+#[derive(Debug, Clone)]
+pub(super) struct Transmission {
+    /// The source of the randomization of the interval.
+    random: Xoshiro256PlusPlus,
+    rtcp_bandwidth: Option<RtcpBandwidth>,
+    /// What each compound RTCP packet travels under, counted in its size.
+    lower_layer_headers_len: LowerLayerHeadersLen,
+    /// The last time an RTCP packet was transmitted: `tp`; the time of
+    /// joining before the first.
+    last_transmitted: Duration,
+    /// The next scheduled transmission time of an RTCP packet: `tn`.
+    next_scheduled: Duration,
+    /// The average compound RTCP packet size, in octets with the lower-layer
+    /// headers, scaled by `AVERAGE_SCALE`: `avg_rtcp_size`.
+    scaled_average_compound_rtcp_packet_size: u64,
+    sent: Sent,
+    due: Due,
+}
+
+/// Whether the participant has sent an RTCP packet: `initial` of RFC 3550
+/// §6.3 while it has not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    NotYet,
+    AtLeastOnce,
+}
+
+/// Whether the transmission timer has found a compound RTCP packet to be
+/// transmitted that is not yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    Nothing,
+    CompoundRtcpPacket,
+}
+
+/// The estimates of the number of participants of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Membership {
+    /// The session members, the participant itself counted: `members`.
+    pub(super) members: usize,
+    /// The senders: `senders`.
+    pub(super) senders: usize,
+}
+
+impl Transmission {
+    /// The state of a participant that joins at `now`, drawing from `random`,
+    /// whose first compound RTCP packet takes `first_len` octets under
+    /// lower-layer headers of `lower_layer_headers_len` (RFC 3550 §6.3.2).
+    pub(super) fn join(
+        now: Duration,
+        mut random: Xoshiro256PlusPlus,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        lower_layer_headers_len: LowerLayerHeadersLen,
+        first_len: usize,
+        membership: Membership,
+    ) -> Self {
+        let scaled_average_compound_rtcp_packet_size =
+            packet_size(first_len, lower_layer_headers_len).saturating_mul(AVERAGE_SCALE);
+        let interval = calculated_interval(
+            membership,
+            rtcp_bandwidth,
+            scaled_average_compound_rtcp_packet_size,
+            Sent::NotYet,
+            random.next_u32(),
+        );
+        Self {
+            random,
+            rtcp_bandwidth,
+            lower_layer_headers_len,
+            last_transmitted: now,
+            next_scheduled: now.saturating_add(interval),
+            scaled_average_compound_rtcp_packet_size,
+            sent: Sent::NotYet,
+            due: Due::Nothing,
+        }
+    }
+
+    /// The next scheduled transmission time.
+    pub(super) fn next_scheduled(&self) -> Duration {
+        self.next_scheduled
+    }
+
+    /// Takes the time `now`, and, where the transmission timer has expired,
+    /// reconsiders it (RFC 3550 §6.3.6).
+    pub(super) fn handle_timeout(&mut self, now: Duration, membership: Membership) {
+        if now < self.next_scheduled {
+            return;
+        }
+        let interval = self.interval(membership);
+        if self.last_transmitted.saturating_add(interval) <= now {
+            self.due = Due::CompoundRtcpPacket;
+            self.last_transmitted = now;
+            self.next_scheduled = now.saturating_add(self.interval(membership));
+        } else {
+            self.next_scheduled = self.last_transmitted.saturating_add(interval);
+        }
+    }
+
+    /// Whether a compound RTCP packet is to be transmitted.
+    pub(super) fn is_due(&self) -> bool {
+        self.due == Due::CompoundRtcpPacket
+    }
+
+    /// Takes the compound RTCP packet of `len` octets transmitted (RFC 3550
+    /// §6.3.6).
+    pub(super) fn transmitted(&mut self, len: usize) {
+        self.due = Due::Nothing;
+        self.sent = Sent::AtLeastOnce;
+        self.average_in(len);
+    }
+
+    /// Takes a compound RTCP packet of `len` octets received (RFC 3550
+    /// §6.3.3).
+    pub(super) fn received(&mut self, len: usize) {
+        self.average_in(len);
+    }
+
+    /// Updates the average compound RTCP packet size with a packet of `len`
+    /// octets, as `(1/16) * packet_size + (15/16) * avg_rtcp_size`, the
+    /// packet size counting the lower-layer headers.
+    fn average_in(&mut self, len: usize) {
+        // Scaled by 16, (1/16) * packet_size is packet_size itself. Below
+        // 2^59 octets, neither term saturates.
+        let scaled = &mut self.scaled_average_compound_rtcp_packet_size;
+        *scaled = packet_size(len, self.lower_layer_headers_len)
+            .saturating_add(scaled.saturating_mul(15) / AVERAGE_SCALE);
+    }
+
+    /// The calculated interval, randomized with the next number drawn.
+    fn interval(&mut self, membership: Membership) -> Duration {
+        calculated_interval(
+            membership,
+            self.rtcp_bandwidth,
+            self.scaled_average_compound_rtcp_packet_size,
+            self.sent,
+            self.random.next_u32(),
+        )
+    }
+}
+
+/// The size of a compound RTCP packet of `len` octets under lower-layer
+/// headers of `lower_layer_headers_len` (RFC 3550 §6.3).
+fn packet_size(len: usize, lower_layer_headers_len: LowerLayerHeadersLen) -> u64 {
+    u64::try_from(len)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(lower_layer_headers_len.get()))
+}
+
+/// The calculated interval T of RFC 3550 §6.3.1, randomized by the factor
+/// `(random + 2^31) / 2^32`, with each fraction of a nanosecond dropped.
+fn calculated_interval(
+    membership: Membership,
+    rtcp_bandwidth: Option<RtcpBandwidth>,
+    scaled_average_compound_rtcp_packet_size: u64,
+    sent: Sent,
+    random: u32,
+) -> Duration {
+    let minimum = match sent {
+        Sent::NotYet => INITIAL_MINIMUM_INTERVAL,
+        Sent::AtLeastOnce => MINIMUM_INTERVAL,
+    };
+    let deterministic = match rtcp_bandwidth {
+        None => minimum,
+        Some(rtcp_bandwidth) => {
+            let Membership { members, senders } = membership;
+            // The members counted (`n`) and the fraction of the RTCP
+            // bandwidth: 75 % to the receivers while the senders are at most
+            // 25 % of the members, the participant not being a sender; the
+            // whole otherwise.
+            let (counted, numerator, denominator) = if senders.saturating_mul(4) <= members {
+                (members.saturating_sub(senders), 4, 3)
+            } else {
+                (members, 1, 1)
+            };
+            // n * C, C = avg_rtcp_size / (fraction * rtcp_bw), in
+            // nanoseconds. Each factor of the product is below 2^64 and the
+            // product below 2^128 while n * avg_rtcp_size is below 2^61, far
+            // above a session table and a datagram; past that it saturates,
+            // and so does the interval.
+            let n_times_c = u128::try_from(counted)
+                .unwrap_or(u128::MAX)
+                .saturating_mul(u128::from(scaled_average_compound_rtcp_packet_size))
+                .saturating_mul(NANOSECONDS_PER_SECOND)
+                .saturating_mul(numerator)
+                // The RTCP bandwidth is above 0, so the divisor is.
+                .checked_div(
+                    u128::from(rtcp_bandwidth.get())
+                        .saturating_mul(denominator)
+                        .saturating_mul(u128::from(AVERAGE_SCALE)),
+                )
+                .unwrap_or_default();
+            minimum.max(n_times_c)
+        }
+    };
+    // Capped at 2^64 nanoseconds, the deterministic interval times the
+    // randomization (below 2^33) and the denominator of the compensation
+    // (below 2^17) stays below 2^128.
+    let deterministic = deterministic.min(u128::from(u64::MAX));
+    let interval = deterministic
+        .saturating_mul(u128::from(random).saturating_add(RANDOMIZATION_OFFSET))
+        .saturating_mul(COMPENSATION_DENOMINATOR)
+        / RANDOMIZATION_TIMES_COMPENSATION;
+    Duration::from_nanos(u64::try_from(interval).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    /// The inputs of a calculated interval, and the interval the code of
+    /// RFC 3550 Appendix A.7 computed from them, in picoseconds, rounded; see
+    /// tests/fixtures/rfc3550-appendix-a/README.md.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct A7Interval {
+        members: usize,
+        senders: usize,
+        rtcp_bandwidth: u32,
+        scaled_average_compound_rtcp_packet_size: u64,
+        sent: Sent,
+        random: u32,
+        picoseconds: u128,
+    }
+
+    const A7_INTERVALS: [A7Interval; 8] = [
+        A7Interval::new(1, 0, 500, 1216, Sent::NotYet, 0, 1_026_036_707_489),
+        A7Interval::new(
+            2,
+            1,
+            500,
+            1216,
+            Sent::AtLeastOnce,
+            4_294_967_295,
+            6_156_220_243_980,
+        ),
+        A7Interval::new(
+            100,
+            2,
+            500,
+            1607,
+            Sent::AtLeastOnce,
+            2_147_483_648,
+            21_544_855_588_754,
+        ),
+        A7Interval::new(100, 30, 1000, 1300, Sent::NotYet, 12345, 3_334_638_468_695),
+        A7Interval::new(
+            4,
+            1,
+            50,
+            1600,
+            Sent::AtLeastOnce,
+            3_735_928_559,
+            8_995_230_331_529,
+        ),
+        A7Interval::new(5, 2, 50, 1600, Sent::AtLeastOnce, 1, 4_104_146_831_868),
+        A7Interval::new(
+            64,
+            64,
+            u32::MAX,
+            1_049_328,
+            Sent::AtLeastOnce,
+            2_147_483_647,
+            4_104_146_829_001,
+        ),
+        A7Interval::new(
+            1,
+            0,
+            u32::MAX,
+            1216,
+            Sent::NotYet,
+            u32::MAX,
+            3_078_110_121_990,
+        ),
+    ];
+
+    impl A7Interval {
+        const fn new(
+            members: usize,
+            senders: usize,
+            rtcp_bandwidth: u32,
+            scaled_average_compound_rtcp_packet_size: u64,
+            sent: Sent,
+            random: u32,
+            picoseconds: u128,
+        ) -> Self {
+            Self {
+                members,
+                senders,
+                rtcp_bandwidth,
+                scaled_average_compound_rtcp_packet_size,
+                sent,
+                random,
+                picoseconds,
+            }
+        }
+
+        /// The calculated interval from the same inputs, with an RTCP
+        /// bandwidth where `with_rtcp_bandwidth`, in picoseconds.
+        fn calculated(&self, with_rtcp_bandwidth: bool) -> u128 {
+            let interval = calculated_interval(
+                Membership {
+                    members: self.members,
+                    senders: self.senders,
+                },
+                with_rtcp_bandwidth.then(|| RtcpBandwidth::try_from(self.rtcp_bandwidth).unwrap()),
+                self.scaled_average_compound_rtcp_packet_size,
+                self.sent,
+                self.random,
+            );
+            interval.as_nanos().checked_mul(1000).unwrap()
+        }
+    }
+
+    /// Whether `calculated` is what an exact computation gives of the
+    /// `rounded` value the code computed in `double`, with the fractions of a
+    /// nanosecond dropped: the deterministic interval loses less than a
+    /// nanosecond, which the randomization and the compensation scale by less
+    /// than 1.5 / 1.21828, and the interval less than one more, so less than
+    /// 2232 picoseconds in all; the rounding of the code to a picosecond
+    /// adds one each way.
+    fn drops_only_fractions(calculated: u128, rounded: u128) -> bool {
+        calculated <= rounded.checked_add(1).unwrap()
+            && rounded < calculated.checked_add(2233).unwrap()
+    }
+
+    #[test]
+    fn the_calculated_interval_is_that_of_the_code_of_appendix_a7_less_the_fractions_dropped() {
+        let not_matching: Vec<_> = A7_INTERVALS
+            .iter()
+            .filter(|interval| {
+                !drops_only_fractions(interval.calculated(true), interval.picoseconds)
+            })
+            .collect();
+        assert_eq!(not_matching, Vec::<&A7Interval>::new());
+    }
+
+    #[test]
+    fn without_an_rtcp_bandwidth_the_interval_is_that_of_a_bandwidth_too_large_to_matter() {
+        // The last two intervals have an n * C far below the minimum interval.
+        let [.., first, second] = A7_INTERVALS;
+        assert_eq!(
+            [first, second].map(|interval| interval.calculated(false)),
+            [first, second].map(|interval| interval.calculated(true))
+        );
+    }
+
+    #[test]
+    fn the_average_compound_rtcp_packet_size_takes_a_sixteenth_of_each_packet_sent_or_received() {
+        // RFC 3550 §6.3.3 and §6.3.6 from 68 octets: 108 received gives
+        // 108/16 + 15 * 68/16 = 70.5; 68 sent then gives 68/16 + 15 *
+        // 70.5/16 = 70.34375, 1125.5 sixteenths, of which 1125 are kept.
+        // Octets of compound RTCP packets under UDP over IPv4, 28 more each.
+        let mut transmission = Transmission::join(
+            Duration::ZERO,
+            Xoshiro256PlusPlus::from_seed([1; 32]),
+            None,
+            LowerLayerHeadersLen::UDP_IPV4,
+            40,
+            Membership {
+                members: 1,
+                senders: 0,
+            },
+        );
+        let mut averages = vec![transmission.scaled_average_compound_rtcp_packet_size];
+        transmission.received(80);
+        averages.push(transmission.scaled_average_compound_rtcp_packet_size);
+        transmission.transmitted(40);
+        averages.push(transmission.scaled_average_compound_rtcp_packet_size);
+        assert_eq!(averages, [1088, 1128, 1125]);
+    }
+}
