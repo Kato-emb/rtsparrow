@@ -8,10 +8,14 @@
 extern crate std;
 
 mod header;
+mod header_extension;
 mod ntp_timestamp;
 
 pub use header::{
     CsrcCountOutOfRange, CsrcList, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
     SequenceNumber, SsrcIdentifier,
+};
+pub use header_extension::{
+    ExtensionProfile, HeaderExtension, HeaderExtensionData, InvalidHeaderExtensionDataLength,
 };
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
