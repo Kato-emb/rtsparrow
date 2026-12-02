@@ -10,7 +10,7 @@ catch is left to them.
 
 # General
 
-* Prefer clarity to speed. The only exception is code that runs once per packet — RTP and RTCP parsing, `handle_rtp_packet`, the framing decoder — and only when a benchmark in `benches/` shows the gain. Record why the obvious version was not taken in a `//` comment, and put the before-and-after measurements and how they were taken in the PR description.
+* Prefer clarity to speed. The only exception is code that runs once per packet — RTP and RTCP parsing, what a state machine does with each RTP packet, the framing decoder — and only when a benchmark in `benches/` shows the gain. Record why the obvious version was not taken in a `//` comment, and put the before-and-after measurements and how they were taken in the PR description.
 * Relax a lint at the narrowest site that needs it, and call it out in the PR description. Never copy the workspace lint table into a crate to change one lint.
 * Do not write what `core` or `alloc` already provides.
 * Do not create a new file to add functionality; a new logical component may take a new module.
@@ -28,12 +28,14 @@ catch is left to them.
 
 # Input
 
-* Interpret each piece of input once, at the boundary, into a type; a validated view over the bytes counts as one. Pass that type onward, and do not interpret the same bytes a second time.
-* A value that lives only for the call that takes the input borrows the input, whether it is a view over the bytes or a value decoded from them: what `decode` returns, and what a `handle_*` method returns directly. What outlives the call — the state of a state machine, and what a `poll_*` method returns later — owns its data, copying only what it keeps, at the point where it keeps it.
+* Interpret each piece of input once, at the boundary, into a type. Pass that type onward, and do not interpret the same bytes a second time.
+* Decode a structure of fixed length into a `Copy` value that owns its fields; do not read it through a view that borrows the input. Only data whose length the input gives — a payload, the data of a header extension — borrows the input, in a value that lives only for the call that takes it: what `decode` returns, and what a `handle_*` method returns directly. What outlives the call — the state of a state machine, and what a `poll_*` method returns later — owns its data, copying only what it keeps, at the point where it keeps it.
 * Do not size an allocation, or bound a loop, by a value read from the input without a limit, by count and by bytes. Where the syntax bounds the value, use that bound (an interleaved frame is at most 65535 bytes). Make the limit a setting only where the syntax does not bound it (`Content-Length`, the number of sources in a session).
 * Accept input the specification forbids only as a deviation that has a test named for it, and keep the value as found. A length or count that contradicts the bytes present is always an error. Construct and write only what the specification allows.
 * Do not write what this crate's own reader would refuse.
 * Do not drop an element the reader does not understand — an RTSP method or header, an SDP attribute, an RTCP packet type, an RTP header extension: keep its bytes, so a round trip writes it back.
+* Do not store a field whose value follows from the rest of the structure — a count of items, a length, a bit that tells whether a part is present. Derive it where it is read or written, so that a value whose parts contradict each other cannot be built.
+* Do not expose as a bare integer or slice what the specification leaves to a profile — the first 16 bits and the data of a header extension, profile-specific extensions. Give it a named type that holds the invariants the specification does state, and no interpretation.
 
 # Types and errors
 
@@ -97,7 +99,7 @@ without translation.
 * A field, and the accessor that returns it, takes the name the specification's prose gives it, in snake_case and not shortened: `sequence_number`, `fraction_lost`, `network_type`. The token a diagram or grammar uses for it (`PT`, `CC`, `nettype`) is not the name.
 * A type or field carries a `#[doc(alias)]` for every other name the specification gives it — an abbreviation, a grammar token — so that rustdoc search finds it by any of them.
 * Where the specification has no term, or its term collides with Rust, build the closest compound from the specification's vocabulary. Never rename a concept of the specification with a synonym.
-* Do not abbreviate variable names: `queue`, not `q`. The exceptions are the initialisms the specification uses as the name itself, such as SSRC, CSRC, CNAME, SDES, and NAL. Where the specification gives both a name and an abbreviation, as in "payload type (PT)", use the name.
+* Do not abbreviate variable names: `queue`, not `q`. The exceptions are the initialisms the specification uses as the name itself, such as SSRC, CSRC, CNAME, SDES, and NAL. An initialism names what the specification defines it as: SSRC is the synchronization source, so the type of its 32-bit identifier is named for the SSRC identifier. Where the specification gives both a name and an abbreviation, as in "payload type (PT)", use the name.
 * A method the specification does not name follows the Rust API Guidelines: `as_`/`to_`/`into_` by cost and ownership (C-CONV), getters without `get_` (C-GETTER), `iter`/`iter_mut`/`into_iter` (C-ITER).
 * The same operation has the same name in every crate: `decode` to read a wire format from bytes, and `encoded_len` and `encode` to write it into the caller's buffer; `parse` to read text from a `&str`, with `Display` as its inverse; `into_owned` to detach a borrowed value from its input; `with_*` taking and returning `self` to change a setting.
 * The doc comment of a type that models a structure in a specification says in its summary line what the structure is, for a reader who does not know the specification. The next paragraph gives the specification's term and the section, as `RFC 3550 §6.4.1`. The module doc does not repeat the citation, and a `//` comment inside the same item gives the section number alone.
