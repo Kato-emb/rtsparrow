@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::codec::Reader;
+use crate::codec::{OutputTooShort, Reader, Writer};
 use crate::header::MAX_CSRC_COUNT;
 use crate::header_extension::OCTETS_PER_WORD;
 use crate::{
@@ -14,6 +14,9 @@ const MAX_OCTET_COUNT: u8 = u8::MAX;
 
 /// The octets before the last of the most padding, all zero.
 static ZEROS: [u8; MAX_OCTET_COUNT as usize - 1] = [0; MAX_OCTET_COUNT as usize - 1];
+
+/// The number of octets that are present in every RTP packet, at its start.
+const OCTETS_IN_EVERY_PACKET: usize = 12;
 
 /// The position of the version in the first octet of an RTP packet: its two
 /// most significant bits, shifted down by this many bits.
@@ -160,6 +163,81 @@ impl<'a> RtpPacket<'a> {
 }
 
 impl RtpPacket<'_> {
+    /// The number of octets that [`RtpPacket::encode`] writes.
+    pub fn encoded_len(&self) -> usize {
+        // The payload is one slice, of at most isize::MAX octets, and the
+        // other parts are bounded by their fields far below that, so the sum
+        // never saturates.
+        OCTETS_IN_EVERY_PACKET
+            .saturating_add(self.header.csrc_list.len().saturating_mul(OCTETS_PER_WORD))
+            .saturating_add(self.header_extension.map_or(0, |extension| {
+                OCTETS_PER_WORD.saturating_add(extension.data.as_bytes().len())
+            }))
+            .saturating_add(self.payload.0.len())
+            .saturating_add(
+                self.padding
+                    .map_or(0, |padding| usize::from(padding.octet_count())),
+            )
+    }
+
+    /// Writes the packet at the start of `output`, and returns the octets
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputTooShort`] if `output` is shorter than
+    /// [`RtpPacket::encoded_len`]. What `output` then holds is unspecified.
+    pub fn encode<'output>(
+        &self,
+        output: &'output mut [u8],
+    ) -> Result<&'output [u8], OutputTooShort> {
+        let needed = self.encoded_len();
+        let too_short = |output: &[u8]| OutputTooShort {
+            needed,
+            available: output.len(),
+        };
+        let header = &self.header;
+        // The CSRC list holds at most MAX_CSRC_COUNT identifiers, which the 4
+        // bits of the CSRC count hold, so the fallback is never taken.
+        let csrc_count = u8::try_from(header.csrc_list.len()).unwrap_or(CSRC_COUNT_MASK);
+        let first_octet = VERSION << VERSION_SHIFT
+            | if self.padding_bit() { PADDING_BIT } else { 0 }
+            | if self.extension_bit() {
+                EXTENSION_BIT
+            } else {
+                0
+            }
+            | csrc_count;
+        let second_octet = if header.marker { MARKER_BIT } else { 0 } | header.payload_type.get();
+
+        let mut writer = Writer::new(&mut *output);
+        let mut write = || {
+            writer.write_u8(first_octet)?;
+            writer.write_u8(second_octet)?;
+            writer.write_u16(header.sequence_number.get())?;
+            writer.write_u32(header.timestamp.get())?;
+            writer.write_u32(header.ssrc.get())?;
+            for identifier in &header.csrc_list {
+                writer.write_u32(identifier.get())?;
+            }
+            if let Some(extension) = self.header_extension {
+                writer.write_u16(extension.extension_profile.get())?;
+                writer.write_u16(extension.length())?;
+                writer.write_slice(extension.data.as_bytes())?;
+            }
+            writer.write_slice(self.payload.0)?;
+            if let Some(padding) = self.padding {
+                writer.write_slice(padding.0)?;
+                writer.write_u8(padding.octet_count())?;
+            }
+            Some(())
+        };
+        write().ok_or_else(|| too_short(output))?;
+        // Every write above succeeded, so output holds at least the
+        // encoded_len() octets written and the fallback is never taken.
+        output.get(..needed).ok_or_else(|| too_short(output))
+    }
+
     /// Whether the packet has padding octets at the end: whether
     /// [`padding`](RtpPacket::padding) is present.
     #[doc(alias = "P")]
@@ -339,6 +417,7 @@ mod tests {
     extern crate alloc;
     use alloc::format;
     use alloc::string::ToString;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     /// The packets of `fixtures/rtpdec/packets/`, built from the table of its
@@ -579,7 +658,7 @@ mod tests {
     /// The extension data and the payloads as the README of
     /// `fixtures/aiortc` prints them.
     #[test]
-    fn packets_that_aiortc_wrote_read_as_aiortc_read_them() {
+    fn packets_that_aiortc_wrote_read_as_aiortc_read_them_and_are_written_as_aiortc_wrote_them() {
         let data_0000 = octets("1010ef202122232425262728292a2b2c2d2e2f7130310000");
         let data_0002 = octets("03000000");
         let data_0003 = octets("22010203");
@@ -610,7 +689,11 @@ mod tests {
             ),
         ];
         for (file, input, expected) in cases {
-            assert_eq!(RtpPacket::decode(input), Ok(expected), "{file}");
+            assert_eq!(
+                (RtpPacket::decode(input), encoded(&expected, input.len())),
+                (Ok(expected), (input.len(), Ok(input.to_vec()))),
+                "{file}"
+            );
         }
     }
 
@@ -619,7 +702,8 @@ mod tests {
     /// aiortc read back; the padding is the last three octets of the file
     /// as Python reads them: d8 7d 03.
     #[test]
-    fn deviation_padding_that_aiortc_fills_with_nonzero_octets_is_accepted_as_found() {
+    fn deviation_padding_that_aiortc_fills_with_nonzero_octets_is_accepted_and_written_back_as_found()
+     {
         let csrc_list: Vec<u32> = (1..=15).map(|index| 0x1111_1111 * index).collect();
         let data = octets("0f00c80540414243440111505152535455565758595a5b5c5d5e5f60");
         let payload = octets("cc");
@@ -631,14 +715,18 @@ mod tests {
             &payload,
             Some(Padding(&[0xd8, 0x7d])),
         );
+        let input = include_bytes!("../../../fixtures/aiortc/packets/0001.bin").as_slice();
         assert_eq!(
-            RtpPacket::decode(include_bytes!("../../../fixtures/aiortc/packets/0001.bin")),
-            Ok(expected)
+            (RtpPacket::decode(input), encoded(&expected, input.len())),
+            (Ok(expected), (input.len(), Ok(input.to_vec())))
         );
     }
 
+    /// 0004 and 0005 have padding that `Padding::new` builds: zeros, then the
+    /// number of padding octets.
     #[test]
-    fn packets_whose_payloads_ffmpeg_read_give_the_same_payloads() {
+    fn packets_whose_payloads_ffmpeg_read_give_the_same_payloads_and_are_written_with_zero_padding()
+    {
         let payloads: Vec<&[u8]> = RTPDEC_PAYLOADS.chunks(8).collect();
         let payload = |index: usize| *payloads.get(index).unwrap();
         let cases = [
@@ -660,7 +748,11 @@ mod tests {
         ];
         assert_eq!(payloads.len(), cases.len());
         for (index, (input, expected)) in cases.into_iter().enumerate() {
-            assert_eq!(RtpPacket::decode(input), Ok(expected), "{index:04}");
+            assert_eq!(
+                (RtpPacket::decode(input), encoded(&expected, input.len())),
+                (Ok(expected), (input.len(), Ok(input.to_vec()))),
+                "{index:04}"
+            );
         }
     }
 
@@ -701,7 +793,7 @@ mod tests {
     /// payload type, the marker, the sequence number, the timestamp and
     /// the SSRC.
     #[test]
-    fn packets_that_ffmpeg_sent_read_as_tcpdump_read_them() {
+    fn packets_that_ffmpeg_sent_read_as_tcpdump_read_them_and_are_written_as_ffmpeg_sent_them() {
         let cases = [
             (
                 include_bytes!("../../../fixtures/ffmpeg/h264/0000.bin").as_slice(),
@@ -755,17 +847,18 @@ mod tests {
         for (input, (payload_length, payload_type, marker, sequence_number, timestamp, ssrc)) in
             cases
         {
+            let expected = ffmpeg_packet(
+                input,
+                payload_length,
+                payload_type,
+                marker,
+                sequence_number,
+                timestamp,
+                ssrc,
+            );
             assert_eq!(
-                RtpPacket::decode(input),
-                Ok(ffmpeg_packet(
-                    input,
-                    payload_length,
-                    payload_type,
-                    marker,
-                    sequence_number,
-                    timestamp,
-                    ssrc
-                )),
+                (RtpPacket::decode(input), encoded(&expected, input.len())),
+                (Ok(expected), (input.len(), Ok(input.to_vec()))),
                 "{sequence_number}"
             );
         }
@@ -1014,6 +1107,61 @@ mod tests {
             assert_eq!(
                 (error.to_string(), error.source().map(ToString::to_string)),
                 (text.to_string(), source.map(ToString::to_string))
+            );
+        }
+    }
+
+    /// `packet`'s encoded length, and what it writes into a buffer of
+    /// `length` octets.
+    fn encoded(packet: &RtpPacket<'_>, length: usize) -> (usize, Result<Vec<u8>, OutputTooShort>) {
+        let mut buffer = vec![0xee; length];
+        (
+            packet.encoded_len(),
+            packet.encode(&mut buffer).map(<[u8]>::to_vec),
+        )
+    }
+
+    /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header
+    /// extension, a payload and padding.
+    #[test]
+    fn a_buffer_shorter_than_the_packet_is_too_short_and_a_longer_one_gets_the_packet_at_its_start()
+    {
+        let packet = rtpdec_packet(
+            6,
+            2,
+            Some(&[9, 9, 9, 9]),
+            RTPDEC_PAYLOADS.chunks(8).nth(5).unwrap(),
+            Some(2),
+        );
+        let length = RTPDEC_0005.len();
+        let (shorter, longer) = (
+            length.checked_sub(1).unwrap(),
+            length.checked_add(1).unwrap(),
+        );
+        let cases = [
+            (
+                0,
+                Err(OutputTooShort {
+                    needed: length,
+                    available: 0,
+                }),
+            ),
+            (
+                shorter,
+                Err(OutputTooShort {
+                    needed: length,
+                    available: shorter,
+                }),
+            ),
+            (length, Ok(RTPDEC_0005.to_vec())),
+            (longer, Ok(RTPDEC_0005.to_vec())),
+            (1500, Ok(RTPDEC_0005.to_vec())),
+        ];
+        for (buffer_length, expected) in cases {
+            assert_eq!(
+                encoded(&packet, buffer_length),
+                (length, expected),
+                "{buffer_length}"
             );
         }
     }
