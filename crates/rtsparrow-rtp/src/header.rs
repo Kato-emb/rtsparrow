@@ -208,6 +208,20 @@ impl CsrcList {
     pub fn as_slice(&self) -> &[SsrcIdentifier] {
         self.identifiers.get(..self.len()).unwrap_or_default()
     }
+
+    /// An iterator over the identifiers, in the order of the list.
+    pub fn iter(&self) -> core::slice::Iter<'_, SsrcIdentifier> {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a CsrcList {
+    type Item = &'a SsrcIdentifier;
+    type IntoIter = core::slice::Iter<'a, SsrcIdentifier>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 impl Default for CsrcList {
@@ -337,6 +351,8 @@ mod tests {
             assert_eq!(list.as_slice(), identifiers(count));
             assert_eq!(list.len(), usize::from(count));
             assert_eq!(list.is_empty(), count == 0);
+            assert!(list.iter().eq(identifiers(count)));
+            assert!((&list).into_iter().eq(identifiers(count)));
         }
         assert_eq!(
             CsrcList::try_from(identifiers(16)),
