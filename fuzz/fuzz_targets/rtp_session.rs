@@ -1,7 +1,7 @@
 //! Properties of [`Session::handle_rtp_packet`],
-//! [`Session::handle_compound_rtcp_packet`] and [`Session::poll_transmit`]
-//! that RFC 3550 §6.1, §6.4.1 and Appendix A.2 state for any series of
-//! datagrams and times.
+//! [`Session::handle_compound_rtcp_packet`], [`Session::poll_transmit`] and
+//! [`Session::poll_event`] that RFC 3550 §6.1, §6.2.1, §6.3.4, §6.3.5, §6.4.1
+//! and Appendix A.2 state for any series of datagrams and times.
 //!
 //! The first octet of the input is the number of sources the session tracks;
 //! where it is odd, the session has an RTCP bandwidth of 1000 octets per
@@ -41,6 +41,14 @@
 //!    is at least an empty receiver report and the source description of the
 //!    session long; fails exactly where the copy writes one and the buffer is
 //!    shorter, the error giving both lengths; and returns nothing otherwise
+//! 8. the events taken out after each input, until `poll_event` returns
+//!    nothing, are: after an RTP packet, none; after a compound RTCP packet,
+//!    goodbyes, each of a source that a goodbye of it, found by following the
+//!    length fields, lists, that was not marked as having received a BYE
+//!    before it and is after it; after a time passed to `handle_timeout`,
+//!    timeouts, each of a source tracked before it and not after it
+//! 9. every source marked as having received a BYE is one a goodbye event has
+//!    named
 
 #![no_main]
 
@@ -51,7 +59,7 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp::packet::PayloadType;
 use rtsparrow_rtp::session::{
-    ClockRate, Cname, Config, LowerLayerHeadersLen, RtcpBandwidth, Session,
+    ClockRate, Cname, Config, Event, LowerLayerHeadersLen, RtcpBandwidth, Session,
 };
 
 /// The packet type of a sender report.
@@ -60,6 +68,8 @@ const SENDER_REPORT: u8 = 200;
 const RECEIVER_REPORT: u8 = 201;
 /// The packet type of a source description.
 const SOURCE_DESCRIPTION: u8 = 202;
+/// The packet type of a goodbye.
+const GOODBYE: u8 = 203;
 /// The item type of a CNAME.
 const CNAME_ITEM: u8 = 1;
 /// The CNAME of the session.
@@ -70,25 +80,89 @@ const CNAME: &str = "fuzz@example.com";
 /// 1 to 4 null octets that end it on a 32-bit boundary.
 const MINIMUM_LEN: usize = 8 + 4 + (4 + 2 + CNAME.len()) / 4 * 4 + 4;
 
+/// The first octet, the packet type and the octets of each RTCP packet of a
+/// compound RTCP packet, found by following the length fields, up to the
+/// first that does not fit.
+fn rtcp_packets(mut datagram: &[u8]) -> impl Iterator<Item = (u8, u8, &[u8])> {
+    std::iter::from_fn(move || {
+        let &[first, packet_type, high, low] = datagram.first_chunk::<4>()?;
+        let length = (usize::from(u16::from_be_bytes([high, low])) + 1) * 4;
+        let (packet, after) = datagram.split_at_checked(length)?;
+        datagram = after;
+        Some((first, packet_type, packet))
+    })
+}
+
 /// The SSRC, NTP timestamp and RTP timestamp of each sender report of a
 /// compound RTCP packet, found by following the length fields.
-fn sender_reports(mut datagram: &[u8]) -> Vec<(u32, u64, u32)> {
-    let mut reports = vec![];
-    while let Some(&[_, packet_type, high, low]) = datagram.first_chunk::<4>() {
-        let length = (usize::from(u16::from_be_bytes([high, low])) + 1) * 4;
-        let Some((packet, after)) = datagram.split_at_checked(length) else {
-            break;
-        };
-        if packet_type == SENDER_REPORT && packet.len() >= 20 {
-            reports.push((
+fn sender_reports(datagram: &[u8]) -> Vec<(u32, u64, u32)> {
+    rtcp_packets(datagram)
+        .filter(|&(_, packet_type, packet)| packet_type == SENDER_REPORT && packet.len() >= 20)
+        .map(|(_, _, packet)| {
+            (
                 u32::from_be_bytes(packet[4..8].try_into().unwrap()),
                 u64::from_be_bytes(packet[8..16].try_into().unwrap()),
                 u32::from_be_bytes(packet[16..20].try_into().unwrap()),
-            ));
+            )
+        })
+        .collect()
+}
+
+/// The SSRC and CSRC identifiers that the goodbyes of a compound RTCP packet
+/// list, found by following the length fields.
+fn goodbyes(datagram: &[u8]) -> HashSet<u32> {
+    rtcp_packets(datagram)
+        .filter(|&(_, packet_type, _)| packet_type == GOODBYE)
+        .flat_map(|(first, _, packet)| {
+            packet[4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(usize::from(first & 0x1f))
+                .map(|&ssrc| u32::from_be_bytes(ssrc))
+        })
+        .collect()
+}
+
+/// The SSRC of each source `session` tracks, and whether it is marked as
+/// having received a BYE.
+fn marked(session: &Session) -> HashMap<u32, bool> {
+    session
+        .sources()
+        .map(|(ssrc, source)| (ssrc.get(), source.has_received_bye()))
+        .collect()
+}
+
+/// Takes out every event of `session`, and checks property 8 of them against
+/// the sources tracked before the input, `before`, and the sources a goodbye
+/// of a compound RTCP packet input lists, `listed`, or `None` for a time
+/// passed to `handle_timeout`; then property 9.
+fn check_events(
+    session: &mut Session,
+    before: &HashMap<u32, bool>,
+    listed: Option<&HashSet<u32>>,
+    said_goodbye: &mut HashSet<u32>,
+) {
+    let after = marked(session);
+    while let Some(event) = session.poll_event() {
+        match (event, listed) {
+            (Event::Goodbye { ssrc, .. }, Some(listed)) => {
+                let ssrc = ssrc.get();
+                assert!(listed.contains(&ssrc));
+                assert_ne!(before.get(&ssrc), Some(&true));
+                assert_eq!(after.get(&ssrc), Some(&true));
+                said_goodbye.insert(ssrc);
+            }
+            (Event::Timeout { ssrc, .. }, None) => {
+                assert!(before.contains_key(&ssrc.get()));
+                assert!(!after.contains_key(&ssrc.get()));
+            }
+            (event, _) => panic!("{event:?} after {listed:?}"),
         }
-        datagram = after;
     }
-    reports
+    for (ssrc, is_marked) in after {
+        assert!(!is_marked || said_goodbye.contains(&ssrc));
+    }
 }
 
 /// Checks property 6 of a compound RTCP packet written.
@@ -155,6 +229,7 @@ fuzz_target!(|bytes: &[u8]| {
     let mut buffer = vec![0; 1 << 16];
     let mut now = Duration::ZERO;
     let mut accepted: HashMap<u32, HashSet<u16>> = HashMap::new();
+    let mut said_goodbye = HashSet::new();
     while let Some((&[kind, advance_high, advance_low, high, low], after_header)) =
         rest.split_first_chunk::<5>()
     {
@@ -162,6 +237,7 @@ fuzz_target!(|bytes: &[u8]| {
         let (datagram, after) = after_header.split_at(length);
         rest = after;
         now += Duration::from_millis(u64::from(u16::from_be_bytes([advance_high, advance_low])));
+        let before = marked(&session);
         if kind & 1 == 1 {
             match session.handle_compound_rtcp_packet(now, datagram) {
                 Ok(()) => {
@@ -188,6 +264,12 @@ fuzz_target!(|bytes: &[u8]| {
                     black_box(rejected.to_string());
                 }
             }
+            check_events(
+                &mut session,
+                &before,
+                Some(&goodbyes(datagram)),
+                &mut said_goodbye,
+            );
         } else {
             match session.handle_rtp_packet(now, datagram) {
                 Ok(received) => {
@@ -206,6 +288,7 @@ fuzz_target!(|bytes: &[u8]| {
                     black_box(rejected.to_string());
                 }
             }
+            assert_eq!(session.poll_event(), None);
         }
         for (ssrc, source) in session.sources() {
             assert!((-0x80_0000..=0x7f_ffff).contains(&source.cumulative_number_of_packets_lost()));
@@ -219,7 +302,9 @@ fuzz_target!(|bytes: &[u8]| {
             );
         }
         if kind & 2 == 2 {
+            let before = marked(&session);
             session.handle_timeout(now);
+            check_events(&mut session, &before, None, &mut said_goodbye);
             let len = match usize::from(kind >> 2) {
                 0 => buffer.len(),
                 units => units * 16,

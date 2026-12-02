@@ -44,6 +44,9 @@ pub(super) struct Transmission {
     /// The average compound RTCP packet size, in octets with the lower-layer
     /// headers, scaled by `AVERAGE_SCALE`: `avg_rtcp_size`.
     scaled_average_compound_rtcp_packet_size: u64,
+    /// The estimated number of session members at the time the next
+    /// scheduled transmission time was last recomputed: `pmembers`.
+    members_at_last_schedule: usize,
     sent: Sent,
     due: Due,
 }
@@ -105,6 +108,7 @@ impl Transmission {
             last_transmitted: now,
             next_scheduled: now.saturating_add(interval),
             scaled_average_compound_rtcp_packet_size,
+            members_at_last_schedule: membership.members,
             sent: Sent::NotYet,
             due: Due::Nothing,
         }
@@ -115,22 +119,68 @@ impl Transmission {
         self.next_scheduled
     }
 
-    /// Takes the time `now`, and, where the transmission timer has expired,
-    /// reconsiders it (RFC 3550 §6.3.6).
-    pub(super) fn handle_timeout(&mut self, now: Duration, membership: Membership) {
-        if now < self.next_scheduled {
-            return;
-        }
+    /// Draws a random sample, and returns the calculated interval T
+    /// randomized with it (RFC 3550 §6.3.1).
+    fn draw_interval(&mut self, membership: Membership) -> Duration {
         let random_sample = self.random.next_u32();
-        let interval = self.interval(membership, random_sample);
+        calculated_interval(
+            membership,
+            self.rtcp_bandwidth,
+            self.scaled_average_compound_rtcp_packet_size,
+            self.sent,
+            random_sample,
+        )
+    }
+
+    /// The deterministic calculated interval Td, without the randomization
+    /// and the compensation (RFC 3550 §6.3.1, step 3).
+    pub(super) fn deterministic_interval(&self, membership: Membership) -> Duration {
+        nanoseconds(deterministic_interval(
+            membership,
+            self.rtcp_bandwidth,
+            self.scaled_average_compound_rtcp_packet_size,
+            self.sent,
+        ))
+    }
+
+    /// Takes the expiry of the transmission timer at `now`, with
+    /// `membership` counted at `now`, and returns the calculated interval T
+    /// it draws first (RFC 3550 §6.3.6).
+    ///
+    /// A compound RTCP packet becomes due where that interval has passed
+    /// since the last transmission; the next transmission is scheduled, with
+    /// a second interval drawn where a packet becomes due; and the members
+    /// are kept as `pmembers`.
+    pub(super) fn expire(&mut self, now: Duration, membership: Membership) -> Duration {
+        let interval = self.draw_interval(membership);
         if self.last_transmitted.saturating_add(interval) <= now {
             self.due = Due::CompoundRtcpPacket;
             self.last_transmitted = now;
-            let random_sample = self.random.next_u32();
-            self.next_scheduled = now.saturating_add(self.interval(membership, random_sample));
+            let next = self.draw_interval(membership);
+            self.next_scheduled = now.saturating_add(next);
         } else {
             self.next_scheduled = self.last_transmitted.saturating_add(interval);
         }
+        self.members_at_last_schedule = membership.members;
+        interval
+    }
+
+    /// Performs reverse reconsideration at `now`, where `members` is below
+    /// `pmembers` (RFC 3550 §6.3.4, §6.3.5).
+    ///
+    /// The next scheduled transmission time and the last transmission time
+    /// move toward `now`, their distance from it scaled by `members /
+    /// pmembers`, the fraction of a nanosecond dropped; and `members` is
+    /// kept as `pmembers`. Where `members` is not below `pmembers`, nothing
+    /// changes.
+    pub(super) fn perform_reverse_reconsideration(&mut self, now: Duration, members: usize) {
+        let previous = self.members_at_last_schedule;
+        if members >= previous {
+            return;
+        }
+        self.next_scheduled = scaled_from(now, self.next_scheduled, members, previous);
+        self.last_transmitted = scaled_from(now, self.last_transmitted, members, previous);
+        self.members_at_last_schedule = members;
     }
 
     /// Whether a compound RTCP packet is to be transmitted.
@@ -162,17 +212,34 @@ impl Transmission {
         *scaled = packet_size(len, self.lower_layer_headers_len)
             .saturating_add(scaled.saturating_mul(15) / AVERAGE_SCALE);
     }
+}
 
-    /// The calculated interval, randomized with `random_sample`.
-    fn interval(&self, membership: Membership, random_sample: u32) -> Duration {
-        calculated_interval(
-            membership,
-            self.rtcp_bandwidth,
-            self.scaled_average_compound_rtcp_packet_size,
-            self.sent,
-            random_sample,
+/// The time whose distance from `now` is that of `time` times `members /
+/// previous`, on the same side of `now`, the fraction of a nanosecond dropped.
+fn scaled_from(now: Duration, time: Duration, members: usize, previous: usize) -> Duration {
+    let scaled = |distance: Duration| {
+        // Multiplied before it is divided, so that only the last fraction of
+        // a nanosecond is dropped. `previous` is above `members`, so above 0.
+        nanoseconds(
+            distance
+                .as_nanos()
+                .saturating_mul(u128::try_from(members).unwrap_or(u128::MAX))
+                .checked_div(u128::try_from(previous).unwrap_or(u128::MAX))
+                .unwrap_or_default(),
         )
+    };
+    if time >= now {
+        now.saturating_add(scaled(time.saturating_sub(now)))
+    } else {
+        now.saturating_sub(scaled(now.saturating_sub(time)))
     }
+}
+
+/// The duration of `nanoseconds`, saturating where it does not fit.
+fn nanoseconds(nanoseconds: u128) -> Duration {
+    let seconds = u64::try_from(nanoseconds / NANOSECONDS_PER_SECOND).unwrap_or(u64::MAX);
+    let subsecond = u32::try_from(nanoseconds % NANOSECONDS_PER_SECOND).unwrap_or_default();
+    Duration::new(seconds, subsecond)
 }
 
 /// The size of a compound RTCP packet of `len` octets under lower-layer
@@ -192,11 +259,36 @@ fn calculated_interval(
     sent: Sent,
     random: u32,
 ) -> Duration {
+    let deterministic = deterministic_interval(
+        membership,
+        rtcp_bandwidth,
+        scaled_average_compound_rtcp_packet_size,
+        sent,
+    );
+    // Capped at 2^64 nanoseconds, the deterministic interval times the
+    // randomization (below 2^33) and the denominator of the compensation
+    // (below 2^17) stays below 2^128.
+    let deterministic = deterministic.min(u128::from(u64::MAX));
+    let interval = deterministic
+        .saturating_mul(u128::from(random).saturating_add(RANDOMIZATION_OFFSET))
+        .saturating_mul(COMPENSATION_DENOMINATOR)
+        / RANDOMIZATION_TIMES_COMPENSATION;
+    nanoseconds(interval)
+}
+
+/// The deterministic calculated interval Td of RFC 3550 §6.3.1, in
+/// nanoseconds, with the fraction of a nanosecond dropped.
+fn deterministic_interval(
+    membership: Membership,
+    rtcp_bandwidth: Option<RtcpBandwidth>,
+    scaled_average_compound_rtcp_packet_size: u64,
+    sent: Sent,
+) -> u128 {
     let minimum = match sent {
         Sent::NotYet => INITIAL_MINIMUM_INTERVAL,
         Sent::AtLeastOnce => MINIMUM_INTERVAL,
     };
-    let deterministic = match rtcp_bandwidth {
+    match rtcp_bandwidth {
         None => minimum,
         Some(rtcp_bandwidth) => {
             let Membership { members, senders } = membership;
@@ -228,16 +320,7 @@ fn calculated_interval(
                 .unwrap_or_default();
             minimum.max(n_times_c)
         }
-    };
-    // Capped at 2^64 nanoseconds, the deterministic interval times the
-    // randomization (below 2^33) and the denominator of the compensation
-    // (below 2^17) stays below 2^128.
-    let deterministic = deterministic.min(u128::from(u64::MAX));
-    let interval = deterministic
-        .saturating_mul(u128::from(random).saturating_add(RANDOMIZATION_OFFSET))
-        .saturating_mul(COMPENSATION_DENOMINATOR)
-        / RANDOMIZATION_TIMES_COMPENSATION;
-    Duration::from_nanos(u64::try_from(interval).unwrap_or(u64::MAX))
+    }
 }
 
 #[cfg(test)]
@@ -402,5 +485,135 @@ mod tests {
         transmission.transmitted(40);
         averages.push(transmission.scaled_average_compound_rtcp_packet_size);
         assert_eq!(averages, [1088, 1128, 1125]);
+    }
+
+    /// The state before a BYE of a member that is not a sender, at the
+    /// current time `tc`, and the members after it, pmembers, the next
+    /// scheduled transmission time `tn` and the last transmission time `tp`
+    /// that `OnReceive` of the code of RFC 3550 Appendix A.7 left; see
+    /// tests/fixtures/rfc3550-appendix-a/README.md. The times before are in
+    /// nanoseconds, and those the code left in picoseconds, rounded.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct A7Goodbye {
+        /// The members, the one that leaves counted.
+        members: usize,
+        /// `pmembers`.
+        members_at_last_schedule: usize,
+        current_time: u64,
+        next_scheduled: u64,
+        last_transmitted: u64,
+        expected_members_at_last_schedule: usize,
+        expected_next_scheduled: u128,
+        expected_last_transmitted: u128,
+    }
+
+    const A7_GOODBYES: [A7Goodbye; 6] = [
+        A7Goodbye::new(
+            [3, 3],
+            [10_000_000_000, 13_000_000_000, 7_000_000_000],
+            2,
+            [12_000_000_000_000, 8_000_000_000_000],
+        ),
+        A7Goodbye::new(
+            [5, 7],
+            [10_000_000_001, 12_345_678_901, 4_444_444_443],
+            4,
+            [11_340_387_943_857, 6_825_396_825_000],
+        ),
+        A7Goodbye::new(
+            [2, 2],
+            [1_000_000_000, 1_000_000_000, 0],
+            1,
+            [1_000_000_000_000, 500_000_000_000],
+        ),
+        A7Goodbye::new(
+            [4, 3],
+            [10_000_000_000, 13_000_000_000, 7_000_000_000],
+            3,
+            [13_000_000_000_000, 7_000_000_000_000],
+        ),
+        A7Goodbye::new(
+            [3, 3],
+            [20_000_000_000, 19_000_000_000, 15_000_000_000],
+            2,
+            [19_333_333_333_333, 16_666_666_666_667],
+        ),
+        A7Goodbye::new(
+            [100, 150],
+            [1_000_000_000_000, 1_500_000_000_007, 900_000_000_003],
+            99,
+            [1_330_000_000_004_620, 934_000_000_001_980],
+        ),
+    ];
+
+    impl A7Goodbye {
+        const fn new(
+            [members, members_at_last_schedule]: [usize; 2],
+            [current_time, next_scheduled, last_transmitted]: [u64; 3],
+            expected_members_at_last_schedule: usize,
+            [expected_next_scheduled, expected_last_transmitted]: [u128; 2],
+        ) -> Self {
+            Self {
+                members,
+                members_at_last_schedule,
+                current_time,
+                next_scheduled,
+                last_transmitted,
+                expected_members_at_last_schedule,
+                expected_next_scheduled,
+                expected_last_transmitted,
+            }
+        }
+
+        /// Whether the session, from the same state, with the member gone,
+        /// leaves the same pmembers, and times that the code computed in
+        /// `double` with only a fraction of a nanosecond dropped toward the
+        /// current time: on the same side of it, or at it; at most as far from
+        /// it, and less than a nanosecond nearer; the rounding of the code to
+        /// a picosecond adds one each way.
+        fn matches(&self) -> bool {
+            let mut transmission = Transmission::join(
+                Duration::ZERO,
+                Xoshiro256PlusPlus::from_seed([1; 32]),
+                None,
+                LowerLayerHeadersLen::UDP_IPV4,
+                40,
+            );
+            transmission.next_scheduled = Duration::from_nanos(self.next_scheduled);
+            transmission.last_transmitted = Duration::from_nanos(self.last_transmitted);
+            transmission.members_at_last_schedule = self.members_at_last_schedule;
+            let current_time = Duration::from_nanos(self.current_time);
+            transmission.perform_reverse_reconsideration(
+                current_time,
+                self.members.checked_sub(1).unwrap(),
+            );
+            let picoseconds =
+                |nanoseconds: u128| i128::try_from(nanoseconds.checked_mul(1000).unwrap()).unwrap();
+            let current_time = picoseconds(current_time.as_nanos());
+            let offset = |picoseconds: i128| picoseconds.checked_sub(current_time).unwrap();
+            let drops_a_fraction = |time: Duration, expected: u128| {
+                let found = offset(picoseconds(time.as_nanos()));
+                let expected = offset(i128::try_from(expected).unwrap());
+                (found == 0 || found.signum() == expected.signum())
+                    && found.unsigned_abs() <= expected.unsigned_abs().checked_add(1).unwrap()
+                    && expected.unsigned_abs() < found.unsigned_abs().checked_add(1001).unwrap()
+            };
+            transmission.members_at_last_schedule == self.expected_members_at_last_schedule
+                && drops_a_fraction(transmission.next_scheduled, self.expected_next_scheduled)
+                && drops_a_fraction(
+                    transmission.last_transmitted,
+                    self.expected_last_transmitted,
+                )
+        }
+    }
+
+    #[test]
+    fn reverse_reconsideration_moves_the_times_as_the_code_of_appendix_a7_less_the_fractions_dropped()
+     {
+        let not_matching: Vec<_> = A7_GOODBYES
+            .iter()
+            .filter(|goodbye| !goodbye.matches())
+            .collect();
+        assert_eq!(not_matching, Vec::<&A7Goodbye>::new());
     }
 }
