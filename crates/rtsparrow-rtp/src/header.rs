@@ -194,11 +194,19 @@ impl CsrcList {
         }
     }
 
+    /// The number of identifiers in the list.
+    pub fn len(&self) -> usize {
+        usize::from(self.count.0)
+    }
+
+    /// Whether the list holds no identifier.
+    pub fn is_empty(&self) -> bool {
+        self.count.0 == 0
+    }
+
     /// The identifiers, in the order of the list.
     pub fn as_slice(&self) -> &[SsrcIdentifier] {
-        self.identifiers
-            .get(..usize::from(self.count.0))
-            .unwrap_or_default()
+        self.identifiers.get(..self.len()).unwrap_or_default()
     }
 }
 
@@ -323,9 +331,12 @@ mod tests {
 
     #[test]
     fn csrc_list_holds_up_to_15_identifiers_in_their_order() {
+        assert_eq!(CsrcList::new(), CsrcList::try_from(identifiers(0)).unwrap());
         for count in [0, 2, 15] {
             let list = CsrcList::try_from(identifiers(count)).unwrap();
             assert_eq!(list.as_slice(), identifiers(count));
+            assert_eq!(list.len(), usize::from(count));
+            assert_eq!(list.is_empty(), count == 0);
         }
         assert_eq!(
             CsrcList::try_from(identifiers(16)),

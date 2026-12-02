@@ -7,11 +7,11 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+mod header;
 mod ntp_timestamp;
-mod rtp_header;
 
-pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
-pub use rtp_header::{
+pub use header::{
     CsrcCount, CsrcCountOutOfRange, CsrcList, PayloadType, PayloadTypeOutOfRange, RtpHeader,
     RtpTimestamp, SequenceNumber, SsrcIdentifier,
 };
+pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
