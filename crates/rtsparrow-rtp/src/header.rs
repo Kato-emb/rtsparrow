@@ -83,7 +83,7 @@ impl PayloadTypeOutOfRange {
 
 impl fmt::Display for PayloadTypeOutOfRange {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "payload type {} is out of range", self.0)
+        write!(formatter, "out-of-range payload type {}", self.0)
     }
 }
 
@@ -173,7 +173,7 @@ pub struct CsrcList {
     // Why not a hand-written `PartialEq` and `Hash` over `as_slice`: the
     // elements after `len` stay zero, so the derived ones compare the list.
     identifiers: [SsrcIdentifier; MAX_CSRC_COUNT],
-    len: u8,
+    len: usize,
 }
 
 impl CsrcList {
@@ -191,7 +191,7 @@ impl CsrcList {
     #[doc(alias = "CC")]
     #[doc(alias = "CSRC count")]
     pub fn len(&self) -> usize {
-        usize::from(self.len)
+        self.len
     }
 
     /// Whether the list holds no identifier.
@@ -231,15 +231,12 @@ impl TryFrom<&[SsrcIdentifier]> for CsrcList {
     /// The list of `identifiers`, in their order, or an error if there are more
     /// than 15.
     fn try_from(identifiers: &[SsrcIdentifier]) -> Result<Self, Self::Error> {
-        let len = u8::try_from(identifiers.len())
-            .ok()
-            .filter(|len| usize::from(*len) <= MAX_CSRC_COUNT)
-            .ok_or(CsrcCountOutOfRange(identifiers.len()))?;
         let mut list = Self::new();
-        for (element, identifier) in list.identifiers.iter_mut().zip(identifiers) {
-            *element = *identifier;
-        }
-        list.len = len;
+        list.identifiers
+            .get_mut(..identifiers.len())
+            .ok_or(CsrcCountOutOfRange(identifiers.len()))?
+            .copy_from_slice(identifiers);
+        list.len = identifiers.len();
         Ok(list)
     }
 }
@@ -264,7 +261,7 @@ impl CsrcCountOutOfRange {
 
 impl fmt::Display for CsrcCountOutOfRange {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "CSRC count {} is out of range", self.0)
+        write!(formatter, "out-of-range CSRC count {}", self.0)
     }
 }
 
@@ -341,11 +338,11 @@ mod tests {
     fn errors_name_the_field_and_the_value() {
         assert_eq!(
             PayloadTypeOutOfRange(128).to_string(),
-            "payload type 128 is out of range"
+            "out-of-range payload type 128"
         );
         assert_eq!(
             CsrcCountOutOfRange(16).to_string(),
-            "CSRC count 16 is out of range"
+            "out-of-range CSRC count 16"
         );
     }
 }
