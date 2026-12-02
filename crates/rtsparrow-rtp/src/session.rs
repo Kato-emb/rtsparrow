@@ -4,37 +4,36 @@
 //! reception statistics and their sender reports; and the receiver reports it
 //! sends at the RTCP transmission interval.
 
+mod compound_packet;
 mod config;
 mod random;
-mod sequence_numbers;
+mod source;
 mod transmission;
 
 use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use crate::packet::{self, Packet, PayloadType, Ssrc, Timestamp};
+use crate::packet::{self, Packet, PayloadType, Ssrc};
 use crate::rtcp;
+pub use compound_packet::BufferTooSmall;
+use compound_packet::{
+    compound_bye_packet, compound_len, compound_rtcp_packet, encode_compound,
+    report_blocks_that_fit,
+};
 use config::PAYLOAD_TYPES;
 pub use config::{
     ClockRate, ClockRateZero, Cname, CnameTooLong, Config, LowerLayerHeadersLen, RtcpBandwidth,
     RtcpBandwidthZero,
 };
 use random::Xoshiro256PlusPlus;
-use sequence_numbers::{Outcome, SequenceNumbers};
+use source::{Arrival, CnameReceipt, Outcome, Participation, SequenceNumbers, Timeout};
+pub use source::{ExtendedSequenceNumber, LastSenderReport, Source};
 use transmission::{ByeSchedule, Membership, TransmissionTimer, packet_size};
 
-/// The report blocks one receiver report holds at most: what its 5-bit
-/// reception report count gives.
-const MAX_REPORT_BLOCKS: usize = 31;
-/// Units of the delay since last SR in a second.
-const DELAY_UNITS_PER_SECOND: u128 = 65_536;
-/// Nanoseconds in a second.
-const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 /// The timeout multiplier M of RFC 3550 §6.3.5: a member times out after M
 /// deterministic calculated intervals unheard.
 const TIMEOUT_MULTIPLIER: u32 = 5;
@@ -806,147 +805,6 @@ pub enum Event {
     },
 }
 
-/// The RTCP packets of a compound RTCP packet from `ssrc`, described by
-/// `cname`, that holds `report_blocks`: receiver reports of 31 blocks at most,
-/// one with none where there are none, and a source description.
-fn compound_rtcp_packet<'a>(
-    ssrc: Ssrc,
-    cname: &'a Cname,
-    report_blocks: &[rtcp::ReceptionReportBlock],
-) -> Vec<rtcp::Packet<'a>> {
-    let receiver_report = |report_blocks: &[rtcp::ReceptionReportBlock]| {
-        rtcp::Packet::ReceiverReport(rtcp::ReceiverReport {
-            ssrc,
-            report_blocks: report_blocks.to_vec(),
-            profile_specific_extensions: &[],
-        })
-    };
-    let mut packets: Vec<rtcp::Packet<'_>> = if report_blocks.is_empty() {
-        vec![receiver_report(&[])]
-    } else {
-        report_blocks
-            .chunks(MAX_REPORT_BLOCKS)
-            .map(receiver_report)
-            .collect()
-    };
-    packets.push(rtcp::Packet::SourceDescription(rtcp::SourceDescription {
-        chunks: vec![rtcp::Chunk {
-            ssrc,
-            items: vec![rtcp::Item {
-                item_type: rtcp::ItemType::CNAME,
-                text: rtcp::Text::from(cname.as_str()),
-            }],
-        }],
-    }));
-    packets
-}
-
-/// The RTCP packets of the compound BYE packet of `ssrc`, described by
-/// `cname`, with `reason_for_leaving`: an empty receiver report, a source
-/// description, and a goodbye of `ssrc` last.
-fn compound_bye_packet<'a>(
-    ssrc: Ssrc,
-    cname: &'a Cname,
-    reason_for_leaving: Option<&'a ReasonForLeaving>,
-) -> Vec<rtcp::Packet<'a>> {
-    let mut packets = compound_rtcp_packet(ssrc, cname, &[]);
-    packets.push(rtcp::Packet::Goodbye(rtcp::Goodbye {
-        sources: vec![ssrc],
-        reason_for_leaving: reason_for_leaving.map(|reason| rtcp::Text::from(reason.as_str())),
-    }));
-    packets
-}
-
-/// Writes `packets` one after another to the start of `dst`, and returns the
-/// octets written; [`BufferTooSmall`], with nothing written, where `dst` is
-/// shorter than them.
-fn encode_compound(packets: &[rtcp::Packet<'_>], dst: &mut [u8]) -> Result<usize, BufferTooSmall> {
-    let len = compound_len(packets);
-    if dst.len() < len {
-        return Err(BufferTooSmall {
-            required: len,
-            available: dst.len(),
-        });
-    }
-    let mut rest = dst;
-    for packet in packets {
-        // Every value the packets carry was checked before: the CNAME by
-        // `Cname`, the reason for leaving by `ReasonForLeaving`, at most 31
-        // report blocks to a receiver report, each cumulative number of
-        // packets lost clamped to 24 bits; and `dst` holds the length of them
-        // all. So no encoding fails.
-        let written = packet.encode(rest).unwrap_or_default();
-        rest = rest.get_mut(written..).unwrap_or_default();
-    }
-    Ok(len)
-}
-
-/// The report blocks of `candidates`, in the order of their SSRC, to write
-/// where `fit` of them fit: all, where all do; otherwise as many as fit, in
-/// the order of their SSRC from the source after `after`, or from the lowest
-/// without one, and back to the lowest after the highest.
-fn report_blocks_that_fit(
-    mut candidates: Vec<rtcp::ReceptionReportBlock>,
-    fit: usize,
-    after: Option<Ssrc>,
-) -> Vec<rtcp::ReceptionReportBlock> {
-    if fit >= candidates.len() {
-        return candidates;
-    }
-    let start = after.map_or(0, |after| {
-        candidates.partition_point(|block| block.ssrc.get() <= after.get())
-    });
-    // `partition_point` gives at most the length, so `rotate_left` does not
-    // panic.
-    candidates.rotate_left(start);
-    candidates.truncate(fit);
-    candidates
-}
-
-/// The octets `packets` take, encoded one after another.
-fn compound_len(packets: &[rtcp::Packet<'_>]) -> usize {
-    packets
-        .iter()
-        .fold(0, |len, packet| len.saturating_add(packet.encoded_len()))
-}
-
-/// The buffer passed to [`Session::poll_transmit`] is shorter than the
-/// shortest compound RTCP packet it can write.
-///
-/// That packet is an empty receiver report and the source description; and a
-/// goodbye after them, while the session leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct BufferTooSmall {
-    required: usize,
-    available: usize,
-}
-
-impl BufferTooSmall {
-    /// The octets an empty receiver report and the source description take;
-    /// with the goodbye, while the session leaves.
-    pub fn required(&self) -> usize {
-        self.required
-    }
-
-    /// The octets of the buffer passed.
-    pub fn available(&self) -> usize {
-        self.available
-    }
-}
-
-impl fmt::Display for BufferTooSmall {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "buffer of {} octets is shorter than the shortest compound RTCP packet to write of {} octets",
-            self.available, self.required
-        )
-    }
-}
-
-impl core::error::Error for BufferTooSmall {}
-
 /// Why a participant leaves the session, in text, to give in its BYE packet.
 ///
 /// reason for leaving, RFC 3550 §6.6
@@ -1019,240 +877,6 @@ impl<'a> Received<'a> {
     /// counted.
     pub fn extended_sequence_number(&self) -> ExtendedSequenceNumber {
         self.extended_sequence_number
-    }
-}
-
-/// The sequence number of a packet with the cycles of the 16-bit sequence
-/// number counted, which orders the packets of one source.
-///
-/// Only comparisons and differences of the value mean anything. Its lower 16
-/// bits are the sequence number. A packet that comes late across a wrap of
-/// the sequence number counts in the cycle before. When a new packet sequence
-/// starts, the value moves into the next cycle.
-///
-/// So its bits above the lower 16 are not the count of sequence number cycles
-/// of the extended highest sequence number received of a reception report
-/// (RFC 3550 §6.4.1), which [`Source`] reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ExtendedSequenceNumber(u64);
-
-impl ExtendedSequenceNumber {
-    /// The value.
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl From<u64> for ExtendedSequenceNumber {
-    fn from(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-/// What a session knows of one source: whether it is valid, its reception
-/// statistics, and its last sender report.
-///
-/// synchronization source, RFC 3550 §3
-///
-/// The reception statistics count the RTP packets accepted from the packet
-/// that made the sequence numbers of the source valid on (RFC 3550 Appendix
-/// A.1); before that packet, and for a source no RTP packet has come from,
-/// each reads 0.
-#[derive(Debug, Clone)]
-pub struct Source {
-    /// The sequence numbers of its RTP packets, from the first one received.
-    sequence_numbers: Option<SequenceNumbers>,
-    cname: CnameReceipt,
-    last_sender_report: Option<LastSenderReport>,
-    /// The last time the source was heard: an RTP packet of it accepted, or
-    /// listing it as a CSRC; an RTCP packet with its SSRC; or the entry
-    /// created.
-    last_heard: Duration,
-    participation: Participation,
-}
-
-impl Source {
-    /// Whether the source is valid: its RTP packets have been in sequence,
-    /// or a source description has carried a CNAME for it (RFC 3550 §6.2.1).
-    pub fn is_valid(&self) -> bool {
-        self.cname == CnameReceipt::Received
-            || self
-                .sequence_numbers
-                .as_ref()
-                .is_some_and(SequenceNumbers::is_valid)
-    }
-
-    /// The packets expected less the packets received, clamped to the 24-bit
-    /// signed range, -8388608 to 8388607: negative where packets were
-    /// duplicated.
-    ///
-    /// The packets expected run from the initial sequence number received,
-    /// that of the packet that made the source valid or that started a new
-    /// packet sequence, to the extended highest sequence number received.
-    /// Packets that arrive late are not lost.
-    ///
-    /// cumulative number of packets lost, RFC 3550 §6.4.1
-    pub fn cumulative_number_of_packets_lost(&self) -> i32 {
-        self.sequence_numbers
-            .as_ref()
-            .map_or(0, SequenceNumbers::cumulative_number_of_packets_lost)
-    }
-
-    /// The highest sequence number received, in its lower 16 bits, with the
-    /// count of the sequence number cycles since the initial sequence number
-    /// received in its upper 16 bits.
-    ///
-    /// extended highest sequence number received, RFC 3550 §6.4.1
-    pub fn extended_highest_sequence_number_received(&self) -> u32 {
-        self.sequence_numbers.as_ref().map_or(
-            0,
-            SequenceNumbers::extended_highest_sequence_number_received,
-        )
-    }
-
-    /// The estimate of how much the interarrival time of the RTP packets
-    /// varies, in RTP timestamp units.
-    ///
-    /// interarrival jitter, RFC 3550 §6.4.1
-    pub fn interarrival_jitter(&self) -> u32 {
-        self.sequence_numbers
-            .as_ref()
-            .map_or(0, SequenceNumbers::interarrival_jitter)
-    }
-
-    /// The last sender report received from the source, if any.
-    pub fn last_sender_report(&self) -> Option<LastSenderReport> {
-        self.last_sender_report
-    }
-
-    /// Whether a BYE has been received for the source.
-    ///
-    /// The source is then no longer counted among the members and the
-    /// senders, whatever packets of it follow. Until the session starts to
-    /// leave ([`Session::leave`]), its entry is removed once it has not been
-    /// heard for the time a member times out after; from then on, no source
-    /// times out.
-    pub fn has_received_bye(&self) -> bool {
-        self.participation == Participation::ByeReceived
-    }
-
-    /// The reception report block of the source `ssrc` in a report sent at
-    /// `now`; `None` where no RTP packet has been counted since the last
-    /// report.
-    fn reception_report_block(
-        &self,
-        ssrc: Ssrc,
-        now: Duration,
-    ) -> Option<rtcp::ReceptionReportBlock> {
-        let sequence_numbers = self.sequence_numbers.as_ref()?;
-        if !sequence_numbers.has_received_since_last_report() {
-            return None;
-        }
-        let (last_sr_timestamp, delay_since_last_sr) =
-            self.last_sender_report.map_or((0, 0), |report| {
-                let [_, _, first, second, third, fourth, _, _] =
-                    report.ntp_timestamp.get().to_be_bytes();
-                let delay = now.saturating_sub(report.received);
-                // §6.4.1: units of 1/65536 seconds, the fraction dropped.
-                let delay_since_last_sr = u32::try_from(
-                    delay.as_nanos().saturating_mul(DELAY_UNITS_PER_SECOND)
-                        / NANOSECONDS_PER_SECOND,
-                )
-                .unwrap_or(u32::MAX);
-                (
-                    u32::from_be_bytes([first, second, third, fourth]),
-                    delay_since_last_sr,
-                )
-            });
-        Some(rtcp::ReceptionReportBlock {
-            ssrc,
-            fraction_lost: sequence_numbers.fraction_lost(),
-            cumulative_number_of_packets_lost: self.cumulative_number_of_packets_lost(),
-            extended_highest_sequence_number_received: self
-                .extended_highest_sequence_number_received(),
-            interarrival_jitter: self.interarrival_jitter(),
-            last_sr_timestamp,
-            delay_since_last_sr,
-        })
-    }
-
-    /// Takes a reception report sent. A source no RTP packet has been
-    /// counted from since the last report does not change.
-    fn reported(&mut self) {
-        if let Some(sequence_numbers) = &mut self.sequence_numbers {
-            sequence_numbers.reported();
-        }
-    }
-
-    /// How the source has timed out by an expiry of the transmission timer,
-    /// where it was to be heard after `heard_since` as a member, and to send
-    /// an RTP packet after `sent_since` as a sender (RFC 3550 §6.3.5).
-    fn timeout(&self, heard_since: Duration, sent_since: Duration) -> Timeout {
-        match self.participation {
-            _ if self.last_heard < heard_since => Timeout::Member,
-            Participation::Sender {
-                last_rtp_packet_received,
-            } if last_rtp_packet_received < sent_since => Timeout::Sender,
-            Participation::Sender { .. }
-            | Participation::NotSender
-            | Participation::ByeReceived => Timeout::Neither,
-        }
-    }
-
-    /// A source no packet has come from yet, its entry created at `now`.
-    fn new(now: Duration) -> Self {
-        Self {
-            sequence_numbers: None,
-            cname: CnameReceipt::NotReceived,
-            last_sender_report: None,
-            last_heard: now,
-            participation: Participation::NotSender,
-        }
-    }
-}
-
-/// Where a source stands in the session: in the sender table, out of it, or
-/// marked as having received a BYE (RFC 3550 §6.2.1, §6.3.3, §6.3.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Participation {
-    /// In the sender table, with the time its last RTP packet was accepted.
-    Sender { last_rtp_packet_received: Duration },
-    /// Not in the sender table.
-    NotSender,
-    /// Marked as having received a BYE; counted neither as a member nor as a
-    /// sender.
-    ByeReceived,
-}
-
-/// What a session keeps of the last sender report of a source: the times it
-/// carries, and when it was received.
-///
-/// The NTP timestamp and RTP timestamp of a sender report are the same
-/// instant, in wallclock time and in the clock of the RTP timestamps of the
-/// source (RFC 3550 §6.4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LastSenderReport {
-    ntp_timestamp: rtcp::NtpTimestamp,
-    rtp_timestamp: Timestamp,
-    received: Duration,
-}
-
-impl LastSenderReport {
-    /// The wallclock time when the report was sent.
-    pub fn ntp_timestamp(&self) -> rtcp::NtpTimestamp {
-        self.ntp_timestamp
-    }
-
-    /// The same time as the NTP timestamp, in the clock of the RTP timestamps
-    /// of the source.
-    pub fn rtp_timestamp(&self) -> Timestamp {
-        self.rtp_timestamp
-    }
-
-    /// The time the report arrived, as passed to
-    /// [`Session::handle_compound_rtcp_packet`].
-    pub fn received(&self) -> Duration {
-        self.received
     }
 }
 
@@ -1339,25 +963,6 @@ impl core::error::Error for Rejected {
     }
 }
 
-/// How a source has timed out by an expiry of the transmission timer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Timeout {
-    /// Unheard for the time a member times out after.
-    Member,
-    /// Heard, but in the sender table with no RTP packet for the time a
-    /// sender times out after.
-    Sender,
-    /// Neither.
-    Neither,
-}
-
-/// Whether a source description has carried a CNAME for a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CnameReceipt {
-    NotReceived,
-    Received,
-}
-
 /// Whether a BYE packet of a compound packet has listed a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ByeReceipt {
@@ -1438,20 +1043,14 @@ impl Learned {
     };
 }
 
-/// What the session takes of an RTP packet for the interarrival jitter: the
-/// time it arrived, its RTP timestamp, and the clock rate of its payload type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Arrival {
-    now: Duration,
-    timestamp: Timestamp,
-    clock_rate: ClockRate,
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::string::{String, ToString};
+    use alloc::vec;
 
-    use super::sequence_numbers::tests::extended;
+    use crate::packet::Timestamp;
+
+    use super::source::extended;
     use super::*;
 
     pub(super) const SSRC: u32 = 0x1234_5678;
@@ -1511,7 +1110,7 @@ mod tests {
     pub(super) fn received(bytes: &[u8], extended_sequence_number: u64) -> Received<'_> {
         Received {
             packet: Packet::decode(bytes).unwrap(),
-            extended_sequence_number: ExtendedSequenceNumber(extended_sequence_number),
+            extended_sequence_number: ExtendedSequenceNumber::from(extended_sequence_number),
         }
     }
 

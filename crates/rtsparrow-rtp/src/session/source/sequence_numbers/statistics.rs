@@ -3,8 +3,10 @@
 
 use core::time::Duration;
 
-use super::super::{Arrival, ClockRate, ExtendedSequenceNumber};
+use super::super::Arrival;
+use super::ExtendedSequenceNumber;
 use crate::rtcp::CUMULATIVE_NUMBER_OF_PACKETS_LOST;
+use crate::session::ClockRate;
 
 /// The bits of an extended sequence number above the sequence number.
 const CYCLES_MASK: u64 = !0xffff;
@@ -534,7 +536,7 @@ mod tests {
         // tests/fixtures/rfc3550-appendix-a/README.md.
         let series: [(&[u8], &[usize], &[A3Report]); 4] = [
             (
-                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
+                include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
                 &[2, 4, 6, 6],
                 &[
                     A3Report::new(0, 2, 2),
@@ -544,7 +546,9 @@ mod tests {
                 ],
             ),
             (
-                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"),
+                include_bytes!(
+                    "../../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"
+                ),
                 &[2, 4, 5],
                 &[
                     A3Report::new(0, 2, 2),
@@ -553,7 +557,9 @@ mod tests {
                 ],
             ),
             (
-                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"),
+                include_bytes!(
+                    "../../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"
+                ),
                 &[2, 4, 6],
                 &[
                     A3Report::new(0, 2, 2),
@@ -562,7 +568,7 @@ mod tests {
                 ],
             ),
             (
-                include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
+                include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
                 &[2, 5],
                 &[A3Report::new(0, 2, 2), A3Report::new(64, 4, 3)],
             ),
@@ -587,7 +593,7 @@ mod tests {
         // tests/fixtures/rfc3550-appendix-a/README.md.
         let reports = [A3Report::new(0, 2, 2), A3Report::new(109, 7, 4)];
         let packets = packets(include_bytes!(
-            "../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"
+            "../../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"
         ));
         let mut session = Session::join(Duration::ZERO, config());
         let mut fractions = vec![];
@@ -618,7 +624,7 @@ mod tests {
     #[test]
     fn packets_missing_are_counted_lost() {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
+            include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"),
             &LOST,
         );
     }
@@ -626,7 +632,7 @@ mod tests {
     #[test]
     fn duplicate_packets_make_the_number_lost_negative() {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"),
+            include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/duplicated.bin"),
             &DUPLICATED,
         );
     }
@@ -634,12 +640,12 @@ mod tests {
     #[test]
     fn a_packet_that_arrives_late_is_not_lost_and_updates_the_jitter_in_order_of_arrival() {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/reordered.bin"),
+            include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/reordered.bin"),
             &REORDERED,
         );
         assert_reads_as_appendix_a(
             include_bytes!(
-                "../../../tests/fixtures/rfc3550-appendix-a/packets/late_before_initial.bin"
+                "../../../../tests/fixtures/rfc3550-appendix-a/packets/late_before_initial.bin"
             ),
             &LATE_BEFORE_INITIAL,
         );
@@ -649,7 +655,7 @@ mod tests {
     fn a_wrap_of_the_sequence_number_counts_a_cycle_of_the_extended_highest_sequence_number_received()
      {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
+            include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/wrapped.bin"),
             &WRAPPED,
         );
     }
@@ -657,7 +663,9 @@ mod tests {
     #[test]
     fn packets_before_the_source_is_valid_are_not_counted() {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/before_valid.bin"),
+            include_bytes!(
+                "../../../../tests/fixtures/rfc3550-appendix-a/packets/before_valid.bin"
+            ),
             &BEFORE_VALID,
         );
     }
@@ -665,12 +673,12 @@ mod tests {
     #[test]
     fn a_new_packet_sequence_starts_the_packet_loss_statistics_over_and_keeps_the_jitter() {
         assert_reads_as_appendix_a(
-            include_bytes!("../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"),
+            include_bytes!("../../../../tests/fixtures/rfc3550-appendix-a/packets/restarted.bin"),
             &RESTARTED,
         );
         assert_reads_as_appendix_a(
             include_bytes!(
-                "../../../tests/fixtures/rfc3550-appendix-a/packets/restarted_after_a_packet_in_range.bin"
+                "../../../../tests/fixtures/rfc3550-appendix-a/packets/restarted_after_a_packet_in_range.bin"
             ),
             &RESTARTED_AFTER_A_PACKET_IN_RANGE,
         );
@@ -680,7 +688,7 @@ mod tests {
     fn the_jitter_rises_with_the_variation_of_the_transit_time_and_falls_when_it_is_steady() {
         assert_reads_as_appendix_a(
             include_bytes!(
-                "../../../tests/fixtures/rfc3550-appendix-a/packets/jitter_rising_then_falling.bin"
+                "../../../../tests/fixtures/rfc3550-appendix-a/packets/jitter_rising_then_falling.bin"
             ),
             &JITTER_RISING_THEN_FALLING,
         );
@@ -692,7 +700,7 @@ mod tests {
         // the series and the output of the code are in
         // tests/fixtures/rfc3550-appendix-a/README.md.
         let packets = packets(include_bytes!(
-            "../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_positive.bin"
+            "../../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_positive.bin"
         ));
         let readings = readings(packets.iter().map(|&bytes| (bytes, 0)));
         let last_three = [
@@ -712,7 +720,7 @@ mod tests {
         // source valid: the series and the output of the code are in
         // tests/fixtures/rfc3550-appendix-a/README.md.
         let [first, duplicated]: [&[u8]; 2] = packets(include_bytes!(
-            "../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_negative.bin"
+            "../../../../tests/fixtures/rfc3550-appendix-a/packets/clamped_negative.bin"
         ))
         .try_into()
         .unwrap();
@@ -753,7 +761,7 @@ mod tests {
         // The packets are those aiortc wrote; see
         // tests/fixtures/rfc3550-appendix-a/README.md.
         let packets = packets(include_bytes!(
-            "../../../tests/fixtures/rfc3550-appendix-a/packets/clock_rate_change.bin"
+            "../../../../tests/fixtures/rfc3550-appendix-a/packets/clock_rate_change.bin"
         ));
         let mut session = Session::join(Duration::ZERO, config());
         let jitter: Vec<u32> = packets

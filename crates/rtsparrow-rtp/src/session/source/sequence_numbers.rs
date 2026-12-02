@@ -4,7 +4,7 @@
 
 mod statistics;
 
-use super::{Arrival, ExtendedSequenceNumber};
+use super::Arrival;
 use statistics::Statistics;
 
 /// Packets in sequence that make a new source valid: `MIN_SEQUENTIAL` of
@@ -31,7 +31,7 @@ const NOT_VALID_AFTER_ONE_IN_SEQUENCE: State = State::NotValid {
 
 /// The sequence numbers of the RTP packets of one source.
 #[derive(Debug, Clone)]
-pub(super) struct SequenceNumbers {
+pub(in crate::session) struct SequenceNumbers {
     /// The cycles of the sequence number counted so far, shifted left by 16
     /// bits, from [`FIRST_CYCLES`].
     cycles: u64,
@@ -79,7 +79,7 @@ enum Observation {
 
 /// What a source made of a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(in crate::session) enum Outcome {
     Accepted(ExtendedSequenceNumber),
     InvalidSequenceNumber,
 }
@@ -87,7 +87,7 @@ pub(super) enum Outcome {
 impl SequenceNumbers {
     /// The sequence numbers of a source whose first packet carries
     /// `sequence_number`, and what they made of that packet.
-    pub(super) fn new(sequence_number: u16) -> (Self, Outcome) {
+    pub(in crate::session) fn new(sequence_number: u16) -> (Self, Outcome) {
         let sequence_numbers = Self {
             cycles: FIRST_CYCLES,
             highest_sequence_number: sequence_number,
@@ -99,7 +99,7 @@ impl SequenceNumbers {
 
     /// Takes the sequence number of a later packet, which arrived as
     /// `arrival` tells.
-    pub(super) fn handle(&mut self, sequence_number: u16, arrival: Arrival) -> Outcome {
+    pub(in crate::session) fn handle(&mut self, sequence_number: u16, arrival: Arrival) -> Outcome {
         let next_higher = match self.state {
             State::ValidAfterBadSequenceNumber { next_higher, .. } => Some(next_higher),
             State::NotValid { .. } | State::Valid { .. } => None,
@@ -293,6 +293,33 @@ fn classify(highest: u16, next_higher: Option<u16>, sequence_number: u16) -> Obs
         Observation::NewPacketSequence
     } else {
         Observation::OutOfRange
+    }
+}
+
+/// The sequence number of a packet with the cycles of the 16-bit sequence
+/// number counted, which orders the packets of one source.
+///
+/// Only comparisons and differences of the value mean anything. Its lower 16
+/// bits are the sequence number. A packet that comes late across a wrap of
+/// the sequence number counts in the cycle before. When a new packet sequence
+/// starts, the value moves into the next cycle.
+///
+/// So its bits above the lower 16 are not the count of sequence number cycles
+/// of the extended highest sequence number received of a reception report
+/// (RFC 3550 §6.4.1), which [`Source`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExtendedSequenceNumber(u64);
+
+impl ExtendedSequenceNumber {
+    /// The value.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for ExtendedSequenceNumber {
+    fn from(value: u64) -> Self {
+        Self(value)
     }
 }
 
@@ -594,9 +621,9 @@ pub(super) mod tests {
     fn packets_ffmpeg_sent_read_as_a1_reads_them_in_any_order() {
         // Sent by FFmpeg; see tests/fixtures/ffmpeg/README.md.
         let [first, second, third]: [&[u8]; 3] = [
-            include_bytes!("../../tests/fixtures/ffmpeg/pcmu/0000.bin"),
-            include_bytes!("../../tests/fixtures/ffmpeg/pcmu/0001.bin"),
-            include_bytes!("../../tests/fixtures/ffmpeg/pcmu/0002.bin"),
+            include_bytes!("../../../tests/fixtures/ffmpeg/pcmu/0000.bin"),
+            include_bytes!("../../../tests/fixtures/ffmpeg/pcmu/0001.bin"),
+            include_bytes!("../../../tests/fixtures/ffmpeg/pcmu/0002.bin"),
         ];
         let orders = [
             ([first, second, third], FFMPEG_PCMU_IN_ORDER),
