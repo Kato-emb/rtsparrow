@@ -4,37 +4,29 @@ use core::fmt;
 /// bits of the CSRC count can give.
 const MAX_CSRC_COUNT: usize = 15;
 
-/// The first twelve octets of every RTP packet.
+/// The header at the start of every RTP packet, up to the list of the sources
+/// that contributed to its payload.
 ///
-/// fixed RTP header, RFC 3550 §5.1
+/// RTP header, RFC 3550 §5.1
 ///
 /// It has the standard form that RFC 3550 shows: one marker bit and a 7-bit
-/// payload type, ending with the SSRC field. It does not represent the forms a
-/// profile may define instead (RFC 3550 §5.3): an octet of the marker and the
-/// payload type redefined, or additional fixed fields after the SSRC field.
+/// payload type. It does not represent the forms a profile may define instead
+/// (RFC 3550 §5.3): an octet of the marker and the payload type redefined, or
+/// additional fixed fields after the SSRC field.
 ///
-/// Every combination of field values is a valid fixed header. The version is
-/// not a field: it is always 2. The padding bit, the extension bit and the
-/// CSRC count describe what follows the fixed header in the packet, and the
-/// packet keeps them consistent with what actually follows.
-#[doc(alias = "fixed header")]
+/// Four fields of the header are not stored, so that no value can contradict
+/// another: the version is always 2, the CSRC count follows from the CSRC list
+/// (see [`csrc_count`](Self::csrc_count)), and the padding bit and the
+/// extension bit follow from whether the packet has padding and a header
+/// extension, which lie outside the header. Every combination of the stored
+/// values is a valid RTP header.
+#[doc(alias = "RTP data header")]
 #[expect(
     clippy::exhaustive_structs,
-    reason = "the fixed header gains fields only with a new version of RTP (RFC 3550 §5.3)"
+    reason = "the RTP header gains fields only with a new version of RTP (RFC 3550 §5.3)"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpFixedHeader {
-    /// Whether the packet ends with padding octets that are not part of the
-    /// payload.
-    #[doc(alias = "P")]
-    pub padding: bool,
-    /// Whether exactly one header extension follows the fixed header and the
-    /// CSRC list.
-    #[doc(alias = "X")]
-    pub extension: bool,
-    /// The number of CSRC identifiers that follow the fixed header.
-    #[doc(alias = "CC")]
-    pub csrc_count: CsrcCount,
+pub struct RtpHeader {
     /// The marker; a profile defines what it marks.
     #[doc(alias = "M")]
     pub marker: bool,
@@ -47,6 +39,16 @@ pub struct RtpFixedHeader {
     pub timestamp: RtpTimestamp,
     /// The synchronization source of the packet.
     pub ssrc: SsrcIdentifier,
+    /// The contributing sources of the payload.
+    pub csrc_list: CsrcList,
+}
+
+impl RtpHeader {
+    /// The number of identifiers in the CSRC list.
+    #[doc(alias = "CC")]
+    pub fn csrc_count(&self) -> CsrcCount {
+        self.csrc_list.count
+    }
 }
 
 /// The format of an RTP payload, as a value of 7 bits.
@@ -329,6 +331,21 @@ mod tests {
             CsrcList::try_from(identifiers(16)),
             Err(CsrcCountOutOfRange(16))
         );
+    }
+
+    #[test]
+    fn csrc_count_is_the_number_of_identifiers_in_the_csrc_list() {
+        for count in [0, 2, 15] {
+            let header = RtpHeader {
+                marker: false,
+                payload_type: PayloadType(0),
+                sequence_number: SequenceNumber(0),
+                timestamp: RtpTimestamp(0),
+                ssrc: SsrcIdentifier(0),
+                csrc_list: CsrcList::try_from(identifiers(count)).unwrap(),
+            };
+            assert_eq!(header.csrc_count(), CsrcCount(count));
+        }
     }
 
     #[test]
