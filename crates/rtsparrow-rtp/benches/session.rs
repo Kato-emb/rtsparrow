@@ -6,8 +6,10 @@
 //! counts it in its reception statistics once it is valid.
 //!
 //! The short series are the unit tests' test data: the H.264 packets `FFmpeg`
-//! sent, and those taking turns with its PCMU packets. The long series are
-//! built here, as headers alone: one source, and 16 sources taking turns.
+//! sent, and those taking turns with its PCMU packets; and the packets aiortc
+//! wrote of one source that list two contributing sources, which the session
+//! tracks from the second packet on, when the source is valid. The long series
+//! are built here, as headers alone: one source, and 16 sources taking turns.
 //!
 //! Writing the compound RTCP packet due after the series of one source and of
 //! 16 sources is measured per compound packet; the session has taken the
@@ -32,6 +34,10 @@ const H264: [&[u8]; 9] = [
     include_bytes!("../tests/fixtures/ffmpeg/h264/0007.bin"),
     include_bytes!("../tests/fixtures/ffmpeg/h264/0008.bin"),
 ];
+/// Three packets of one source, each listing two CSRC identifiers, 20 octets
+/// each; see tests/fixtures/session/README.md.
+const CONTRIBUTING_SOURCES: &[u8] =
+    include_bytes!("../tests/fixtures/session/packets/contributing_sources.bin");
 const PCMU: [&[u8]; 3] = [
     include_bytes!("../tests/fixtures/ffmpeg/pcmu/0000.bin"),
     include_bytes!("../tests/fixtures/ffmpeg/pcmu/0001.bin"),
@@ -68,9 +74,11 @@ fn main() {
     let (one_source_long, sixteen_sources_long) = (series_of(1), series_of(16));
     let one_source_long: Vec<&[u8]> = one_source_long.iter().map(Vec::as_slice).collect();
     let sixteen_sources_long: Vec<&[u8]> = sixteen_sources_long.iter().map(Vec::as_slice).collect();
-    let series: [(&str, &[&[u8]]); 4] = [
+    let contributing_sources: Vec<&[u8]> = CONTRIBUTING_SOURCES.chunks_exact(20).collect();
+    let series: [(&str, &[&[u8]]); 5] = [
         ("one_source", &H264),
         ("two_sources", &two_sources),
+        ("contributing_sources", &contributing_sources),
         ("one_source_long", &one_source_long),
         ("sixteen_sources_long", &sixteen_sources_long),
     ];
