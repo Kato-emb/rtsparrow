@@ -107,10 +107,6 @@ impl Session {
         let mut random = Xoshiro256PlusPlus::from_seed(config.seed);
         let ssrc = Ssrc::from(random.next_u32());
         let first_len = compound_len(&compound_rtcp_packet(ssrc, &config.cname, &[]));
-        let membership = Membership {
-            members: 1,
-            senders: 0,
-        };
         Self {
             ssrc,
             transmission: Transmission::join(
@@ -119,7 +115,6 @@ impl Session {
                 config.rtcp_bandwidth,
                 config.lower_layer_headers_len,
                 first_len,
-                membership,
             ),
             cname: config.cname,
             max_sources: config.max_sources,
@@ -351,7 +346,10 @@ impl Session {
     /// [`BufferTooSmall`] where the compound packet does not fit in `dst`.
     /// Nothing is written, and the compound packet stays due, to be written
     /// by a later call with `dst` large enough; its report blocks are those
-    /// of that call.
+    /// of that call. The transmission timer counts from the time the packet
+    /// became due, not from when it is written: a packet written late can be
+    /// followed by the next as soon as [`handle_timeout`](Self::handle_timeout)
+    /// takes a time an interval after that.
     pub fn poll_transmit(
         &mut self,
         now: Duration,
@@ -616,9 +614,16 @@ impl Source {
             self.last_sender_report.map_or((0, 0), |report| {
                 let [_, _, first, second, third, fourth, _, _] =
                     report.ntp_timestamp.get().to_be_bytes();
+                let delay = now.saturating_sub(report.received);
+                // §6.4.1: units of 1/65536 seconds, the fraction dropped.
+                let delay_since_last_sr = u32::try_from(
+                    delay.as_nanos().saturating_mul(DELAY_UNITS_PER_SECOND)
+                        / NANOSECONDS_PER_SECOND,
+                )
+                .unwrap_or(u32::MAX);
                 (
                     u32::from_be_bytes([first, second, third, fourth]),
-                    delay_units(now.saturating_sub(report.received)),
+                    delay_since_last_sr,
                 )
             });
         Some(rtcp::ReceptionReportBlock {
@@ -764,13 +769,6 @@ impl core::error::Error for Rejected {
             | Self::UnknownPayloadType { .. } => None,
         }
     }
-}
-
-/// `delay` in units of 1/65536 seconds, the fraction of a unit dropped;
-/// `u32::MAX` where it does not fit.
-fn delay_units(delay: Duration) -> u32 {
-    u32::try_from(delay.as_nanos().saturating_mul(DELAY_UNITS_PER_SECOND) / NANOSECONDS_PER_SECOND)
-        .unwrap_or(u32::MAX)
 }
 
 /// Whether a source description has carried a CNAME for a source.
@@ -1781,21 +1779,11 @@ mod tests {
             now += Duration::from_millis(20);
             session.handle_rtp_packet(now, bytes).unwrap();
         }
-        let source = Known::of(session.source(Ssrc::from(SSRC)).unwrap());
         assert_eq!(
+            next_compound_rtcp_packet(&mut session),
             (
-                next_compound_rtcp_packet(&mut session),
-                (
-                    source.extended_highest_sequence_number_received,
-                    source.interarrival_jitter
-                )
-            ),
-            (
-                (
-                    nanoseconds(2_571_749_630),
-                    PION_AFTER_A_SENDER_REPORT.to_vec()
-                ),
-                (1008, 1308)
+                nanoseconds(2_571_749_630),
+                PION_AFTER_A_SENDER_REPORT.to_vec()
             )
         );
     }
@@ -1816,9 +1804,12 @@ mod tests {
 
     #[test]
     fn more_than_31_report_blocks_go_into_receiver_reports_of_31_blocks_each() {
-        let packets: Vec<Vec<u8>> = (1..=32)
-            .flat_map(|ssrc| [packet(ssrc, 1000), packet(ssrc, 1001)])
-            .collect();
+        // Sources 1 to 32, each of sequence numbers 1000 and 1001, as aiortc
+        // wrote them; see tests/fixtures/session/README.md.
+        let packets: Vec<&[u8]> =
+            include_bytes!("../tests/fixtures/session/packets/thirty_two_sources.bin")
+                .chunks_exact(12)
+                .collect();
         let mut session = Session::join(Duration::ZERO, config());
         handle_all(&mut session, &packets);
         let (_, written) = next_compound_rtcp_packet(&mut session);
@@ -1887,9 +1878,16 @@ mod tests {
 
     #[test]
     fn at_most_one_compound_rtcp_packet_waits_to_be_written() {
+        // The timer is passed the times it gives, without writing, until it
+        // finds a compound packet due a second time: the last transmission
+        // time moves on only then.
         let mut session = Session::join(Duration::ZERO, config());
-        due(&mut session);
-        let now = due(&mut session);
+        let first = due(&mut session);
+        let mut now = first;
+        while session.transmission.last_transmitted() == first {
+            now = session.poll_timeout().unwrap();
+            session.handle_timeout(now);
+        }
         let mut buffer = [0; 1500];
         assert_eq!(
             [
@@ -1903,17 +1901,22 @@ mod tests {
     #[test]
     fn the_members_are_the_session_and_its_valid_sources_and_the_senders_those_rtp_packets_came_from()
      {
+        // Source 1 of sequence numbers 1000 and 1001, and source 2 of payload
+        // type 97, which has no clock rate, as aiortc wrote them; see
+        // tests/fixtures/session/README.md.
+        let [first, second, unknown_payload_type]: [&[u8]; 3] =
+            include_bytes!("../tests/fixtures/session/packets/members_and_senders.bin")
+                .chunks_exact(12)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
         let mut session = Session::join(Duration::ZERO, config());
         let mut after = vec![session.membership()];
         // A source of one RTP packet: a sender, not yet valid.
-        session
-            .handle_rtp_packet(Duration::ZERO, &packet(1, 1000))
-            .unwrap();
+        session.handle_rtp_packet(Duration::ZERO, first).unwrap();
         after.push(session.membership());
         // Its second packet in sequence makes it valid.
-        session
-            .handle_rtp_packet(Duration::ZERO, &packet(1, 1001))
-            .unwrap();
+        session.handle_rtp_packet(Duration::ZERO, second).unwrap();
         after.push(session.membership());
         // Two sources with a CNAME, of no RTP packet: members, not senders.
         session
@@ -1921,7 +1924,7 @@ mod tests {
             .unwrap();
         after.push(session.membership());
         // Rejected packets count nowhere.
-        let _ = session.handle_rtp_packet(Duration::ZERO, &packet_with(2, 97, 1000, 0));
+        let _ = session.handle_rtp_packet(Duration::ZERO, unknown_payload_type);
         let _ = session.handle_rtp_packet(Duration::ZERO, &[0x80]);
         after.push(session.membership());
         assert_eq!(

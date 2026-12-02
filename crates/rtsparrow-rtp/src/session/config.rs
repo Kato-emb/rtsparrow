@@ -33,9 +33,10 @@ impl Config {
     ///
     /// The SSRC of the participant and the randomization of its RTCP
     /// transmission interval are drawn from `seed`: the same seed gives the
-    /// same SSRC and the same intervals. Pass a seed of enough entropy, so
-    /// that participants of one session do not draw the same. The numbers
-    /// are not of cryptographic strength. A seed of 32 zero octets draws only
+    /// same SSRC and the same sequence of random draws for the interval.
+    /// Pass a seed of enough entropy, so that participants of one session do
+    /// not draw the same sequence. The numbers are not of cryptographic
+    /// strength. A seed of 32 zero octets draws only
     /// zeros: the SSRC is 0, and the interval is not randomized, the least
     /// the randomization can give every time.
     pub fn new(
@@ -137,7 +138,7 @@ impl fmt::Display for CnameTooLong {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "CNAME of {} octets is longer than 255 octets",
+            "the CNAME of {} octets is longer than 255 octets",
             self.0.len()
         )
     }
@@ -208,7 +209,7 @@ pub struct RtcpBandwidthZero;
 
 impl fmt::Display for RtcpBandwidthZero {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("RTCP bandwidth 0 is not above 0")
+        formatter.write_str("the RTCP bandwidth 0 is not above 0")
     }
 }
 
@@ -291,7 +292,7 @@ mod tests {
                 Ok(Cname(longest)),
                 Err((
                     too_long,
-                    "CNAME of 256 octets is longer than 255 octets".to_string()
+                    "the CNAME of 256 octets is longer than 255 octets".to_string()
                 ))
             )
         );

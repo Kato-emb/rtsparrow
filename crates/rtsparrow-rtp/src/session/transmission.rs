@@ -76,15 +76,19 @@ pub(super) struct Membership {
 impl Transmission {
     /// The state of a participant that joins at `now`, drawing from `random`,
     /// whose first compound RTCP packet takes `first_len` octets under
-    /// lower-layer headers of `lower_layer_headers_len` (RFC 3550 §6.3.2).
+    /// lower-layer headers of `lower_layer_headers_len` (RFC 3550 §6.3.2):
+    /// the participant is the only member, and there is no sender.
     pub(super) fn join(
         now: Duration,
         mut random: Xoshiro256PlusPlus,
         rtcp_bandwidth: Option<RtcpBandwidth>,
         lower_layer_headers_len: LowerLayerHeadersLen,
         first_len: usize,
-        membership: Membership,
     ) -> Self {
+        let membership = Membership {
+            members: 1,
+            senders: 0,
+        };
         let scaled_average_compound_rtcp_packet_size =
             packet_size(first_len, lower_layer_headers_len).saturating_mul(AVERAGE_SCALE);
         let interval = calculated_interval(
@@ -109,6 +113,13 @@ impl Transmission {
     /// The next scheduled transmission time.
     pub(super) fn next_scheduled(&self) -> Duration {
         self.next_scheduled
+    }
+
+    /// The last time an RTCP packet was transmitted: the time the last one
+    /// became due, or the time of joining before the first.
+    #[cfg(test)]
+    pub(super) fn last_transmitted(&self) -> Duration {
+        self.last_transmitted
     }
 
     /// Takes the time `now`, and, where the transmission timer has expired,
@@ -389,10 +400,6 @@ mod tests {
             None,
             LowerLayerHeadersLen::UDP_IPV4,
             40,
-            Membership {
-                members: 1,
-                senders: 0,
-            },
         );
         let mut averages = vec![transmission.scaled_average_compound_rtcp_packet_size];
         transmission.received(80);

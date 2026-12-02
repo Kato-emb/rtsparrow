@@ -55,3 +55,47 @@ out.mkdir(parents=True, exist_ok=True)
 for index, stream in enumerate(streams):
     (out / f"{index:04}.bin").write_bytes(stream)
 ```
+
+# RTP packets of the session tests: `packets/`
+
+The session tests of receiver reports pass these packets to the session. They
+were written by aiortc 1.17.0 (see `../aiortc/README.md`), not by this
+repository. Each file holds the packets of one test, one after another, each a
+version 2 fixed header of 12 octets with no payload and an RTP timestamp of 0.
+They are not seeds of the fuzz target.
+
+- `thirty_two_sources.bin`: SSRC 1 to 32, each with sequence numbers 1000 and
+  1001, of payload type 96, source by source;
+- `members_and_senders.bin`: SSRC 1 with sequence numbers 1000 and 1001, of
+  payload type 96; then SSRC 2 with sequence number 1000, of payload type 97.
+
+Taken on 2026-12-02, with `python session_packets.py packets` in the virtual
+environment of `../aiortc/README.md`:
+
+```python
+"""Write, with aiortc, the RTP packets of the session tests to <out>/<name>.bin: version 2 fixed headers with no payload, 12 octets each, one after another, RTP timestamp 0. Reads each file back with aiortc and prints what it read."""
+import pathlib, sys
+from aiortc.rtp import RtpPacket
+out = pathlib.Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+def write(name, packets):
+    data = b"".join(RtpPacket(payload_type=pt, sequence_number=seq, timestamp=0, ssrc=ssrc).serialize() for ssrc, pt, seq in packets)
+    (out / f"{name}.bin").write_bytes(data)
+    read = [RtpPacket.parse(data[i:i + 12]) for i in range(0, len(data), 12)]
+    shown = read if len(read) <= 6 else read[:3] + read[-3:]
+    print(name, len(read), [(p.version, p.payload_type, p.sequence_number, p.timestamp, p.ssrc) for p in shown])
+# 32 sources, each with sequence numbers 1000 and 1001, of payload type 96, source by source.
+write("thirty_two_sources", [(ssrc, 96, seq) for ssrc in range(1, 33) for seq in (1000, 1001)])
+# Source 1 with 1000 and 1001 of payload type 96; source 2 with 1000 of payload type 97.
+write("members_and_senders", [(1, 96, 1000), (1, 96, 1001), (2, 97, 1000)])
+```
+
+What aiortc read back from each file: its name, the number of packets, and the
+version, payload type, sequence number, RTP timestamp and SSRC of each (the
+first and last three of a long file):
+
+```
+thirty_two_sources 64 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 96, 1000, 0, 2), (2, 96, 1001, 0, 31), (2, 96, 1000, 0, 32), (2, 96, 1001, 0, 32)]
+members_and_senders 3 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 97, 1000, 0, 2)]
+```
+
