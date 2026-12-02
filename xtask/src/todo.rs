@@ -154,6 +154,28 @@ fn decode() {{}} // {FIXME_MARKER}: off by one
     }
 
     #[test]
+    fn a_marker_next_to_a_symbol_outside_ascii_fails() {
+        let source = format!(
+            "\
+// {TODO_MARKER}：later
+// 「{FIXME_MARKER}」"
+        );
+        assert_eq!(
+            violations(&source),
+            vec![
+                Violation {
+                    line: 1,
+                    marker: "TODO"
+                },
+                Violation {
+                    line: 2,
+                    marker: "FIXME"
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn a_marker_naming_a_person_or_a_malformed_reference_fails() {
         let source = format!(
             "\

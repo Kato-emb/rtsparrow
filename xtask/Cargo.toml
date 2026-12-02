@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 serde_json = "1"
+unicode-ident = "1"
 
 [lints]
 workspace = true

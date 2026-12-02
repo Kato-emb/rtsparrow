@@ -38,9 +38,8 @@ impl fmt::Display for Violation {
 /// Returns each name of a byte order conversion in `source`, as a whole
 /// identifier, in comments and string literals as well as in code.
 ///
-/// A name is whole when the characters before and after it are not part of an
-/// identifier, as `source::is_identifier` tells: a name next to a character
-/// outside ASCII is not reported.
+/// A name is whole when neither the character before it nor the one after it
+/// can continue an identifier, as `source::is_identifier` tells.
 pub(crate) fn violations(source: &str) -> Vec<Violation> {
     let mut violations = Vec::new();
     for (line, text) in (1..).zip(source.lines()) {
@@ -79,7 +78,8 @@ let sequence_number = u16::from_be_bytes(octets);
 octets.copy_from_slice(&ssrc.to_be_bytes());
 let value = u32::from_be(raw).to_be();
 /// Reads with `from_be_bytes`.
-let text = \"swap_bytes\";";
+let text = \"swap_bytes\";
+// 「to_be」と書く：from_be_bytes";
         let expected = [
             (1, "from_be_bytes"),
             (2, "to_be_bytes"),
@@ -87,6 +87,8 @@ let text = \"swap_bytes\";";
             (3, "to_be"),
             (4, "from_be_bytes"),
             (5, "swap_bytes"),
+            (6, "to_be"),
+            (6, "from_be_bytes"),
         ]
         .map(|(line, conversion)| Violation { line, conversion });
         assert_eq!(violations(source), expected);
@@ -123,8 +125,7 @@ let text = \"swap_bytes\";";
 let items_to_be_read = 1;
 let from_bezier = from_be_bytes_count;
 // octets to be sent
-let to_be\u{301} = 1;
-// 「to_be」と書く";
+let to_be\u{301} = 1;";
         assert_eq!(violations(source), vec![]);
     }
 }

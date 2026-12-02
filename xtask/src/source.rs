@@ -37,13 +37,11 @@ pub(crate) fn run<Violation: fmt::Display>(
     Ok(found)
 }
 
-/// Whether `character` is part of an identifier: an ASCII letter or digit,
-/// `_`, or any character outside ASCII.
-///
-/// A name next to a character outside ASCII is part of a longer identifier,
-/// whether that character is a letter, a combining mark or a symbol.
+/// Whether `character` can continue a Rust identifier: whether it has the
+/// Unicode property `XID_Continue`, as letters, digits, `_` and combining marks
+/// do and symbols such as `「` and `：` do not.
 pub(crate) fn is_identifier(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '_' || !character.is_ascii()
+    unicode_ident::is_xid_continue(character)
 }
 
 /// Collects the `.rs` files under `directory`, in path order, leaving out
@@ -77,11 +75,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_identifier_is_ascii_letters_digits_underscores_and_any_other_character() {
-        for character in ['a', 'Z', '0', '_', 'é', '\u{301}', '日', '「', '：'] {
+    fn letters_digits_underscores_and_combining_marks_continue_an_identifier_and_symbols_do_not() {
+        for character in ['a', 'Z', '0', '_', 'é', '\u{301}', '日'] {
             assert!(is_identifier(character), "{character:?}");
         }
-        for character in [' ', '.', '(', ')', ':', '`', '"', '/', '-'] {
+        for character in [
+            ' ', '.', '(', ')', ':', '`', '"', '/', '-', '「', '」', '：',
+        ] {
             assert!(!is_identifier(character), "{character:?}");
         }
     }
