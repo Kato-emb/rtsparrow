@@ -30,7 +30,7 @@ pub use config::{
     RtcpBandwidthZero,
 };
 use random::Xoshiro256PlusPlus;
-use source::{Arrival, CnameReceipt, Outcome, Participation, SequenceNumbers, Timeout};
+use source::{ByeMarking, CnameReceipt, Expiry, Outcome};
 pub use source::{ExtendedSequenceNumber, LastSenderReport, Source};
 use transmission::{ByeSchedule, Membership, TransmissionTimer, packet_size};
 
@@ -268,11 +268,6 @@ impl Session {
             .flatten()
             .ok_or(Rejected::UnknownPayloadType { ssrc, payload_type })?;
         let sequence_number = packet.sequence_number();
-        let arrival = Arrival {
-            now,
-            timestamp: packet.timestamp(),
-            clock_rate,
-        };
         let is_full = self.sources.len() >= self.max_sources;
         let source = match self.sources.entry(ssrc.get()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -281,35 +276,21 @@ impl Session {
             }
             Entry::Vacant(entry) => entry.insert(Source::new(now)),
         };
-        let outcome = match &mut source.sequence_numbers {
-            Some(sequence_numbers) => sequence_numbers.handle(sequence_number, arrival),
-            None => {
-                let (sequence_numbers, outcome) = SequenceNumbers::new(sequence_number);
-                source.sequence_numbers = Some(sequence_numbers);
-                outcome
-            }
-        };
-        let extended_sequence_number = match outcome {
-            Outcome::Accepted(extended_sequence_number) => extended_sequence_number,
-            Outcome::InvalidSequenceNumber => {
-                return Err(Rejected::InvalidSequenceNumber {
-                    ssrc,
-                    sequence_number,
-                });
-            }
-        };
-        source.last_heard = now;
-        source.participation = match source.participation {
-            Participation::Sender { .. } | Participation::NotSender => Participation::Sender {
-                last_rtp_packet_received: now,
-            },
-            Participation::ByeReceived => Participation::ByeReceived,
-        };
+        let extended_sequence_number =
+            match source.handle_rtp_packet(now, sequence_number, packet.timestamp(), clock_rate) {
+                Outcome::Accepted(extended_sequence_number) => extended_sequence_number,
+                Outcome::InvalidSequenceNumber => {
+                    return Err(Rejected::InvalidSequenceNumber {
+                        ssrc,
+                        sequence_number,
+                    });
+                }
+            };
         if source.is_valid() {
             for csrc in packet.csrc_list() {
                 let is_full = self.sources.len() >= self.max_sources;
                 match self.sources.entry(csrc.get()) {
-                    Entry::Occupied(entry) => entry.into_mut().last_heard = now,
+                    Entry::Occupied(entry) => entry.into_mut().hear(now),
                     Entry::Vacant(_) if is_full => {}
                     Entry::Vacant(entry) => {
                         entry.insert(Source::new(now));
@@ -390,11 +371,11 @@ impl Session {
                 rtcp::Packet::SenderReport(report) => {
                     let is_tracked = self.sources.contains_key(&report.ssrc.get());
                     if let Some(learned) = staged.stage(report.ssrc, is_tracked) {
-                        learned.last_sender_report = Some(LastSenderReport {
-                            ntp_timestamp: report.ntp_timestamp,
-                            rtp_timestamp: report.rtp_timestamp,
-                            received: now,
-                        });
+                        learned.last_sender_report = Some(LastSenderReport::new(
+                            report.ntp_timestamp,
+                            report.rtp_timestamp,
+                            now,
+                        ));
                     }
                 }
                 rtcp::Packet::ReceiverReport(report) => {
@@ -441,26 +422,24 @@ impl Session {
         }
         for (ssrc, learned) in staged.sources {
             let source = self.sources.entry(ssrc).or_insert_with(|| Source::new(now));
-            source.last_heard = now;
+            source.hear(now);
             if let Some(report) = learned.last_sender_report {
-                source.last_sender_report = Some(report);
+                source.replace_last_sender_report(report);
             }
             if learned.cname == CnameReceipt::Received {
-                source.cname = CnameReceipt::Received;
+                source.receive_cname();
             }
-            match (source.participation, learned.bye) {
-                (Participation::Sender { .. } | Participation::NotSender, ByeReceipt::Received) => {
-                    source.participation = Participation::ByeReceived;
-                    push_event(
+            if learned.bye == ByeReceipt::Received {
+                match source.mark_bye_received() {
+                    ByeMarking::Marked => push_event(
                         &mut self.events,
                         self.max_sources,
                         Event::Goodbye {
                             ssrc: Ssrc::from(ssrc),
                         },
-                    );
+                    ),
+                    ByeMarking::MarkedBefore => {}
                 }
-                (Participation::ByeReceived, ByeReceipt::Received)
-                | (_, ByeReceipt::NotReceived) => {}
             }
         }
         match &mut self.state {
@@ -557,15 +536,9 @@ impl Session {
                     now.saturating_sub(interval.saturating_mul(SENDER_TIMEOUT_MULTIPLIER));
                 let events = &mut self.events;
                 let max_sources = self.max_sources;
-                self.sources.retain(|&ssrc, source| {
-                    match (
-                        source.participation,
-                        source.timeout(heard_since, sent_since),
-                    ) {
-                        (
-                            Participation::Sender { .. } | Participation::NotSender,
-                            Timeout::Member,
-                        ) => {
+                self.sources.retain(
+                    |&ssrc, source| match source.expire(heard_since, sent_since) {
+                        Expiry::TimedOut => {
                             push_event(
                                 events,
                                 max_sources,
@@ -575,18 +548,10 @@ impl Session {
                             );
                             false
                         }
-                        (Participation::ByeReceived, Timeout::Member) => false,
-                        (Participation::Sender { .. }, Timeout::Sender) => {
-                            source.participation = Participation::NotSender;
-                            true
-                        }
-                        (
-                            Participation::NotSender | Participation::ByeReceived,
-                            Timeout::Sender,
-                        )
-                        | (_, Timeout::Neither) => true,
-                    }
-                });
+                        Expiry::TimedOutAfterBye => false,
+                        Expiry::Remains => true,
+                    },
+                );
                 // pmembers is the members counted before the sources timed out, so
                 // the members left are below it exactly where a member timed out.
                 let members = membership(&self.sources).members;
@@ -668,16 +633,15 @@ impl Session {
                         source.reception_report_block(Ssrc::from(ssrc), now)
                     })
                     .collect();
-                let counts: Vec<usize> = (1..=candidates.len()).collect();
-                // The compound packet grows with each block it holds, so the counts
-                // that fit in `dst` come before those that do not.
-                let fit = counts.partition_point(|&count| {
-                    let (blocks, _) = candidates.split_at(count);
-                    compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
-                });
-                let report_blocks = report_blocks_that_fit(candidates, fit, *last_reported);
+                let report_blocks = report_blocks_that_fit(
+                    self.ssrc,
+                    &self.cname,
+                    candidates,
+                    dst.len(),
+                    *last_reported,
+                );
                 // Where `dst` holds not even the compound packet without a
-                // report block, `fit` is 0, and the error gives its length.
+                // report block, no block fits, and the error gives its length.
                 let len = encode_compound(
                     &compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks),
                     dst,
@@ -766,14 +730,10 @@ fn membership(sources: &BTreeMap<u32, Source>) -> Membership {
     Membership {
         members: sources
             .clone()
-            .filter(|source| {
-                source.is_valid() && source.participation != Participation::ByeReceived
-            })
+            .filter(|source| source.is_member())
             .count()
             .saturating_add(1),
-        senders: sources
-            .filter(|source| matches!(source.participation, Participation::Sender { .. }))
-            .count(),
+        senders: sources.filter(|source| source.is_sender()).count(),
     }
 }
 
@@ -1296,11 +1256,11 @@ mod tests {
         expected_results.extend(h264_results);
         expected_results.push(Ok(None));
         let expected = Known {
-            last_sender_report: Some(LastSenderReport {
-                ntp_timestamp: rtcp::NtpTimestamp::from(0xeeb8_0d97_d999_9999),
-                rtp_timestamp: Timestamp::from(0xe629_4f9d),
-                received: Duration::from_millis(5180),
-            }),
+            last_sender_report: Some(LastSenderReport::new(
+                rtcp::NtpTimestamp::from(0xeeb8_0d97_d999_9999),
+                Timestamp::from(0xe629_4f9d),
+                Duration::from_millis(5180),
+            )),
             ..Known::of(h264_alone.source(Ssrc::from(SSRC)).unwrap())
         };
         assert_eq!(
@@ -1583,11 +1543,11 @@ mod tests {
                 cumulative_number_of_packets_lost: 0,
                 extended_highest_sequence_number_received: 0,
                 interarrival_jitter: 0,
-                last_sender_report: Some(LastSenderReport {
-                    ntp_timestamp: rtcp::NtpTimestamp::from(ntp_timestamp),
-                    rtp_timestamp: Timestamp::from(rtp_timestamp),
+                last_sender_report: Some(LastSenderReport::new(
+                    rtcp::NtpTimestamp::from(ntp_timestamp),
+                    Timestamp::from(rtp_timestamp),
                     received,
-                }),
+                )),
             }
         }
     }
@@ -1673,11 +1633,11 @@ mod tests {
             .map(|bytes| with.handle_rtp_packet(Duration::ZERO, bytes))
             .collect();
         let expected = Known {
-            last_sender_report: Some(LastSenderReport {
-                ntp_timestamp: rtcp::NtpTimestamp::from(0xeeb8_0d92_d8d4_fdf3),
-                rtp_timestamp: Timestamp::from(0xe628_b345),
-                received: Duration::ZERO,
-            }),
+            last_sender_report: Some(LastSenderReport::new(
+                rtcp::NtpTimestamp::from(0xeeb8_0d92_d8d4_fdf3),
+                Timestamp::from(0xe628_b345),
+                Duration::ZERO,
+            )),
             ..Known::of(without.source(Ssrc::from(SSRC)).unwrap())
         };
         assert_eq!(

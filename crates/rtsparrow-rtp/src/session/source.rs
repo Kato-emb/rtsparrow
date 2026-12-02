@@ -10,9 +10,10 @@ use super::ClockRate;
 use crate::packet::{Ssrc, Timestamp};
 use crate::rtcp;
 pub use sequence_numbers::ExtendedSequenceNumber;
+pub(super) use sequence_numbers::Outcome;
+use sequence_numbers::SequenceNumbers;
 #[cfg(test)]
 pub(super) use sequence_numbers::tests::extended;
-pub(super) use sequence_numbers::{Outcome, SequenceNumbers};
 
 /// Units of the delay since last SR in a second.
 const DELAY_UNITS_PER_SECOND: u128 = 65_536;
@@ -31,14 +32,14 @@ const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
 #[derive(Debug, Clone)]
 pub struct Source {
     /// The sequence numbers of its RTP packets, from the first one received.
-    pub(super) sequence_numbers: Option<SequenceNumbers>,
-    pub(super) cname: CnameReceipt,
-    pub(super) last_sender_report: Option<LastSenderReport>,
+    sequence_numbers: Option<SequenceNumbers>,
+    cname: CnameReceipt,
+    last_sender_report: Option<LastSenderReport>,
     /// The last time the source was heard: an RTP packet of it accepted, or
     /// listing it as a CSRC; an RTCP packet with its SSRC; or the entry
     /// created.
-    pub(super) last_heard: Duration,
-    pub(super) participation: Participation,
+    last_heard: Duration,
+    participation: Participation,
 }
 
 impl Source {
@@ -99,7 +100,7 @@ impl Source {
     ///
     /// The source is then no longer counted among the members and the
     /// senders, whatever packets of it follow. Until the session starts to
-    /// leave ([`Session::leave`]), its entry is removed once it has not been
+    /// leave ([`Session::leave`](super::Session::leave)), its entry is removed once it has not been
     /// heard for the time a member times out after; from then on, no source
     /// times out.
     pub fn has_received_bye(&self) -> bool {
@@ -157,7 +158,7 @@ impl Source {
     /// How the source has timed out by an expiry of the transmission timer,
     /// where it was to be heard after `heard_since` as a member, and to send
     /// an RTP packet after `sent_since` as a sender (RFC 3550 §6.3.5).
-    pub(super) fn timeout(&self, heard_since: Duration, sent_since: Duration) -> Timeout {
+    fn timeout(&self, heard_since: Duration, sent_since: Duration) -> Timeout {
         match self.participation {
             _ if self.last_heard < heard_since => Timeout::Member,
             Participation::Sender {
@@ -179,12 +180,114 @@ impl Source {
             participation: Participation::NotSender,
         }
     }
+
+    /// Takes an RTP packet of the source, of `sequence_number` and
+    /// `timestamp`, that arrived at `now` with a payload type of `clock_rate`.
+    ///
+    /// A packet accepted makes the source heard at `now`, and puts it in the
+    /// sender table unless it is marked as having received a BYE.
+    pub(super) fn handle_rtp_packet(
+        &mut self,
+        now: Duration,
+        sequence_number: u16,
+        timestamp: Timestamp,
+        clock_rate: ClockRate,
+    ) -> Outcome {
+        let arrival = Arrival {
+            now,
+            timestamp,
+            clock_rate,
+        };
+        let outcome = match &mut self.sequence_numbers {
+            Some(sequence_numbers) => sequence_numbers.handle(sequence_number, arrival),
+            None => {
+                let (sequence_numbers, outcome) = SequenceNumbers::new(sequence_number);
+                self.sequence_numbers = Some(sequence_numbers);
+                outcome
+            }
+        };
+        match outcome {
+            Outcome::Accepted(_) => {
+                self.last_heard = now;
+                self.participation = match self.participation {
+                    Participation::Sender { .. } | Participation::NotSender => {
+                        Participation::Sender {
+                            last_rtp_packet_received: now,
+                        }
+                    }
+                    Participation::ByeReceived => Participation::ByeReceived,
+                };
+            }
+            Outcome::InvalidSequenceNumber => {}
+        }
+        outcome
+    }
+
+    /// Takes the source as heard at `now`.
+    pub(super) fn hear(&mut self, now: Duration) {
+        self.last_heard = now;
+    }
+
+    /// Replaces the last sender report of the source with `report`.
+    pub(super) fn replace_last_sender_report(&mut self, report: LastSenderReport) {
+        self.last_sender_report = Some(report);
+    }
+
+    /// Takes a source description that carried a CNAME for the source, which
+    /// makes it valid.
+    pub(super) fn receive_cname(&mut self) {
+        self.cname = CnameReceipt::Received;
+    }
+
+    /// Marks the source as having received a BYE, where no BYE has marked it
+    /// before.
+    pub(super) fn mark_bye_received(&mut self) -> ByeMarking {
+        match self.participation {
+            Participation::Sender { .. } | Participation::NotSender => {
+                self.participation = Participation::ByeReceived;
+                ByeMarking::Marked
+            }
+            Participation::ByeReceived => ByeMarking::MarkedBefore,
+        }
+    }
+
+    /// Takes an expiry of the transmission timer, and returns whether the
+    /// source has timed out.
+    ///
+    /// The source was to be heard after `heard_since` as a member, and to send
+    /// an RTP packet after `sent_since` as a sender (RFC 3550 §6.3.5). A
+    /// sender that has timed out as a sender alone leaves the sender table.
+    pub(super) fn expire(&mut self, heard_since: Duration, sent_since: Duration) -> Expiry {
+        match (self.participation, self.timeout(heard_since, sent_since)) {
+            (Participation::Sender { .. } | Participation::NotSender, Timeout::Member) => {
+                Expiry::TimedOut
+            }
+            (Participation::ByeReceived, Timeout::Member) => Expiry::TimedOutAfterBye,
+            (Participation::Sender { .. }, Timeout::Sender) => {
+                self.participation = Participation::NotSender;
+                Expiry::Remains
+            }
+            (Participation::NotSender | Participation::ByeReceived, Timeout::Sender)
+            | (_, Timeout::Neither) => Expiry::Remains,
+        }
+    }
+
+    /// Whether the source is counted among the members: valid, and not marked
+    /// as having received a BYE.
+    pub(super) fn is_member(&self) -> bool {
+        self.is_valid() && self.participation != Participation::ByeReceived
+    }
+
+    /// Whether the source is in the sender table.
+    pub(super) fn is_sender(&self) -> bool {
+        matches!(self.participation, Participation::Sender { .. })
+    }
 }
 
 /// Where a source stands in the session: in the sender table, out of it, or
 /// marked as having received a BYE (RFC 3550 §6.2.1, §6.3.3, §6.3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Participation {
+enum Participation {
     /// In the sender table, with the time its last RTP packet was accepted.
     Sender { last_rtp_packet_received: Duration },
     /// Not in the sender table.
@@ -202,12 +305,26 @@ pub(super) enum Participation {
 /// source (RFC 3550 §6.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LastSenderReport {
-    pub(super) ntp_timestamp: rtcp::NtpTimestamp,
-    pub(super) rtp_timestamp: Timestamp,
-    pub(super) received: Duration,
+    ntp_timestamp: rtcp::NtpTimestamp,
+    rtp_timestamp: Timestamp,
+    received: Duration,
 }
 
 impl LastSenderReport {
+    /// The sender report of `ntp_timestamp` and `rtp_timestamp`, received at
+    /// `received`.
+    pub(super) fn new(
+        ntp_timestamp: rtcp::NtpTimestamp,
+        rtp_timestamp: Timestamp,
+        received: Duration,
+    ) -> Self {
+        Self {
+            ntp_timestamp,
+            rtp_timestamp,
+            received,
+        }
+    }
+
     /// The wallclock time when the report was sent.
     pub fn ntp_timestamp(&self) -> rtcp::NtpTimestamp {
         self.ntp_timestamp
@@ -220,15 +337,37 @@ impl LastSenderReport {
     }
 
     /// The time the report arrived, as passed to
-    /// [`Session::handle_compound_rtcp_packet`].
+    /// [`Session::handle_compound_rtcp_packet`](super::Session::handle_compound_rtcp_packet).
     pub fn received(&self) -> Duration {
         self.received
     }
 }
 
+/// What a BYE has done to the source it lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ByeMarking {
+    /// The BYE has marked the source as having received a BYE.
+    Marked,
+    /// An earlier BYE has marked the source; nothing changes.
+    MarkedBefore,
+}
+
+/// Whether a source has timed out by an expiry of the transmission timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Expiry {
+    /// Unheard for the time a member times out after, and not marked as
+    /// having received a BYE.
+    TimedOut,
+    /// Unheard for the time a member times out after, and marked as having
+    /// received a BYE.
+    TimedOutAfterBye,
+    /// Not timed out as a member.
+    Remains,
+}
+
 /// How a source has timed out by an expiry of the transmission timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Timeout {
+enum Timeout {
     /// Unheard for the time a member times out after.
     Member,
     /// Heard, but in the sender table with no RTP packet for the time a
@@ -248,8 +387,8 @@ pub(super) enum CnameReceipt {
 /// What the session takes of an RTP packet for the interarrival jitter: the
 /// time it arrived, its RTP timestamp, and the clock rate of its payload type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Arrival {
-    pub(super) now: Duration,
-    pub(super) timestamp: Timestamp,
-    pub(super) clock_rate: ClockRate,
+struct Arrival {
+    now: Duration,
+    timestamp: Timestamp,
+    clock_rate: ClockRate,
 }

@@ -31,7 +31,7 @@ const NOT_VALID_AFTER_ONE_IN_SEQUENCE: State = State::NotValid {
 
 /// The sequence numbers of the RTP packets of one source.
 #[derive(Debug, Clone)]
-pub(in crate::session) struct SequenceNumbers {
+pub(super) struct SequenceNumbers {
     /// The cycles of the sequence number counted so far, shifted left by 16
     /// bits, from [`FIRST_CYCLES`].
     cycles: u64,
@@ -87,7 +87,7 @@ pub(in crate::session) enum Outcome {
 impl SequenceNumbers {
     /// The sequence numbers of a source whose first packet carries
     /// `sequence_number`, and what they made of that packet.
-    pub(in crate::session) fn new(sequence_number: u16) -> (Self, Outcome) {
+    pub(super) fn new(sequence_number: u16) -> (Self, Outcome) {
         let sequence_numbers = Self {
             cycles: FIRST_CYCLES,
             highest_sequence_number: sequence_number,
@@ -99,7 +99,7 @@ impl SequenceNumbers {
 
     /// Takes the sequence number of a later packet, which arrived as
     /// `arrival` tells.
-    pub(in crate::session) fn handle(&mut self, sequence_number: u16, arrival: Arrival) -> Outcome {
+    pub(super) fn handle(&mut self, sequence_number: u16, arrival: Arrival) -> Outcome {
         let next_higher = match self.state {
             State::ValidAfterBadSequenceNumber { next_higher, .. } => Some(next_higher),
             State::NotValid { .. } | State::Valid { .. } => None,
@@ -306,7 +306,7 @@ fn classify(highest: u16, next_higher: Option<u16>, sequence_number: u16) -> Obs
 ///
 /// So its bits above the lower 16 are not the count of sequence number cycles
 /// of the extended highest sequence number received of a reception report
-/// (RFC 3550 §6.4.1), which [`Source`] reads.
+/// (RFC 3550 §6.4.1), which [`Source`](super::Source) reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtendedSequenceNumber(u64);
 

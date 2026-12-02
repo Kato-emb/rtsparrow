@@ -92,14 +92,24 @@ pub(super) fn encode_compound(
 }
 
 /// The report blocks of `candidates`, in the order of their SSRC, to write
-/// where `fit` of them fit: all, where all do; otherwise as many as fit, in
-/// the order of their SSRC from the source after `after`, or from the lowest
+/// in a compound RTCP packet from `ssrc`, described by `cname`, of at most
+/// `available` octets: all, where all fit; otherwise as many as fit, in the
+/// order of their SSRC from the source after `after`, or from the lowest
 /// without one, and back to the lowest after the highest.
 pub(super) fn report_blocks_that_fit(
+    ssrc: Ssrc,
+    cname: &Cname,
     mut candidates: Vec<rtcp::ReceptionReportBlock>,
-    fit: usize,
+    available: usize,
     after: Option<Ssrc>,
 ) -> Vec<rtcp::ReceptionReportBlock> {
+    let counts: Vec<usize> = (1..=candidates.len()).collect();
+    // The compound packet grows with each block it holds, so the counts
+    // that fit in `available` come before those that do not.
+    let fit = counts.partition_point(|&count| {
+        let (blocks, _) = candidates.split_at(count);
+        compound_len(&compound_rtcp_packet(ssrc, cname, blocks)) <= available
+    });
     if fit >= candidates.len() {
         return candidates;
     }
@@ -120,7 +130,7 @@ pub(super) fn compound_len(packets: &[rtcp::Packet<'_>]) -> usize {
         .fold(0, |len, packet| len.saturating_add(packet.encoded_len()))
 }
 
-/// The buffer passed to [`Session::poll_transmit`] is shorter than the
+/// The buffer passed to [`Session::poll_transmit`](super::Session::poll_transmit) is shorter than the
 /// shortest compound RTCP packet it can write.
 ///
 /// That packet is an empty receiver report and the source description; and a
