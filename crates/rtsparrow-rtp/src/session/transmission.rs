@@ -487,21 +487,24 @@ mod tests {
         assert_eq!(averages, [1088, 1128, 1125]);
     }
 
-    /// The state before a BYE of a member that is not a sender, at `tc`,
-    /// and the members after it, pmembers, the next scheduled transmission
-    /// time and the last transmission time that `OnReceive` of the code of
-    /// RFC 3550 Appendix A.7 left, times in picoseconds, rounded; see
-    /// tests/fixtures/rfc3550-appendix-a/README.md. Times in nanoseconds.
+    /// The state before a BYE of a member that is not a sender, at the
+    /// current time `tc`, and the members after it, pmembers, the next
+    /// scheduled transmission time `tn` and the last transmission time `tp`
+    /// that `OnReceive` of the code of RFC 3550 Appendix A.7 left; see
+    /// tests/fixtures/rfc3550-appendix-a/README.md. The times before are in
+    /// nanoseconds, and those the code left in picoseconds, rounded.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct A7Goodbye {
+        /// The members, the one that leaves counted.
         members: usize,
-        pmembers: usize,
-        tc: u64,
-        tn: u64,
-        tp: u64,
-        expected_pmembers: usize,
-        expected_tn: u128,
-        expected_tp: u128,
+        /// `pmembers`.
+        members_at_last_schedule: usize,
+        current_time: u64,
+        next_scheduled: u64,
+        last_transmitted: u64,
+        expected_members_at_last_schedule: usize,
+        expected_next_scheduled: u128,
+        expected_last_transmitted: u128,
     }
 
     const A7_GOODBYES: [A7Goodbye; 6] = [
@@ -545,28 +548,29 @@ mod tests {
 
     impl A7Goodbye {
         const fn new(
-            [members, pmembers]: [usize; 2],
-            [tc, tn, tp]: [u64; 3],
-            expected_pmembers: usize,
-            [expected_tn, expected_tp]: [u128; 2],
+            [members, members_at_last_schedule]: [usize; 2],
+            [current_time, next_scheduled, last_transmitted]: [u64; 3],
+            expected_members_at_last_schedule: usize,
+            [expected_next_scheduled, expected_last_transmitted]: [u128; 2],
         ) -> Self {
             Self {
                 members,
-                pmembers,
-                tc,
-                tn,
-                tp,
-                expected_pmembers,
-                expected_tn,
-                expected_tp,
+                members_at_last_schedule,
+                current_time,
+                next_scheduled,
+                last_transmitted,
+                expected_members_at_last_schedule,
+                expected_next_scheduled,
+                expected_last_transmitted,
             }
         }
 
         /// Whether the session, from the same state, with the member gone,
         /// leaves the same pmembers, and times that the code computed in
-        /// `double` with only a fraction of a nanosecond dropped toward
-        /// `tc`: at most as far from `tc`, and less than a nanosecond nearer;
-        /// the rounding of the code to a picosecond adds one each way.
+        /// `double` with only a fraction of a nanosecond dropped toward the
+        /// current time: on the same side of it, or at it; at most as far from
+        /// it, and less than a nanosecond nearer; the rounding of the code to
+        /// a picosecond adds one each way.
         fn matches(&self) -> bool {
             let mut transmission = Transmission::join(
                 Duration::ZERO,
@@ -575,22 +579,31 @@ mod tests {
                 LowerLayerHeadersLen::UDP_IPV4,
                 40,
             );
-            transmission.next_scheduled = Duration::from_nanos(self.tn);
-            transmission.last_transmitted = Duration::from_nanos(self.tp);
-            transmission.members_at_last_schedule = self.pmembers;
-            let tc = Duration::from_nanos(self.tc);
-            transmission.perform_reverse_reconsideration(tc, self.members.checked_sub(1).unwrap());
-            let picoseconds = |time: Duration| time.as_nanos().checked_mul(1000).unwrap();
-            let tc = picoseconds(tc);
+            transmission.next_scheduled = Duration::from_nanos(self.next_scheduled);
+            transmission.last_transmitted = Duration::from_nanos(self.last_transmitted);
+            transmission.members_at_last_schedule = self.members_at_last_schedule;
+            let current_time = Duration::from_nanos(self.current_time);
+            transmission.perform_reverse_reconsideration(
+                current_time,
+                self.members.checked_sub(1).unwrap(),
+            );
+            let picoseconds =
+                |nanoseconds: u128| i128::try_from(nanoseconds.checked_mul(1000).unwrap()).unwrap();
+            let current_time = picoseconds(current_time.as_nanos());
+            let offset = |picoseconds: i128| picoseconds.checked_sub(current_time).unwrap();
             let drops_a_fraction = |time: Duration, expected: u128| {
-                let distance = picoseconds(time).abs_diff(tc);
-                let expected = expected.abs_diff(tc);
-                distance <= expected.checked_add(1).unwrap()
-                    && expected < distance.checked_add(1001).unwrap()
+                let found = offset(picoseconds(time.as_nanos()));
+                let expected = offset(i128::try_from(expected).unwrap());
+                (found == 0 || found.signum() == expected.signum())
+                    && found.unsigned_abs() <= expected.unsigned_abs().checked_add(1).unwrap()
+                    && expected.unsigned_abs() < found.unsigned_abs().checked_add(1001).unwrap()
             };
-            transmission.members_at_last_schedule == self.expected_pmembers
-                && drops_a_fraction(transmission.next_scheduled, self.expected_tn)
-                && drops_a_fraction(transmission.last_transmitted, self.expected_tp)
+            transmission.members_at_last_schedule == self.expected_members_at_last_schedule
+                && drops_a_fraction(transmission.next_scheduled, self.expected_next_scheduled)
+                && drops_a_fraction(
+                    transmission.last_transmitted,
+                    self.expected_last_transmitted,
+                )
         }
     }
 

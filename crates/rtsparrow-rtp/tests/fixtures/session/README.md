@@ -124,7 +124,11 @@ The tests of sources that leave pass these, written later, on 2026-12-02, by
   1002, of payload type 96, each with the CSRC list 0x11111111, 0x22222222;
   20 octets each;
 - `out_of_range.bin`: SSRC 1 with sequence numbers 1000, 1001 and 40000, of
-  payload type 96; 12 octets each.
+  payload type 96; 12 octets each;
+- `own_ssrc.bin`: SSRC 0x11131517, the one the session tests draw from their
+  seed, with sequence numbers 1000 and 1001, of payload type 96; 12 octets
+  each. Added after the other two, which the program wrote again as the same
+  octets.
 
 ```python
 """Write, with aiortc, the RTP packets of the session tests of sources that leave to <out>/<name>.bin, one after another, RTP timestamp 0, no payload. Reads each file back with aiortc and prints what it read."""
@@ -145,6 +149,8 @@ def write(name, packets, size):
 write("contributing_sources", [(1, seq, [0x11111111, 0x22222222]) for seq in (1000, 1001, 1002)], 20)
 # Source 1 with 1000 and 1001, then 40000, out of the acceptable range: 12 octets each.
 write("out_of_range", [(1, 1000, []), (1, 1001, []), (1, 40000, [])], 12)
+# Source 0x11131517, the SSRC the session tests draw from their seed, with 1000 and 1001: 12 octets each.
+write("own_ssrc", [(0x11131517, 1000, []), (0x11131517, 1001, [])], 12)
 ```
 
 What aiortc read back, with the CSRC list of each packet:
@@ -152,4 +158,5 @@ What aiortc read back, with the CSRC list of each packet:
 ```
 contributing_sources 3 [(2, 96, 1000, 0, 1, ['0x11111111', '0x22222222']), (2, 96, 1001, 0, 1, ['0x11111111', '0x22222222']), (2, 96, 1002, 0, 1, ['0x11111111', '0x22222222'])]
 out_of_range 3 [(2, 96, 1000, 0, 1, []), (2, 96, 1001, 0, 1, []), (2, 96, 40000, 0, 1, [])]
+own_ssrc 2 [(2, 96, 1000, 0, 286463255, []), (2, 96, 1001, 0, 286463255, [])]
 ```

@@ -97,6 +97,7 @@ aiortc.
 | `0007` | empty receiver report; source description of 3 chunks, the second with no item |
 | `0008` | empty receiver report; goodbye of 1 source |
 | `0009` | empty receiver report; goodbye that lists one source twice, and another |
+| `0010` | empty receiver report; goodbye of the SSRC the session tests draw from their seed |
 
 `python aiortc_rtcp.py rtcp` writes the files and prints what aiortc reads from
 each:
@@ -279,15 +280,18 @@ What aiortc read, in the form of the table above:
 {"file": "0006.bin", "length": 752, "packets": [{"type": "RtcpRrPacket", "ssrc": "0x0a0b0c0d", "reports": [["0x02000000", 0, -15000, "0x00050000", 0, "0x00000000", "0x00000000"], ["0x02000001", 8, -14000, "0x00050001", 1, "0x00010000", "0x00000001"], ["0x02000002", 16, -13000, "0x00050002", 2, "0x00020000", "0x00000002"], ["0x02000003", 24, -12000, "0x00050003", 3, "0x00030000", "0x00000003"], ["0x02000004", 32, -11000, "0x00050004", 4, "0x00040000", "0x00000004"], ["0x02000005", 40, -10000, "0x00050005", 5, "0x00050000", "0x00000005"], ["0x02000006", 48, -9000, "0x00050006", 6, "0x00060000", "0x00000006"], ["0x02000007", 56, -8000, "0x00050007", 7, "0x00070000", "0x00000007"], ["0x02000008", 64, -7000, "0x00050008", 8, "0x00080000", "0x00000008"], ["0x02000009", 72, -6000, "0x00050009", 9, "0x00090000", "0x00000009"], ["0x0200000a", 80, -5000, "0x0005000a", 10, "0x000a0000", "0x0000000a"], ["0x0200000b", 88, -4000, "0x0005000b", 11, "0x000b0000", "0x0000000b"], ["0x0200000c", 96, -3000, "0x0005000c", 12, "0x000c0000", "0x0000000c"], ["0x0200000d", 104, -2000, "0x0005000d", 13, "0x000d0000", "0x0000000d"], ["0x0200000e", 112, -1000, "0x0005000e", 14, "0x000e0000", "0x0000000e"], ["0x0200000f", 120, 0, "0x0005000f", 15, "0x000f0000", "0x0000000f"], ["0x02000010", 128, 1000, "0x00050010", 16, "0x00100000", "0x00000010"], ["0x02000011", 136, 2000, "0x00050011", 17, "0x00110000", "0x00000011"], ["0x02000012", 144, 3000, "0x00050012", 18, "0x00120000", "0x00000012"], ["0x02000013", 152, 4000, "0x00050013", 19, "0x00130000", "0x00000013"], ["0x02000014", 160, 5000, "0x00050014", 20, "0x00140000", "0x00000014"], ["0x02000015", 168, 6000, "0x00050015", 21, "0x00150000", "0x00000015"], ["0x02000016", 176, 7000, "0x00050016", 22, "0x00160000", "0x00000016"], ["0x02000017", 184, 8000, "0x00050017", 23, "0x00170000", "0x00000017"], ["0x02000018", 192, 9000, "0x00050018", 24, "0x00180000", "0x00000018"], ["0x02000019", 200, 10000, "0x00050019", 25, "0x00190000", "0x00000019"], ["0x0200001a", 208, 11000, "0x0005001a", 26, "0x001a0000", "0x0000001a"], ["0x0200001b", 216, 12000, "0x0005001b", 27, "0x001b0000", "0x0000001b"], ["0x0200001c", 224, 13000, "0x0005001c", 28, "0x001c0000", "0x0000001c"], ["0x0200001d", 232, 14000, "0x0005001d", 29, "0x001d0000", "0x0000001d"], ["0x0200001e", 240, 15000, "0x0005001e", 30, "0x001e0000", "0x0000001e"]]}]}
 ```
 
-## Sources that leave: `0007` to `0009`
+## Sources that leave: `0007` to `0010`
 
-`0007.bin` to `0009.bin` were written later, on 2026-12-02, with the same
+`0007.bin` to `0010.bin` were written later, on 2026-12-02, with the same
 aiortc, for the session tests of sources that leave: `0007` is `0004` without
-its goodbye, and `0009` lists source 1 twice. `python aiortc_departures.py
-rtcp` writes them and prints what aiortc reads back from each:
+its goodbye, `0009` lists source 1 twice, and `0010` lists 0x11131517, the
+SSRC the session tests draw from their seed (`0010` was added after the
+others, which the program wrote again as the same octets). `python
+aiortc_departures.py rtcp` writes them and prints what aiortc reads back from
+each:
 
 ```python
-"""Write, with aiortc, the compound RTCP packets of the session tests of sources that leave to <out>/0007.bin to 0009.bin, read each back with aiortc, and print what it read."""
+"""Write, with aiortc, the compound RTCP packets of the session tests of sources that leave to <out>/0007.bin to 0010.bin, read each back with aiortc, and print what it read."""
 import json, pathlib, sys
 from aiortc import rtp
 
@@ -306,6 +310,9 @@ compounds = [
     # A goodbye that lists source 1 twice, and a source no packet has come from.
     [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]),
      rtp.RtcpByePacket(sources=[0x00000001, 0x00000001, 0x33333333])],
+    # A goodbye of 0x11131517, the SSRC the session tests draw from their seed.
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]),
+     rtp.RtcpByePacket(sources=[0x11131517])],
 ]
 
 def describe(packet):
@@ -329,4 +336,5 @@ What aiortc read, in the form of the table of `0004`:
 {"file": "0007.bin", "length": 60, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "SDES", "chunks": [["0x0a0b0c0d", [[1, "61696f727463406578616d706c652e74657374"]]], ["0x11111111", []], ["0x22222222", [[1, "6162"]]]]}]}
 {"file": "0008.bin", "length": 16, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x22222222"]}]}
 {"file": "0009.bin", "length": 24, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x00000001", "0x00000001", "0x33333333"]}]}
+{"file": "0010.bin", "length": 16, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x11131517"]}]}
 ```
