@@ -218,30 +218,20 @@ ffmpeg_pcmu_last_two_swapped: 65534 0 65535
 The `ffmpeg_pcmu_*` series are the sequence numbers of the three PCMU packets in
 `../ffmpeg/pcmu/`, in the order the test passes them.
 
-## How the session differs, on purpose
+## What the code does at the edges
 
-- A packet for which `update_seq` returns 0 while `probation` stays above 0 is
-  returned as any other, not discarded.
-- The extended sequence number of a packet is `cycles` plus its sequence
-  number, one cycle less for a packet behind `max_seq` from before a wrap. It
-  starts far above 0, so that packets from before the first one received, a
-  cycle down each time one crosses a wrap backward, stay above 0.
-- Before the source is valid, the code keeps `cycles` at 0. The session gives
-  each packet the cycle of the packet before, moved as a valid source moves
-  it: to the next cycle where the packet is less than 3000 ahead and wrapped,
-  or neither ahead nor behind; to the cycle before where it is less than 100
-  behind and from before a wrap. The packets order as they would once the
-  source is valid.
+- While `probation` is above 0, `update_seq` returns 0 for every packet,
+  including one in sequence that leaves `probation` above 0.
+- Before the source is valid, the code keeps `cycles` at 0: `init_seq` sets it
+  to 0, and the branch of `probation` does not change it.
 - Where `update_seq` takes a packet as the valid start of a new packet
-  sequence and sets `cycles` back to 0, the session moves on to the cycle after
-  the one it was in, so that the packets of the new sequence order after all
-  the packets before it.
+  sequence (`seq == s->bad_seq`), it calls `init_seq`, which sets `cycles`
+  back to 0.
 - Before a source is valid, the sequence number after 65535 is 0. In the code,
   `seq == s->max_seq + 1` promotes `max_seq` to `int`, compares 0 with 65536,
   and starts the count over. The series `wrapped_before_valid` shows it:
   `probation` stays 1 on all three lines, so the code takes 20000 while the
-  source is still not valid, where the session, which 0 made valid, finds 20000
-  out of the acceptable range.
+  source is still not valid.
 
 # Reception statistics: Appendix A.1, A.3 and A.8
 
@@ -501,21 +491,22 @@ clamped_positive 2802 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 0, '0x1234567
 clamped_negative 2 [(2, 0, 1000, 0, '0x12345678'), (2, 0, 1001, 0, '0x12345678')]
 ```
 
-## How the session differs, on purpose
+## What the code does at the edges
 
-- As for A.1 above. The series here keep away from those differences, except
-  that a source reads 0 for each statistic until it is valid, where the code
-  computes them from `base_seq` and `received` of before.
-- The code of A.8 takes the first packet against a `transit` of 0. The
-  session has no packet before the one that makes the source valid: that
-  packet leaves the jitter at 0 and only sets the relative transit time. The
-  driver does the same.
-- The code keeps the jitter, 16 times scaled, in 32 bits, which wrap where the
-  difference of relative transit times passes 2^28. The session keeps it in 64
-  bits, which do not. The series stay below that.
-- Neither the code nor the session touches the jitter or the relative transit
-  time at a new packet sequence: the first packet of it updates the jitter
-  against the last packet before.
+- The statements of A.3 do not look at `probation`: before the source is
+  valid, they compute from `base_seq` and `received` as `init_seq` and
+  `update_seq` left them.
+- The code of A.8 compares each packet with the relative transit time of the
+  packet before, and `init_seq`, as printed, sets neither `transit` nor
+  `jitter`. The packet that makes the source valid has no packet before it:
+  the driver leaves the jitter at 0 for it and only keeps its relative transit
+  time.
+- The integer version of A.8 keeps the jitter, 16 times scaled, in the 32 bits
+  of `jitter` in `source`, which wrap where the difference of relative transit
+  times passes 2^28. The series stay below that.
+- Neither `init_seq` nor the code of A.8 touches the jitter or the relative
+  transit time at a new packet sequence: the first packet of it updates the
+  jitter against the last packet before.
 
 ## The fraction lost: Appendix A.3
 
