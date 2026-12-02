@@ -183,6 +183,11 @@ impl RtpPacket<'_> {
     /// Writes the packet at the start of `output`, and returns the octets
     /// written.
     ///
+    /// The padding is written with the octets it holds: zeros before the last
+    /// for a padding that [`Padding::new`] builds, and the octets as found for
+    /// a padding that [`RtpPacket::decode`] read. A packet that
+    /// [`RtpPacket::decode`] read from some octets is written as those octets.
+    ///
     /// # Errors
     ///
     /// [`OutputTooShort`] if `output` is shorter than
