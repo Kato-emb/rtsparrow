@@ -13,10 +13,10 @@ const MAX_CSRC_COUNT: usize = 15;
 /// profile may define instead (RFC 3550 §5.3): an octet of the marker and the
 /// payload type redefined, or additional fixed fields after the SSRC field.
 ///
-/// Every combination of field values is a valid fixed header. The version, the
-/// padding bit, the extension bit and the CSRC count are not fields: the
-/// version is always 2, and the other three follow from what comes after the
-/// fixed header, that is the padding, the header extension and the CSRC list.
+/// Every combination of field values is a valid fixed header. The version is
+/// not a field: it is always 2. The padding bit, the extension bit and the
+/// CSRC count describe what follows the fixed header in the packet, and the
+/// packet keeps them consistent with what actually follows.
 #[doc(alias = "fixed header")]
 #[expect(
     clippy::exhaustive_structs,
@@ -24,6 +24,17 @@ const MAX_CSRC_COUNT: usize = 15;
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RtpFixedHeader {
+    /// Whether the packet ends with padding octets that are not part of the
+    /// payload.
+    #[doc(alias = "P")]
+    pub padding: bool,
+    /// Whether exactly one header extension follows the fixed header and the
+    /// CSRC list.
+    #[doc(alias = "X")]
+    pub extension: bool,
+    /// The number of CSRC identifiers that follow the fixed header.
+    #[doc(alias = "CC")]
+    pub csrc_count: CsrcCount,
     /// The marker; a profile defines what it marks.
     #[doc(alias = "M")]
     pub marker: bool,
