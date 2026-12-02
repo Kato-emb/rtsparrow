@@ -1,7 +1,8 @@
 //! Properties of [`Session::handle_rtp_packet`],
-//! [`Session::handle_compound_rtcp_packet`], [`Session::poll_transmit`] and
-//! [`Session::poll_event`] that RFC 3550 §6.1, §6.2.1, §6.3.4, §6.3.5, §6.4.1
-//! and Appendix A.2 state for any series of datagrams and times.
+//! [`Session::handle_compound_rtcp_packet`], [`Session::poll_transmit`],
+//! [`Session::poll_event`], [`Session::poll_timeout`] and [`Session::leave`]
+//! that RFC 3550 §6.1, §6.2.1, §6.3.4, §6.3.5, §6.3.7, §6.4.1, §6.6 and
+//! Appendix A.2 state for any series of datagrams and times.
 //!
 //! The first octet of the input is the number of sources the session tracks;
 //! where it is odd, the session has an RTCP bandwidth of 1000 octets per
@@ -13,7 +14,9 @@
 //! times its upper six bits, or of 65536 octets where they are clear; two
 //! that give, in network byte order, the milliseconds since the datagram
 //! before; and two that give its length in network byte order. The last datagram is what is left when fewer
-//! octets remain than its length gives. Payload types 0 to 63 have a clock
+//! octets remain than its length gives. An RTP packet of no octet stands for
+//! a call to `leave` at its time, with the reason for leaving `REASON` where
+//! the upper six bits of its first octet are odd, and none otherwise. Payload types 0 to 63 have a clock
 //! rate of 8000 Hz, 64 to 111 of 90000 Hz, and 112 to 127 none. One run passes
 //! the datagrams in order and checks:
 //!
@@ -39,8 +42,10 @@
 //! 7. `poll_transmit` writes a compound RTCP packet exactly where a copy of
 //!    the session, given a buffer of 65536 octets, writes one and the buffer
 //!    is at least an empty receiver report and the source description of the
-//!    session long; fails exactly where the copy writes one and the buffer is
-//!    shorter, the error giving both lengths; and returns nothing otherwise
+//!    session long, and a goodbye of one source with the reason for leaving
+//!    more once `leave` has been called; fails exactly where the copy writes
+//!    one and the buffer is shorter, the error giving both lengths; and
+//!    returns nothing otherwise
 //! 8. the events taken out after each input, until `poll_event` returns
 //!    nothing, are: after an RTP packet, none; after a compound RTCP packet,
 //!    goodbyes, each of a source that a goodbye of it, found by following the
@@ -49,6 +54,13 @@
 //!    timeouts, each of a source tracked before it and not after it
 //! 9. every source marked as having received a BYE is one a goodbye event has
 //!    named
+//! 10. once `poll_timeout` has returned nothing, it returns nothing after
+//!     every input, and `poll_transmit` writes nothing
+//! 11. after `leave`, at most one compound RTCP packet is written, and it ends
+//!     with a goodbye of the SSRC of its receiver report alone, with the
+//!     reason for leaving of the first call; where no compound RTCP packet
+//!     was written before the first call, none is written after it, and
+//!     `poll_timeout` returns nothing from then on
 
 #![no_main]
 
@@ -59,7 +71,7 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp::packet::PayloadType;
 use rtsparrow_rtp::session::{
-    ClockRate, Cname, Config, Event, LowerLayerHeadersLen, RtcpBandwidth, Session,
+    ClockRate, Cname, Config, Event, LowerLayerHeadersLen, ReasonForLeaving, RtcpBandwidth, Session,
 };
 
 /// The packet type of a sender report.
@@ -79,7 +91,27 @@ const CNAME: &str = "fuzz@example.com";
 /// description, and its chunk of 4 of SSRC, the item of 2 and the CNAME, and
 /// 1 to 4 null octets that end it on a 32-bit boundary.
 const MINIMUM_LEN: usize = 8 + 4 + (4 + 2 + CNAME.len()) / 4 * 4 + 4;
+/// The reason for leaving of the calls to `leave` that give one.
+const REASON: &str = "fuzz over";
 
+/// The octets of a goodbye of one source: 4 of the RTCP header and 4 of the
+/// SSRC; with a reason for leaving, its length of 1 and its octets, with
+/// null octets to the next 32-bit boundary.
+fn goodbye_len(reason_for_leaving: Option<&str>) -> usize {
+    8 + reason_for_leaving.map_or(0, |reason| (1 + reason.len()).div_ceil(4) * 4)
+}
+
+/// Where a session stands with `leave`: not called, or called with the
+/// reason for leaving given, and whether a compound RTCP packet has been
+/// written since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    NotCalled,
+    Called {
+        reason_for_leaving: Option<&'static str>,
+        written_after: bool,
+    },
+}
 /// The first octet, the packet type and the octets of each RTCP packet of a
 /// compound RTCP packet, found by following the length fields, up to the
 /// first that does not fit.
@@ -197,6 +229,22 @@ fn check_written(compound: &[u8]) {
     }
 }
 
+/// Checks property 11 of a compound RTCP packet written after `leave`,
+/// called with `reason_for_leaving`, found by following its length fields.
+fn check_goodbye(compound: &[u8], reason_for_leaving: Option<&str>) {
+    let packets: Vec<_> = rtcp_packets(compound).collect();
+    let (&(_, _, report), _) = packets.split_first().unwrap();
+    let (&(first, packet_type, goodbye), _) = packets.split_last().unwrap();
+    assert_eq!((first & 0x1f, packet_type), (1, GOODBYE));
+    assert_eq!(goodbye[4..8], report[4..8]);
+    assert_eq!(goodbye.len(), goodbye_len(reason_for_leaving));
+    if let Some(reason) = reason_for_leaving {
+        assert_eq!(usize::from(goodbye[8]), reason.len());
+        assert_eq!(&goodbye[9..9 + reason.len()], reason.as_bytes());
+        assert!(goodbye[9 + reason.len()..].iter().all(|&octet| octet == 0));
+    }
+}
+
 fuzz_target!(|bytes: &[u8]| {
     let Some((&max_sources, mut rest)) = bytes.split_first() else {
         return;
@@ -230,6 +278,9 @@ fuzz_target!(|bytes: &[u8]| {
     let mut now = Duration::ZERO;
     let mut accepted: HashMap<u32, HashSet<u16>> = HashMap::new();
     let mut said_goodbye = HashSet::new();
+    let mut written_before_leave = false;
+    let mut leaving = Leaving::NotCalled;
+    let mut has_left = false;
     while let Some((&[kind, advance_high, advance_low, high, low], after_header)) =
         rest.split_first_chunk::<5>()
     {
@@ -238,7 +289,23 @@ fuzz_target!(|bytes: &[u8]| {
         rest = after;
         now += Duration::from_millis(u64::from(u16::from_be_bytes([advance_high, advance_low])));
         let before = marked(&session);
-        if kind & 1 == 1 {
+        if kind & 1 == 0 && datagram.is_empty() {
+            let reason_for_leaving = ((kind >> 2) % 2 == 1).then_some(REASON);
+            session.leave(
+                now,
+                reason_for_leaving
+                    .map(|reason| ReasonForLeaving::try_from(String::from(reason)).unwrap()),
+            );
+            if leaving == Leaving::NotCalled {
+                leaving = Leaving::Called {
+                    reason_for_leaving,
+                    written_after: false,
+                };
+            }
+            if !written_before_leave {
+                assert_eq!(session.poll_timeout(), None);
+            }
+        } else if kind & 1 == 1 {
             match session.handle_compound_rtcp_packet(now, datagram) {
                 Ok(()) => {
                     let last: HashMap<u32, (u64, u32)> = sender_reports(datagram)
@@ -309,26 +376,48 @@ fuzz_target!(|bytes: &[u8]| {
                 0 => buffer.len(),
                 units => units * 16,
             };
+            let minimum = match leaving {
+                Leaving::NotCalled => MINIMUM_LEN,
+                Leaving::Called {
+                    reason_for_leaving, ..
+                } => MINIMUM_LEN + goodbye_len(reason_for_leaving),
+            };
             loop {
                 let is_due = matches!(session.clone().poll_transmit(now, &mut buffer), Ok(Some(_)));
                 match session.poll_transmit(now, &mut buffer[..len]) {
                     Ok(Some(written)) => {
-                        assert!(is_due && len >= MINIMUM_LEN);
+                        assert!(is_due && len >= minimum);
                         assert!(written <= len);
                         check_written(&buffer[..written]);
+                        match &mut leaving {
+                            Leaving::NotCalled => written_before_leave = true,
+                            Leaving::Called {
+                                reason_for_leaving,
+                                written_after,
+                            } => {
+                                assert!(written_before_leave && !*written_after);
+                                *written_after = true;
+                                check_goodbye(&buffer[..written], *reason_for_leaving);
+                            }
+                        }
                     }
                     Ok(None) => {
                         assert!(!is_due);
                         break;
                     }
                     Err(error) => {
-                        assert!(is_due && len < MINIMUM_LEN);
-                        assert_eq!((error.required(), error.available()), (MINIMUM_LEN, len));
+                        assert!(is_due && len < minimum);
+                        assert_eq!((error.required(), error.available()), (minimum, len));
                         black_box(error.to_string());
                         break;
                     }
                 }
             }
         }
+        if has_left {
+            assert_eq!(session.poll_timeout(), None);
+            assert_eq!(session.clone().poll_transmit(now, &mut buffer), Ok(None));
+        }
+        has_left = session.poll_timeout().is_none();
     }
 });

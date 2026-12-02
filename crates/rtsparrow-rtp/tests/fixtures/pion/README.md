@@ -589,6 +589,8 @@ compare what the session writes with these octets.
 | `0024` | SSRC 1 to 31 of `0018`, in one receiver report |
 | `0025` | SSRC 32 of `0018` |
 | `0026` | SSRC 1, 2 and 3, each with extended highest sequence number received 1002 and every other field 0 |
+| `0027` | none, and a goodbye of 0x11131517 without a reason for leaving after the source description: the compound BYE packet |
+| `0028` | as `0027`, with the reason for leaving `camera malfunction` |
 
 `0020` to `0023` are the compound packets of three sources written with room
 for two report blocks (88 octets), which take turns; `0024` and `0025`, those
@@ -596,6 +598,7 @@ of 32 sources written with room for 31 blocks and then with room for all;
 `0026`, that of the three sources written with room for all after a subset
 that ended at source 2.
 They were added later, by the same program with those packets added; it wrote `0016.bin` to `0019.bin` again as the same octets.
+`0027` and `0028` were added later still, on 2026-12-02, with the goodbye that the program reads as well; it wrote `0016.bin` to `0026.bin` again as the same octets.
 
 The values come from the inputs of each test, as its comment works out; the
 interarrival jitter of `0017` is what the session reads of the source, which
@@ -666,6 +669,11 @@ func main() {
 							fmt.Printf("  chunk 0x%08x item %d %q\n", c.Source, i.Type, i.Text)
 						}
 					}
+				case *rtcp.Goodbye:
+					fmt.Printf(" BYE sources %d reason %q\n", len(p.Sources), p.Reason)
+					for _, s := range p.Sources {
+						fmt.Printf("  source 0x%08x\n", s)
+					}
 				default:
 					fmt.Printf(" %T\n", p)
 				}
@@ -710,6 +718,11 @@ func main() {
 		// Sources 1 to 3 after a subset that ended at 2, with room for all:
 		// in the order of their SSRC, at 1002.
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(1, 1002), block(2, 1002), block(3, 1002)}}, cname()},
+		// The compound BYE packet of a session that leaves: an empty receiver
+		// report, the source description, and a goodbye without a reason; and
+		// with one.
+		{&rtcp.ReceiverReport{SSRC: ssrc}, cname(), &rtcp.Goodbye{Sources: []uint32{ssrc}}},
+		{&rtcp.ReceiverReport{SSRC: ssrc}, cname(), &rtcp.Goodbye{Sources: []uint32{ssrc}, Reason: "camera malfunction"}},
 	}
 	for index, packets := range files {
 		data, err := rtcp.Marshal(packets)
@@ -866,4 +879,102 @@ written7.bin (112 octets):
   block ssrc 0x00000003 fraction 0 lost 0 highest 1002 jitter 0 lsr 0x00000000 dlsr 0
  SDES chunks 1
   chunk 0x11131517 item 1 "receiver@example.com"
+```
+
+### The compound BYE packets a session writes
+
+On 2026-12-02, a program that drives `rtsparrow_rtp::session` through its
+public API only, from a crate of its own that depends on this one by path,
+joined a session of the tests' seed and CNAME, wrote its first compound RTCP
+packet, left with no reason for leaving, with `camera malfunction`, with an
+empty one, and with one of 255 octets of `x`, and saved each compound BYE
+packet that `poll_transmit` then wrote (`written0.bin` to `written3.bin`).
+The first two were the same octets as `0027.bin` and `0028.bin`. Pion read,
+with the program above:
+
+```
+written0.bin (48 octets):
+ RR ssrc 0x11131517 blocks 0 extensions 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+ BYE sources 1 reason ""
+  source 0x11131517
+written1.bin (68 octets):
+ RR ssrc 0x11131517 blocks 0 extensions 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+ BYE sources 1 reason "camera malfunction"
+  source 0x11131517
+written2.bin (52 octets):
+ RR ssrc 0x11131517 blocks 0 extensions 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+ BYE sources 1 reason ""
+  source 0x11131517
+written3.bin (304 octets):
+ RR ssrc 0x11131517 blocks 0 extensions 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+ BYE sources 1 reason "x...x" (255 octets of x)
+  source 0x11131517
+```
+
+Pion reads an empty reason and no reason alike. aiortc 1.17.0, which reads no
+reason for leaving, read the other fields alike, with this program run as
+`python read_bye.py <files>` in the virtual environment of
+`../aiortc/README.md`:
+
+```python
+"""Read each compound RTCP packet file given with aiortc 1.17.0, and print every field it reads; aiortc reads no reason for leaving."""
+import pathlib, sys
+from aiortc.rtp import RtcpPacket, RtcpRrPacket, RtcpSdesPacket, RtcpByePacket
+for name in sys.argv[1:]:
+    data = pathlib.Path(name).read_bytes()
+    print(f"{pathlib.Path(name).name} ({len(data)} octets):")
+    for packet in RtcpPacket.parse(data):
+        if isinstance(packet, RtcpRrPacket):
+            print(f" RR ssrc {packet.ssrc:#010x} blocks {len(packet.reports)}")
+        elif isinstance(packet, RtcpSdesPacket):
+            print(f" SDES chunks {len(packet.chunks)}")
+            for chunk in packet.chunks:
+                for item_type, value in chunk.items:
+                    print(f"  chunk {chunk.ssrc:#010x} item {item_type} {value!r}")
+        elif isinstance(packet, RtcpByePacket):
+            print(f" BYE sources {[f'{s:#010x}' for s in packet.sources]}")
+        else:
+            print(f" {type(packet).__name__}")
+```
+
+```
+written0.bin (48 octets):
+ RR ssrc 0x11131517 blocks 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+ BYE sources ['0x11131517']
+written1.bin (68 octets):
+ RR ssrc 0x11131517 blocks 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+ BYE sources ['0x11131517']
+written2.bin (52 octets):
+ RR ssrc 0x11131517 blocks 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+ BYE sources ['0x11131517']
+written3.bin (304 octets):
+ RR ssrc 0x11131517 blocks 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 b'receiver@example.com'
+ BYE sources ['0x11131517']
+```
+
+tcpdump 4.99.6, given the files wrapped in UDP as `../ffmpeg/README.md`
+describes, read the length in octets of the source description and of the
+goodbye, and so where each RTCP packet ends:
+
+```
+ rr sdes 32 bye 8
+ rr sdes 32 bye 28
+ rr sdes 32 bye 12
+ rr sdes 32 bye 264
 ```

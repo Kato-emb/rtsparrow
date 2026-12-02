@@ -9,6 +9,9 @@ use super::random::Xoshiro256PlusPlus;
 
 /// Nanoseconds in a second.
 const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
+/// The members from which a participant that leaves holds back its BYE packet
+/// by the BYE backoff algorithm (RFC 3550 §6.3.7).
+const BYE_BACKOFF_MEMBERS: usize = 50;
 /// The minimum interval before the first compound RTCP packet is
 /// transmitted, in nanoseconds: 2.5 seconds (RFC 3550 §6.3.1).
 const INITIAL_MINIMUM_INTERVAL: u128 = 2_500_000_000;
@@ -28,14 +31,10 @@ const RANDOMIZATION_DENOMINATOR: u128 = 1 << 32;
 /// each other.
 const RANDOMIZATION_TIMES_COMPENSATION: u128 = RANDOMIZATION_DENOMINATOR * COMPENSATION_NUMERATOR;
 
-/// The state a participant keeps to transmit its compound RTCP packets.
+/// The state a participant keeps to transmit its compound RTCP packets while
+/// it is a member of the session.
 #[derive(Debug, Clone)]
-pub(super) struct Transmission {
-    /// The source of the randomization of the interval.
-    random: Xoshiro256PlusPlus,
-    rtcp_bandwidth: Option<RtcpBandwidth>,
-    /// What each compound RTCP packet travels under, counted in its size.
-    lower_layer_headers_len: LowerLayerHeadersLen,
+pub(super) struct TransmissionTimer {
     /// The last time an RTCP packet was transmitted: `tp`; the time of
     /// joining before the first.
     last_transmitted: Duration,
@@ -76,35 +75,31 @@ pub(super) struct Membership {
     pub(super) senders: usize,
 }
 
-impl Transmission {
+impl TransmissionTimer {
     /// The state of a participant that joins at `now`, drawing from `random`,
-    /// whose first compound RTCP packet takes `first_len` octets under
-    /// lower-layer headers of `lower_layer_headers_len` (RFC 3550 §6.3.2):
-    /// the participant is the only member, and there is no sender.
+    /// whose first compound RTCP packet has a packet size of
+    /// `first_packet_size` octets (RFC 3550 §6.3.2): the participant is the
+    /// only member, and there is no sender.
     pub(super) fn join(
         now: Duration,
-        mut random: Xoshiro256PlusPlus,
+        random: &mut Xoshiro256PlusPlus,
         rtcp_bandwidth: Option<RtcpBandwidth>,
-        lower_layer_headers_len: LowerLayerHeadersLen,
-        first_len: usize,
+        first_packet_size: u64,
     ) -> Self {
         let membership = Membership {
             members: 1,
             senders: 0,
         };
         let scaled_average_compound_rtcp_packet_size =
-            packet_size(first_len, lower_layer_headers_len).saturating_mul(AVERAGE_SCALE);
-        let interval = calculated_interval(
+            first_packet_size.saturating_mul(AVERAGE_SCALE);
+        let interval = draw_interval(
+            random,
             membership,
             rtcp_bandwidth,
             scaled_average_compound_rtcp_packet_size,
             Sent::NotYet,
-            random.next_u32(),
         );
         Self {
-            random,
-            rtcp_bandwidth,
-            lower_layer_headers_len,
             last_transmitted: now,
             next_scheduled: now.saturating_add(interval),
             scaled_average_compound_rtcp_packet_size,
@@ -119,25 +114,16 @@ impl Transmission {
         self.next_scheduled
     }
 
-    /// Draws a random sample, and returns the calculated interval T
-    /// randomized with it (RFC 3550 §6.3.1).
-    fn draw_interval(&mut self, membership: Membership) -> Duration {
-        let random_sample = self.random.next_u32();
-        calculated_interval(
-            membership,
-            self.rtcp_bandwidth,
-            self.scaled_average_compound_rtcp_packet_size,
-            self.sent,
-            random_sample,
-        )
-    }
-
     /// The deterministic calculated interval Td, without the randomization
     /// and the compensation (RFC 3550 §6.3.1, step 3).
-    pub(super) fn deterministic_interval(&self, membership: Membership) -> Duration {
+    pub(super) fn deterministic_interval(
+        &self,
+        membership: Membership,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+    ) -> Duration {
         nanoseconds(deterministic_interval(
             membership,
-            self.rtcp_bandwidth,
+            rtcp_bandwidth,
             self.scaled_average_compound_rtcp_packet_size,
             self.sent,
         ))
@@ -145,18 +131,33 @@ impl Transmission {
 
     /// Takes the expiry of the transmission timer at `now`, with
     /// `membership` counted at `now`, and returns the calculated interval T
-    /// it draws first (RFC 3550 §6.3.6).
+    /// it draws first from `random` (RFC 3550 §6.3.6).
     ///
     /// A compound RTCP packet becomes due where that interval has passed
     /// since the last transmission; the next transmission is scheduled, with
     /// a second interval drawn where a packet becomes due; and the members
     /// are kept as `pmembers`.
-    pub(super) fn expire(&mut self, now: Duration, membership: Membership) -> Duration {
-        let interval = self.draw_interval(membership);
+    pub(super) fn expire(
+        &mut self,
+        now: Duration,
+        membership: Membership,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        random: &mut Xoshiro256PlusPlus,
+    ) -> Duration {
+        let mut draw = |sent| {
+            draw_interval(
+                random,
+                membership,
+                rtcp_bandwidth,
+                self.scaled_average_compound_rtcp_packet_size,
+                sent,
+            )
+        };
+        let interval = draw(self.sent);
         if self.last_transmitted.saturating_add(interval) <= now {
             self.due = Due::CompoundRtcpPacket;
             self.last_transmitted = now;
-            let next = self.draw_interval(membership);
+            let next = draw(self.sent);
             self.next_scheduled = now.saturating_add(next);
         } else {
             self.next_scheduled = self.last_transmitted.saturating_add(interval);
@@ -188,30 +189,266 @@ impl Transmission {
         self.due == Due::CompoundRtcpPacket
     }
 
-    /// Takes the compound RTCP packet of `len` octets transmitted (RFC 3550
-    /// §6.3.6).
-    pub(super) fn transmitted(&mut self, len: usize) {
+    /// Whether a compound RTCP packet has been transmitted.
+    pub(super) fn has_transmitted(&self) -> bool {
+        self.sent == Sent::AtLeastOnce
+    }
+
+    /// Takes the compound RTCP packet with a packet size of `packet_size`
+    /// octets transmitted (RFC 3550 §6.3.6).
+    pub(super) fn transmitted(&mut self, packet_size: u64) {
         self.due = Due::Nothing;
         self.sent = Sent::AtLeastOnce;
-        self.average_in(len);
+        average_in(
+            &mut self.scaled_average_compound_rtcp_packet_size,
+            packet_size,
+        );
     }
 
-    /// Takes a compound RTCP packet of `len` octets received (RFC 3550
-    /// §6.3.3).
-    pub(super) fn received(&mut self, len: usize) {
-        self.average_in(len);
+    /// Takes a compound RTCP packet with a packet size of `packet_size`
+    /// octets received (RFC 3550 §6.3.3).
+    pub(super) fn received(&mut self, packet_size: u64) {
+        average_in(
+            &mut self.scaled_average_compound_rtcp_packet_size,
+            packet_size,
+        );
+    }
+}
+
+/// When the BYE packet of a participant that leaves is to be transmitted.
+#[derive(Debug, Clone)]
+pub(super) enum ByeSchedule {
+    /// Now, and since `since`.
+    Due { since: Duration },
+    /// Once the BYE backoff algorithm lets it.
+    BackingOff(ByeBackoff),
+}
+
+impl ByeSchedule {
+    /// The schedule of the BYE packet of a participant that decides at `now`
+    /// to leave a session of `members` members, the participant counted,
+    /// with a compound BYE packet that has a packet size of `packet_size`
+    /// octets (RFC 3550 §6.3.7).
+    ///
+    /// With fewer than 50 members, the BYE packet is due at once, and no
+    /// random number is drawn. With 50 or more, it is held back by the BYE
+    /// backoff algorithm, which draws its first interval from `random`.
+    pub(super) fn start(
+        now: Duration,
+        members: usize,
+        random: &mut Xoshiro256PlusPlus,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        packet_size: u64,
+    ) -> Self {
+        // §6.3.7 leaves 50 members to either rule, and allows the BYE backoff
+        // algorithm with any number.
+        if members < BYE_BACKOFF_MEMBERS {
+            Self::Due { since: now }
+        } else {
+            Self::BackingOff(ByeBackoff::start(now, random, rtcp_bandwidth, packet_size))
+        }
     }
 
-    /// Updates the average compound RTCP packet size with a packet of `len`
-    /// octets, as `(1/16) * packet_size + (15/16) * avg_rtcp_size`, the
-    /// packet size counting the lower-layer headers.
-    fn average_in(&mut self, len: usize) {
-        // Scaled by 16, (1/16) * packet_size is packet_size itself. Below
-        // 2^59 octets, neither term saturates.
-        let scaled = &mut self.scaled_average_compound_rtcp_packet_size;
-        *scaled = packet_size(len, self.lower_layer_headers_len)
-            .saturating_add(scaled.saturating_mul(15) / AVERAGE_SCALE);
+    /// The time the BYE packet is scheduled for; once it is due, the time
+    /// from which it is.
+    pub(super) fn next_scheduled(&self) -> Duration {
+        match self {
+            Self::Due { since } => *since,
+            Self::BackingOff(backoff) => backoff.next_scheduled,
+        }
     }
+
+    /// Whether the BYE packet is to be transmitted.
+    pub(super) fn is_due(&self) -> bool {
+        matches!(self, Self::Due { .. })
+    }
+
+    /// Takes the expiry of the timer at `now`, drawing from `random` where
+    /// the BYE packet is held back (RFC 3550 §6.3.6, §6.3.7).
+    ///
+    /// The BYE packet becomes due where the interval drawn has passed since
+    /// the participant decided to leave; otherwise it is scheduled for that
+    /// interval after it. Once it is due, nothing changes.
+    pub(super) fn expire(
+        &mut self,
+        now: Duration,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        random: &mut Xoshiro256PlusPlus,
+    ) {
+        let Self::BackingOff(backoff) = self else {
+            return;
+        };
+        match backoff.expire(now, rtcp_bandwidth, random) {
+            ByeExpiry::Due => *self = Self::Due { since: now },
+            ByeExpiry::Rescheduled => {}
+        }
+    }
+
+    /// Takes a compound RTCP packet with a packet size of `packet_size`
+    /// octets received, that holds `bye_packets` BYE packets: where the BYE
+    /// packet is held back, each counts as a member, and the packet counts in
+    /// the average compound RTCP packet size where it holds any. Once the BYE
+    /// packet is due, nothing changes.
+    pub(super) fn received(&mut self, bye_packets: usize, packet_size: u64) {
+        match self {
+            Self::Due { .. } => {}
+            Self::BackingOff(backoff) => backoff.received(bye_packets, packet_size),
+        }
+    }
+}
+
+/// The state a participant keeps while it holds back its BYE packet so that
+/// many participants leaving at once do not flood the session with BYE
+/// packets.
+///
+/// BYE backoff algorithm, RFC 3550 §6.3.7
+#[derive(Debug, Clone)]
+pub(super) struct ByeBackoff {
+    /// The time the participant decided to leave: `tp`.
+    last_transmitted: Duration,
+    /// The time the BYE packet is scheduled for: `tn`.
+    next_scheduled: Duration,
+    /// The average compound RTCP packet size of the compound BYE packet and
+    /// the BYE packets received, scaled as that of [`TransmissionTimer`]:
+    /// `avg_rtcp_size`.
+    scaled_average_compound_rtcp_packet_size: u64,
+    /// `members` of RFC 3550 §6.3.7, which counts BYE packets instead: the
+    /// participant's own, and each received since it decided to leave.
+    bye_packets: usize,
+}
+
+/// What an expiry of the timer of a BYE packet held back finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ByeExpiry {
+    /// The BYE packet is to be transmitted.
+    Due,
+    /// The BYE packet is scheduled for a later time.
+    Rescheduled,
+}
+
+impl ByeBackoff {
+    /// The state of a participant that decides at `now` to leave, with a
+    /// compound BYE packet that has a packet size of `packet_size` octets,
+    /// drawing from `random` the interval its BYE packet is scheduled after.
+    ///
+    /// The participant counts itself as the only member, with no sender, and
+    /// as having sent no RTCP packet.
+    fn start(
+        now: Duration,
+        random: &mut Xoshiro256PlusPlus,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        packet_size: u64,
+    ) -> Self {
+        let bye_packets = 1;
+        let scaled_average_compound_rtcp_packet_size = packet_size.saturating_mul(AVERAGE_SCALE);
+        let interval = Self::draw_interval(
+            random,
+            rtcp_bandwidth,
+            bye_packets,
+            scaled_average_compound_rtcp_packet_size,
+        );
+        Self {
+            last_transmitted: now,
+            next_scheduled: now.saturating_add(interval),
+            scaled_average_compound_rtcp_packet_size,
+            bye_packets,
+        }
+    }
+
+    /// Takes the expiry of the timer at `now`, drawing the calculated
+    /// interval T from `random` (RFC 3550 §6.3.6, §6.3.7).
+    ///
+    /// The BYE packet becomes due where that interval has passed since the
+    /// participant decided to leave; otherwise it is scheduled for that
+    /// interval after it.
+    fn expire(
+        &mut self,
+        now: Duration,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        random: &mut Xoshiro256PlusPlus,
+    ) -> ByeExpiry {
+        let interval = Self::draw_interval(
+            random,
+            rtcp_bandwidth,
+            self.bye_packets,
+            self.scaled_average_compound_rtcp_packet_size,
+        );
+        let next = self.last_transmitted.saturating_add(interval);
+        // Due where `next` equals `now` too (§6.3.6, "less than or equal
+        // to"): rescheduled instead, the BYE packet would wait for a time
+        // that has already come, and the next expiry would draw again.
+        if next <= now {
+            ByeExpiry::Due
+        } else {
+            self.next_scheduled = next;
+            ByeExpiry::Rescheduled
+        }
+    }
+
+    /// Takes a compound RTCP packet with a packet size of `packet_size`
+    /// octets received, that holds `bye_packets` BYE packets: each counts as
+    /// a member, and the packet counts in the average compound RTCP packet
+    /// size where it holds any. Nothing changes where it holds none.
+    fn received(&mut self, bye_packets: usize, packet_size: u64) {
+        if bye_packets == 0 {
+            return;
+        }
+        self.bye_packets = self.bye_packets.saturating_add(bye_packets);
+        average_in(
+            &mut self.scaled_average_compound_rtcp_packet_size,
+            packet_size,
+        );
+    }
+
+    /// Draws from `random` the calculated interval T of the BYE backoff
+    /// algorithm: `bye_packets` counted as the members, no sender, no RTCP
+    /// packet sent, and the average compound RTCP packet size
+    /// `scaled_average_compound_rtcp_packet_size`, scaled by `AVERAGE_SCALE`.
+    fn draw_interval(
+        random: &mut Xoshiro256PlusPlus,
+        rtcp_bandwidth: Option<RtcpBandwidth>,
+        bye_packets: usize,
+        scaled_average_compound_rtcp_packet_size: u64,
+    ) -> Duration {
+        draw_interval(
+            random,
+            Membership {
+                members: bye_packets,
+                senders: 0,
+            },
+            rtcp_bandwidth,
+            scaled_average_compound_rtcp_packet_size,
+            Sent::NotYet,
+        )
+    }
+}
+
+/// Draws a random sample from `random`, and returns the calculated interval T
+/// randomized with it (RFC 3550 §6.3.1).
+fn draw_interval(
+    random: &mut Xoshiro256PlusPlus,
+    membership: Membership,
+    rtcp_bandwidth: Option<RtcpBandwidth>,
+    scaled_average_compound_rtcp_packet_size: u64,
+    sent: Sent,
+) -> Duration {
+    let random_sample = random.next_u32();
+    calculated_interval(
+        membership,
+        rtcp_bandwidth,
+        scaled_average_compound_rtcp_packet_size,
+        sent,
+        random_sample,
+    )
+}
+
+/// Updates the average compound RTCP packet size `scaled`, scaled by
+/// `AVERAGE_SCALE`, with a packet of `packet_size` octets, as `(1/16) *
+/// packet_size + (15/16) * avg_rtcp_size`.
+fn average_in(scaled: &mut u64, packet_size: u64) {
+    // Scaled by 16, (1/16) * packet_size is packet_size itself. Below
+    // 2^59 octets, neither term saturates.
+    *scaled = packet_size.saturating_add(scaled.saturating_mul(15) / AVERAGE_SCALE);
 }
 
 /// The time whose distance from `now` is that of `time` times `members /
@@ -244,7 +481,7 @@ fn nanoseconds(nanoseconds: u128) -> Duration {
 
 /// The size of a compound RTCP packet of `len` octets under lower-layer
 /// headers of `lower_layer_headers_len` (RFC 3550 §6.3).
-fn packet_size(len: usize, lower_layer_headers_len: LowerLayerHeadersLen) -> u64 {
+pub(super) fn packet_size(len: usize, lower_layer_headers_len: LowerLayerHeadersLen) -> u64 {
     u64::try_from(len)
         .unwrap_or(u64::MAX)
         .saturating_add(u64::from(lower_layer_headers_len.get()))
@@ -472,18 +709,18 @@ mod tests {
         // 108/16 + 15 * 68/16 = 70.5; 68 sent then gives 68/16 + 15 *
         // 70.5/16 = 70.34375, 1125.5 sixteenths, of which 1125 are kept.
         // Octets of compound RTCP packets under UDP over IPv4, 28 more each.
-        let mut transmission = Transmission::join(
+        let packet_size = |len| packet_size(len, LowerLayerHeadersLen::UDP_IPV4);
+        let mut timer = TransmissionTimer::join(
             Duration::ZERO,
-            Xoshiro256PlusPlus::from_seed([1; 32]),
+            &mut Xoshiro256PlusPlus::from_seed([1; 32]),
             None,
-            LowerLayerHeadersLen::UDP_IPV4,
-            40,
+            packet_size(40),
         );
-        let mut averages = vec![transmission.scaled_average_compound_rtcp_packet_size];
-        transmission.received(80);
-        averages.push(transmission.scaled_average_compound_rtcp_packet_size);
-        transmission.transmitted(40);
-        averages.push(transmission.scaled_average_compound_rtcp_packet_size);
+        let mut averages = vec![timer.scaled_average_compound_rtcp_packet_size];
+        timer.received(packet_size(80));
+        averages.push(timer.scaled_average_compound_rtcp_packet_size);
+        timer.transmitted(packet_size(40));
+        averages.push(timer.scaled_average_compound_rtcp_packet_size);
         assert_eq!(averages, [1088, 1128, 1125]);
     }
 
@@ -572,12 +809,11 @@ mod tests {
         /// it, and less than a nanosecond nearer; the rounding of the code to
         /// a picosecond adds one each way.
         fn matches(&self) -> bool {
-            let mut transmission = Transmission::join(
+            let mut transmission = TransmissionTimer::join(
                 Duration::ZERO,
-                Xoshiro256PlusPlus::from_seed([1; 32]),
+                &mut Xoshiro256PlusPlus::from_seed([1; 32]),
                 None,
-                LowerLayerHeadersLen::UDP_IPV4,
-                40,
+                packet_size(40, LowerLayerHeadersLen::UDP_IPV4),
             );
             transmission.next_scheduled = Duration::from_nanos(self.next_scheduled);
             transmission.last_transmitted = Duration::from_nanos(self.last_transmitted);
@@ -605,6 +841,197 @@ mod tests {
                     self.expected_last_transmitted,
                 )
         }
+    }
+
+    /// A participant that decides to leave, with the BYE backoff algorithm,
+    /// and what the code of RFC 3550 Appendix A.7 computed of it: the
+    /// interval its BYE packet is first scheduled after, the members and the
+    /// average compound RTCP packet size, scaled by 16, after `OnReceive` has
+    /// taken a BYE packet of each size received, and what `OnExpire` found at
+    /// `late` after that schedule; see tests/fixtures/rfc3550-appendix-a/README.md.
+    /// The intervals and times the code computed are in picoseconds, rounded.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct A7Bye {
+        rtcp_bandwidth: u32,
+        packet_size: u64,
+        current_time: Duration,
+        /// The octet the 32 octets of the seed of the random numbers repeat.
+        seed: u8,
+        late: Duration,
+        received: &'static [u64],
+        expected_interval: u128,
+        expected_bye_packets: usize,
+        expected_scaled_average_compound_rtcp_packet_size: u64,
+        /// The time the BYE packet is rescheduled for; `None` where it is due.
+        expected_rescheduled: Option<u128>,
+    }
+
+    const SIXTY_BYE_PACKETS: [u64; 60] = [104; 60];
+
+    const A7_BYES: [A7Bye; 7] = [
+        A7Bye {
+            rtcp_bandwidth: 500,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 1,
+            late: Duration::from_secs(0),
+            received: &[],
+            expected_interval: 1_042_131_400_936,
+            expected_bye_packets: 1,
+            expected_scaled_average_compound_rtcp_packet_size: 1664,
+            expected_rescheduled: Some(12_064_144_434_825),
+        },
+        A7Bye {
+            rtcp_bandwidth: 500,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 2,
+            late: Duration::from_secs(0),
+            received: &[],
+            expected_interval: 1_058_226_094_383,
+            expected_bye_packets: 1,
+            expected_scaled_average_compound_rtcp_packet_size: 1664,
+            expected_rescheduled: None,
+        },
+        A7Bye {
+            rtcp_bandwidth: 50,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 1,
+            late: Duration::from_secs(0),
+            received: &[120, 137],
+            expected_interval: 1_156_071_100_772,
+            expected_bye_packets: 3,
+            expected_scaled_average_compound_rtcp_packet_size: 1712,
+            expected_rescheduled: Some(17_067_630_544_840),
+        },
+        A7Bye {
+            rtcp_bandwidth: 50,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 2,
+            late: Duration::from_secs(0),
+            received: &SIXTY_BYE_PACKETS,
+            expected_interval: 1_173_925_480_703,
+            expected_bye_packets: 61,
+            expected_scaled_average_compound_rtcp_packet_size: 1664,
+            expected_rescheduled: Some(81_064_895_734_977),
+        },
+        A7Bye {
+            rtcp_bandwidth: 50,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 2,
+            late: Duration::from_secs(200),
+            received: &SIXTY_BYE_PACKETS,
+            expected_interval: 1_173_925_480_703,
+            expected_bye_packets: 61,
+            expected_scaled_average_compound_rtcp_packet_size: 1664,
+            expected_rescheduled: None,
+        },
+        A7Bye {
+            rtcp_bandwidth: u32::MAX,
+            packet_size: 104,
+            current_time: Duration::from_secs(10),
+            seed: 1,
+            late: Duration::from_secs(0),
+            received: &[104; 5],
+            expected_interval: 1_042_131_400_936,
+            expected_bye_packets: 6,
+            expected_scaled_average_compound_rtcp_packet_size: 1664,
+            expected_rescheduled: Some(12_064_144_434_825),
+        },
+        A7Bye {
+            rtcp_bandwidth: 1000,
+            packet_size: 360,
+            current_time: Duration::from_secs(100),
+            seed: 3,
+            late: Duration::from_secs(3),
+            received: &[360; 10],
+            expected_interval: 1_074_320_787_830,
+            expected_bye_packets: 11,
+            expected_scaled_average_compound_rtcp_packet_size: 5760,
+            expected_rescheduled: Some(104_410_461_035_190),
+        },
+    ];
+
+    impl A7Bye {
+        /// Whether the session, from the same decision to leave and the same
+        /// BYE packets, each received in a compound packet of its own, draws
+        /// the same intervals less the fractions dropped, counts the same
+        /// members and the same average, and finds the BYE packet due or
+        /// rescheduled for the same time.
+        fn matches(&self) -> bool {
+            let mut random = Xoshiro256PlusPlus::from_seed([self.seed; 32]);
+            let rtcp_bandwidth = Some(RtcpBandwidth::try_from(self.rtcp_bandwidth).unwrap());
+            let mut backoff = ByeBackoff::start(
+                self.current_time,
+                &mut random,
+                rtcp_bandwidth,
+                self.packet_size,
+            );
+            let picoseconds = |time: Duration| time.as_nanos().checked_mul(1000).unwrap();
+            let first = picoseconds(
+                backoff
+                    .next_scheduled
+                    .checked_sub(self.current_time)
+                    .unwrap(),
+            );
+            for &packet_size in self.received {
+                backoff.received(1, packet_size);
+            }
+            let counted = (
+                backoff.bye_packets,
+                backoff.scaled_average_compound_rtcp_packet_size,
+            );
+            let expiry = backoff.next_scheduled.checked_add(self.late).unwrap();
+            let outcome = backoff.expire(expiry, rtcp_bandwidth, &mut random);
+            let rescheduled = match (outcome, self.expected_rescheduled) {
+                (ByeExpiry::Due, None) => true,
+                (ByeExpiry::Rescheduled, Some(expected)) => {
+                    let decided = picoseconds(self.current_time);
+                    drops_only_fractions(
+                        picoseconds(backoff.next_scheduled)
+                            .checked_sub(decided)
+                            .unwrap(),
+                        expected.checked_sub(decided).unwrap(),
+                    )
+                }
+                (ByeExpiry::Due, Some(_)) | (ByeExpiry::Rescheduled, None) => false,
+            };
+            drops_only_fractions(first, self.expected_interval)
+                && counted
+                    == (
+                        self.expected_bye_packets,
+                        self.expected_scaled_average_compound_rtcp_packet_size,
+                    )
+                && rescheduled
+        }
+    }
+
+    #[test]
+    fn a_bye_packet_whose_interval_ends_at_the_expiry_is_due() {
+        // RFC 3550 §6.3.6: "If tp + T is less than or equal to tc". The
+        // expiry draws the next number of the generator, which a copy of it
+        // draws first.
+        let decided = Duration::from_secs(10);
+        let mut random = Xoshiro256PlusPlus::from_seed([1; 32]);
+        let mut backoff = ByeBackoff::start(decided, &mut random, None, 104);
+        let interval = ByeBackoff::draw_interval(
+            &mut random.clone(),
+            None,
+            backoff.bye_packets,
+            backoff.scaled_average_compound_rtcp_packet_size,
+        );
+        let expiry = decided.checked_add(interval).unwrap();
+        assert_eq!(backoff.expire(expiry, None, &mut random), ByeExpiry::Due);
+    }
+
+    #[test]
+    fn the_bye_backoff_algorithm_schedules_the_bye_packet_as_the_code_of_appendix_a7_less_the_fractions_dropped()
+     {
+        let not_matching: Vec<_> = A7_BYES.iter().filter(|bye| !bye.matches()).collect();
+        assert_eq!(not_matching, Vec::<&A7Bye>::new());
     }
 
     #[test]
