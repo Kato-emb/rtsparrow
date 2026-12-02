@@ -96,7 +96,7 @@ pub struct Session {
     clock_rates: [Option<ClockRate>; PAYLOAD_TYPES],
     sources: BTreeMap<u32, Source>,
     transmission: Transmission,
-    round_robin: RoundRobin,
+    reported: Reported,
 }
 
 impl Session {
@@ -121,7 +121,7 @@ impl Session {
             max_sources: config.max_sources,
             clock_rates: config.clock_rates,
             sources: BTreeMap::new(),
-            round_robin: RoundRobin::AllSourcesReported,
+            reported: Reported::AllSources,
         }
     }
 
@@ -394,7 +394,7 @@ impl Session {
                 compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
             })
         });
-        let report_blocks = self.round_robin.subset(candidates, fit);
+        let report_blocks = self.reported.subset(candidates, fit);
         let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
         let len = compound_len(&packets);
         let mut rest = dst;
@@ -801,19 +801,20 @@ impl core::error::Error for Rejected {
     }
 }
 
-/// Where the next subset of the sources to report starts, when their report
-/// blocks do not all fit in one compound RTCP packet.
+/// What the compound RTCP packets written so far reported: all sources they
+/// had a block for, or a subset, which tells where the next subset starts
+/// when the report blocks do not all fit in one compound packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoundRobin {
+enum Reported {
     /// The last compound packet reported all sources it had a block for, or
     /// none has been written: the next subset starts at the lowest SSRC.
-    AllSourcesReported,
+    AllSources,
     /// The last compound packet that reported a subset ended it at the
     /// source `last`: the next starts after it.
-    SubsetReported { last: Ssrc },
+    Subset { last: Ssrc },
 }
 
-impl RoundRobin {
+impl Reported {
     /// The report blocks to write of `candidates`, in the order of their
     /// SSRC, where `fit` of them fit: all, where all do; otherwise a subset,
     /// from the source after the last one of the last subset, back to the
@@ -825,12 +826,12 @@ impl RoundRobin {
         fit: usize,
     ) -> Vec<rtcp::ReceptionReportBlock> {
         if fit >= candidates.len() {
-            *self = Self::AllSourcesReported;
+            *self = Self::AllSources;
             return candidates;
         }
         let start = match *self {
-            Self::AllSourcesReported => 0,
-            Self::SubsetReported { last } => {
+            Self::AllSources => 0,
+            Self::Subset { last } => {
                 candidates.partition_point(|block| block.ssrc.get() <= last.get())
             }
         };
@@ -839,7 +840,7 @@ impl RoundRobin {
         candidates.rotate_left(start);
         candidates.truncate(fit);
         if let Some(last) = candidates.last() {
-            *self = Self::SubsetReported { last: last.ssrc };
+            *self = Self::Subset { last: last.ssrc };
         }
         candidates
     }
@@ -1691,7 +1692,7 @@ mod tests {
     /// room for two report blocks, each block of extended highest sequence
     /// number received as given and every other field 0: 1 and 2 at 1001; 3
     /// and 1 at 1002; 2 at 1002; 1 and 2 at 1003.
-    const PION_ROUND_ROBIN: [&[u8]; 4] = [
+    const PION_SUBSETS: [&[u8]; 4] = [
         include_bytes!("../tests/fixtures/pion/rtcp/0020.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0021.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0022.bin"),
@@ -1985,7 +1986,7 @@ mod tests {
         handle_all(&mut session, third);
         // Every source was reported last: from the lowest again.
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
-        let [first, from_third, second_alone, from_lowest] = PION_ROUND_ROBIN;
+        let [first, from_third, second_alone, from_lowest] = PION_SUBSETS;
         assert_eq!(
             written,
             [first, PION_EMPTY, from_third, second_alone, from_lowest].map(<[u8]>::to_vec)
