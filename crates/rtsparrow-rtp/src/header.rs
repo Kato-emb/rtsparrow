@@ -16,7 +16,7 @@ const MAX_CSRC_COUNT: usize = 15;
 ///
 /// Four fields of the header are not stored, so that no value can contradict
 /// another: the version is always 2, the CSRC count follows from the CSRC list
-/// (see [`csrc_count`](Self::csrc_count)), and the padding bit and the
+/// (see [`CsrcList::len`]), and the padding bit and the
 /// extension bit follow from whether the packet has padding and a header
 /// extension, which lie outside the header. Every combination of the stored
 /// values is a valid RTP header.
@@ -41,14 +41,6 @@ pub struct RtpHeader {
     pub ssrc: SsrcIdentifier,
     /// The contributing sources of the payload.
     pub csrc_list: CsrcList,
-}
-
-impl RtpHeader {
-    /// The number of identifiers in the CSRC list.
-    #[doc(alias = "CC")]
-    pub fn csrc_count(&self) -> CsrcCount {
-        self.csrc_list.count
-    }
 }
 
 /// The format of an RTP payload, as a value of 7 bits.
@@ -179,9 +171,9 @@ impl From<u32> for SsrcIdentifier {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CsrcList {
     // Why not a hand-written `PartialEq` and `Hash` over `as_slice`: the
-    // elements after `count` stay zero, so the derived ones compare the list.
+    // elements after `len` stay zero, so the derived ones compare the list.
     identifiers: [SsrcIdentifier; MAX_CSRC_COUNT],
-    count: CsrcCount,
+    len: u8,
 }
 
 impl CsrcList {
@@ -190,18 +182,21 @@ impl CsrcList {
     pub const fn new() -> Self {
         Self {
             identifiers: [SsrcIdentifier(0); MAX_CSRC_COUNT],
-            count: CsrcCount(0),
+            len: 0,
         }
     }
 
-    /// The number of identifiers in the list.
+    /// The number of identifiers in the list, which is the value of the CSRC
+    /// count field.
+    #[doc(alias = "CC")]
+    #[doc(alias = "CSRC count")]
     pub fn len(&self) -> usize {
-        usize::from(self.count.0)
+        usize::from(self.len)
     }
 
     /// Whether the list holds no identifier.
     pub fn is_empty(&self) -> bool {
-        self.count.0 == 0
+        self.len == 0
     }
 
     /// The identifiers, in the order of the list.
@@ -236,14 +231,15 @@ impl TryFrom<&[SsrcIdentifier]> for CsrcList {
     /// The list of `identifiers`, in their order, or an error if there are more
     /// than 15.
     fn try_from(identifiers: &[SsrcIdentifier]) -> Result<Self, Self::Error> {
-        let count = u8::try_from(identifiers.len())
-            .map_err(|_| CsrcCountOutOfRange(identifiers.len()))
-            .and_then(CsrcCount::try_from)?;
+        let len = u8::try_from(identifiers.len())
+            .ok()
+            .filter(|len| usize::from(*len) <= MAX_CSRC_COUNT)
+            .ok_or(CsrcCountOutOfRange(identifiers.len()))?;
         let mut list = Self::new();
         for (element, identifier) in list.identifiers.iter_mut().zip(identifiers) {
             *element = *identifier;
         }
-        list.count = count;
+        list.len = len;
         Ok(list)
     }
 }
@@ -254,35 +250,8 @@ impl fmt::Debug for CsrcList {
     }
 }
 
-/// The number of identifiers in a CSRC list, from 0 to 15.
-///
-/// CSRC count, RFC 3550 §5.1
-#[doc(alias = "CC")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CsrcCount(u8);
-
-impl CsrcCount {
-    /// The number, from 0 to 15.
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl TryFrom<u8> for CsrcCount {
-    type Error = CsrcCountOutOfRange;
-
-    /// The CSRC count `value`, or an error if it does not fit in 4 bits.
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if usize::from(value) <= MAX_CSRC_COUNT {
-            Ok(Self(value))
-        } else {
-            Err(CsrcCountOutOfRange(usize::from(value)))
-        }
-    }
-}
-
-/// A number of CSRC identifiers that does not fit in the 4 bits of the CSRC
-/// count.
+/// A number of CSRC identifiers that does not fit in a CSRC list, whose CSRC
+/// count has 4 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CsrcCountOutOfRange(usize);
 
@@ -338,12 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn csrc_count_fits_in_4_bits() {
-        assert_eq!(CsrcCount::try_from(15), Ok(CsrcCount(15)));
-        assert_eq!(CsrcCount::try_from(16), Err(CsrcCountOutOfRange(16)));
-    }
-
-    #[test]
     fn csrc_list_holds_up_to_15_identifiers_in_their_order() {
         assert_eq!(CsrcList::new(), CsrcList::try_from(identifiers(0)).unwrap());
         for count in [0, 2, 15] {
@@ -358,21 +321,6 @@ mod tests {
             CsrcList::try_from(identifiers(16)),
             Err(CsrcCountOutOfRange(16))
         );
-    }
-
-    #[test]
-    fn csrc_count_is_the_number_of_identifiers_in_the_csrc_list() {
-        for count in [0, 2, 15] {
-            let header = RtpHeader {
-                marker: false,
-                payload_type: PayloadType(0),
-                sequence_number: SequenceNumber(0),
-                timestamp: RtpTimestamp(0),
-                ssrc: SsrcIdentifier(0),
-                csrc_list: CsrcList::try_from(identifiers(count)).unwrap(),
-            };
-            assert_eq!(header.csrc_count(), CsrcCount(count));
-        }
     }
 
     #[test]
