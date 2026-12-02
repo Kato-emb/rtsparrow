@@ -250,7 +250,7 @@ impl Session {
             match packet.map_err(Rejected::InvalidRtcpPacket)? {
                 rtcp::Packet::SenderReport(report) => {
                     let is_tracked = self.sources.contains_key(&report.ssrc.get());
-                    if let Some(learned) = staged.source(report.ssrc, is_tracked) {
+                    if let Some(learned) = staged.stage(report.ssrc, is_tracked) {
                         learned.last_sender_report = Some(LastSenderReport {
                             ntp_timestamp: report.ntp_timestamp,
                             rtp_timestamp: report.rtp_timestamp,
@@ -266,7 +266,7 @@ impl Session {
                             .any(|item| item.item_type == rtcp::ItemType::CNAME)
                     }) {
                         let is_tracked = self.sources.contains_key(&chunk.ssrc.get());
-                        if let Some(learned) = staged.source(chunk.ssrc, is_tracked) {
+                        if let Some(learned) = staged.stage(chunk.ssrc, is_tracked) {
                             learned.cname = CnameReceipt::Received;
                         }
                     }
@@ -852,9 +852,11 @@ impl Staged {
         }
     }
 
-    /// What is learned of `ssrc`, where it is tracked (`is_tracked`) or fits;
-    /// `None` where it does not fit.
-    fn source(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
+    /// Stages the source `ssrc`, where it is tracked (`is_tracked`) or fits,
+    /// and returns what is learned of it. A source not tracked and not staged
+    /// before takes one of the room left; where none is left, it is not
+    /// staged, the first such source is recorded, and `None` is returned.
+    fn stage(&mut self, ssrc: Ssrc, is_tracked: bool) -> Option<&mut Learned> {
         match self.sources.entry(ssrc.get()) {
             Entry::Occupied(entry) => Some(entry.into_mut()),
             Entry::Vacant(entry) if is_tracked => Some(entry.insert(Learned::NOTHING)),
