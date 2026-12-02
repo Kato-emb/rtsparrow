@@ -37,20 +37,17 @@ dev-dependencies are free. An exception is added to the `EXCEPTIONS` table in
 
 ### Fuzzing
 
-The fuzz targets in `fuzz/`, one for each parser, need
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and the nightly the
-`fuzz` job of `.github/workflows/ci.yml` pins. Their seeds are the test data
-of the unit tests, which the job lists for each target; pass the directories
-after a corpus directory of your own:
+Each parser has a fuzz target in `fuzz/`, run with
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) on a pinned nightly by a
+`fuzz` job of `.github/workflows/ci.yml`, one per target. There is no parser
+yet: the first one adds `fuzz/`, with its target, and the job. A target's seeds
+are the test data of the unit tests, under `fixtures/`, which the job lists for
+each target; pass the directories after a corpus directory of your own:
 
 ```sh
-mkdir -p fuzz/corpus/rtp_packet
-cargo +nightly-2026-10-13 fuzz run rtp_packet --target x86_64-unknown-linux-gnu \
-  --sanitizer leak fuzz/corpus/rtp_packet \
-  crates/rtsparrow-rtp/tests/fixtures/ffmpeg/h264 \
-  crates/rtsparrow-rtp/tests/fixtures/ffmpeg/pcmu \
-  crates/rtsparrow-rtp/tests/fixtures/rtpdec/packets \
-  crates/rtsparrow-rtp/tests/fixtures/aiortc/packets \
+mkdir -p fuzz/corpus/<target>
+cargo +<nightly> fuzz run <target> --target x86_64-unknown-linux-gnu \
+  --sanitizer leak fuzz/corpus/<target> fixtures/<seeds> \
   -- -max_total_time=60
 ```
 

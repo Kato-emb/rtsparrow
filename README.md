@@ -9,7 +9,7 @@ async runtime, which the caller brings.
 
 | Crate | Holds |
 |---|---|
-| `rtsparrow-rtp` | RTP and RTCP packets, and the RTP session (RFC 3550) |
+| `rtsparrow-rtp` | Sans-IO RTP and RTCP (RFC 3550) |
 
 ## License
 
