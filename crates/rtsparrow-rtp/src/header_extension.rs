@@ -123,6 +123,8 @@ impl InvalidHeaderExtensionDataLength {
 
 impl fmt::Display for InvalidHeaderExtensionDataLength {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every stored length is invalid, so a whole number of words
+        // necessarily exceeds the range of the length field.
         if is_whole_words(self.0) {
             write!(
                 formatter,
@@ -212,8 +214,10 @@ mod tests {
     fn header_extension_gives_back_its_first_16_bits_and_data_as_given() {
         let octets = [0x22, 0x01, 0x02, 0x03];
         let extension = header_extension(0xbede, &octets);
-        assert_eq!(extension.extension_profile.get(), 0xbede);
-        assert_eq!(extension.data.as_bytes(), octets.as_slice());
+        assert_eq!(
+            (extension.extension_profile.get(), extension.data.as_bytes()),
+            (0xbede, octets.as_slice())
+        );
     }
 
     #[test]
