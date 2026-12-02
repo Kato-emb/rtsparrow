@@ -15,10 +15,9 @@ static ZEROS: [u8; MAX_OCTET_COUNT as usize - 1] = [0; MAX_OCTET_COUNT as usize 
 /// RTP packet, RFC 3550 §3
 ///
 /// The packet gives every field of the RTP header (RFC 3550 §5.1) but the
-/// version. The padding bit and the extension bit are not stored, so that they
-/// cannot contradict the packet: see [`RtpPacket::padding_bit`] and
-/// [`RtpPacket::extension_bit`]. Every combination of the parts is a valid RTP
-/// packet, an empty payload among them.
+/// version: [`RtpPacket::padding_bit`] reports whether the packet has padding,
+/// and [`RtpPacket::extension_bit`] whether it has a header extension. Every
+/// combination of the parts is a valid RTP packet, an empty payload among them.
 #[doc(alias = "RTP data packet")]
 #[expect(
     clippy::exhaustive_structs,
@@ -38,13 +37,15 @@ pub struct RtpPacket<'a> {
 }
 
 impl RtpPacket<'_> {
-    /// Whether the packet has padding octets at the end.
+    /// Whether the packet has padding octets at the end: whether
+    /// [`padding`](RtpPacket::padding) is present.
     #[doc(alias = "P")]
     pub fn padding_bit(&self) -> bool {
         self.padding.is_some()
     }
 
-    /// Whether the RTP header is followed by a header extension.
+    /// Whether the RTP header is followed by a header extension: whether
+    /// [`header_extension`](RtpPacket::header_extension) is present.
     #[doc(alias = "X")]
     pub fn extension_bit(&self) -> bool {
         self.header_extension.is_some()
@@ -58,6 +59,7 @@ impl RtpPacket<'_> {
 ///
 /// It borrows the octets without interpreting them, and two values are equal
 /// when their octets are.
+#[doc(alias = "payload data")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RtpPayload<'a>(&'a [u8]);
 
@@ -94,8 +96,8 @@ impl fmt::Debug for RtpPayload<'_> {
 /// packet keeps the octets it was found with. Two paddings are equal when
 /// their octets are.
 ///
-/// The last octet is not stored, so that it cannot contradict the number of
-/// octets: see [`Padding::octet_count`].
+/// [`Padding::octet_count`] gives the number of padding octets, counting the
+/// last.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Padding<'a>(&'a [u8]);
 
