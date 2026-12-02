@@ -602,6 +602,20 @@ report 0 2 2
 report 64 4 3
 ```
 
+The test of a source left out of a report gives the same program the
+packets of `lost` with reports after the third and the seventh packet only:
+the session writes a compound RTCP packet after the fifth too, but with room
+for no report block, so the source is not reported there:
+
+```
+lost, left out after 1005: 1000 0 0 1001 160 160 1002 320 320 report 1004 640 640 1005 800 800 1008 1280 1280 1009 1440 1440 report
+```
+
+```
+report 0 2 2
+report 109 7 4
+```
+
 The code computes a fraction at every report. The session writes a report
 block for the source only where a packet has been received since the last
 report, so the test expects no block where `received_interval` is 0, and the

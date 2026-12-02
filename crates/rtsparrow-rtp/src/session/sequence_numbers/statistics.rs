@@ -247,7 +247,9 @@ mod tests {
     use super::*;
     use crate::packet::Packet;
     use crate::packet::Ssrc;
-    use crate::session::tests::{SSRC, config, next_compound_rtcp_packet, report_blocks};
+    use crate::session::tests::{
+        SSRC, config, next_compound_rtcp_packet, next_compound_rtcp_packet_within, report_blocks,
+    };
     use crate::session::{Session, Source};
 
     /// What a session returned for a packet, and what it reads of the source
@@ -574,6 +576,43 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn a_source_left_out_of_a_report_counts_its_fraction_lost_from_the_last_block_written_for_it() {
+        // Output of the code of RFC 3550 Appendix A.3, with the packets of the
+        // series `lost` and reports after the third and the seventh: the
+        // compound RTCP packet after the fifth has room for no report block,
+        // and the source is not reported there; see
+        // tests/fixtures/rfc3550-appendix-a/README.md.
+        let reports = [A3Report::new(0, 2, 2), A3Report::new(109, 7, 4)];
+        let packets = packets(include_bytes!(
+            "../../../tests/fixtures/rfc3550-appendix-a/packets/lost.bin"
+        ));
+        let mut session = Session::join(Duration::ZERO, config());
+        let mut fractions = vec![];
+        for (index, bytes) in packets.iter().enumerate() {
+            let _ = session.handle_rtp_packet(Duration::ZERO, bytes);
+            let room = match index {
+                2 | 6 => 1500,
+                4 => 40,
+                _ => continue,
+            };
+            let (_, compound) = next_compound_rtcp_packet_within(&mut session, room);
+            fractions.push(
+                report_blocks(&compound)
+                    .first()
+                    .map(|block| block.fraction_lost),
+            );
+        }
+        assert_eq!(
+            fractions,
+            [
+                reports.first().and_then(A3Report::fraction_lost),
+                None,
+                reports.get(1).and_then(A3Report::fraction_lost),
+            ]
+        );
     }
 
     #[test]
