@@ -10,4 +10,5 @@ repository (the tag `first-implementation`). The tests, functions, and fuzz
 targets that the READMEs name are those of that implementation, and are no
 longer in the tree. The bytes do not depend on it: they come from the
 implementations above, and stay the reference for what the code reads and
-writes.
+writes. The programs that used that implementation's API, and the records of
+what it wrote, were removed; they are kept under the tag.
