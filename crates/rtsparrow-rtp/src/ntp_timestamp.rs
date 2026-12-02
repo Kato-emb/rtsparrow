@@ -42,7 +42,7 @@ impl NtpTimestamp {
 
     /// The middle 32 bits: the low 16 bits of the integer part and the high 16
     /// bits of the fractional part.
-    pub fn compact(self) -> CompactNtpTimestamp {
+    pub fn to_compact(self) -> CompactNtpTimestamp {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the middle 32 bits are kept, the high 16 dropped"
@@ -266,7 +266,7 @@ mod tests {
     // The last SR timestamp aiortc keeps for the same NTP timestamps; the
     // README in fixtures/aiortc tells how it was taken.
     #[test]
-    fn compact_keeps_the_middle_32_bits() {
+    fn to_compact_keeps_the_middle_32_bits() {
         let cases = [
             (0xeeb8_0d92_d8d4_fdf3, 0x0d92_d8d4),
             (0xeeb8_0d97_d999_9999, 0x0d97_d999),
@@ -278,7 +278,7 @@ mod tests {
         ];
         for (bits, middle) in cases {
             assert_eq!(
-                NtpTimestamp::from(bits).compact(),
+                NtpTimestamp::from(bits).to_compact(),
                 CompactNtpTimestamp::from(middle),
                 "{bits:#018x}"
             );
