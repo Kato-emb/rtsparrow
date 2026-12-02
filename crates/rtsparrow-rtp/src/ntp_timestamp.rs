@@ -94,12 +94,10 @@ impl From<std::time::SystemTime> for NtpTimestamp {
             Ok(since_unix_epoch) => Self::from_unix(since_unix_epoch),
             Err(error) => {
                 let before_unix_epoch = error.duration();
-                // Rounding the distance down would round the time up, after
-                // the instant it stands for: the fraction is rounded up here.
                 let fractional_part = (u64::from(before_unix_epoch.subsec_nanos()) << 32)
                     .div_ceil(NANOSECONDS_PER_SECOND);
                 let distance = (before_unix_epoch.as_secs() << 32).wrapping_add(fractional_part);
-                Self((UNIX_EPOCH).wrapping_sub(distance))
+                Self(UNIX_EPOCH.wrapping_sub(distance))
             }
         }
     }
@@ -218,17 +216,18 @@ mod tests {
         }
     }
 
-    // 1 ns before 1970 is 2,208,988,799 s and 999,999,999 ns after 1900:
-    // 4,294,967,291.70... units of 2^-32 seconds, rounded down.
+    // 100 ns before 1970 is 2,208,988,799 s and 999,999,900 ns after 1900:
+    // 4,294,966,866.50... units of 2^-32 seconds, rounded down. A step of
+    // 100 ns is the finest a `SystemTime` on Windows holds.
     #[cfg(feature = "std")]
     #[test]
     fn a_system_time_before_1970_rounds_its_fraction_down_to_the_earlier_time() {
         let time = std::time::SystemTime::UNIX_EPOCH
-            .checked_sub(Duration::from_nanos(1))
+            .checked_sub(Duration::from_nanos(100))
             .unwrap();
         assert_eq!(
             NtpTimestamp::from(time),
-            NtpTimestamp::from((2_208_988_799 << 32) | 4_294_967_291)
+            NtpTimestamp::from((2_208_988_799 << 32) | 4_294_966_866)
         );
     }
 
