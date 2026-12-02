@@ -70,7 +70,8 @@ pub(crate) fn violations(source: &str) -> Vec<Violation> {
     violations
 }
 
-fn is_identifier(character: char) -> bool {
+/// Whether `character` can be part of an identifier.
+pub(crate) fn is_identifier(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 

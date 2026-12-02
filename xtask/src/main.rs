@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask check                # every check
 //! cargo xtask check dependencies
+//! cargo xtask check byte-order
 //! cargo xtask check todo
 //! cargo xtask check pr-body        # the description in PR_BODY
 //! ```
@@ -13,6 +14,7 @@
 //! Each violation is printed to standard error, and the process exits with a
 //! non-zero status when there is any.
 
+mod byte_order;
 mod dependencies;
 mod pr_body;
 mod todo;
@@ -22,7 +24,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 
-const USAGE: &str = "usage: cargo xtask check [dependencies | todo | pr-body]";
+const USAGE: &str = "usage: cargo xtask check [dependencies | todo | byte-order | pr-body]";
 
 /// The environment variable that holds the description of a pull request.
 const PR_BODY: &str = "PR_BODY";
@@ -32,6 +34,7 @@ const PR_BODY: &str = "PR_BODY";
 enum Check {
     Dependencies,
     Todo,
+    ByteOrder,
     PrBody,
 }
 
@@ -73,9 +76,10 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["check"] => &[Check::Dependencies, Check::Todo],
+        ["check"] => &[Check::Dependencies, Check::Todo, Check::ByteOrder],
         ["check", "dependencies"] => &[Check::Dependencies],
         ["check", "todo"] => &[Check::Todo],
+        ["check", "byte-order"] => &[Check::ByteOrder],
         ["check", "pr-body"] => &[Check::PrBody],
         _ => {
             eprintln!("{USAGE}");
@@ -90,6 +94,7 @@ fn main() -> ExitCode {
         let found = match check {
             Check::Dependencies => run_dependencies(workspace_root),
             Check::Todo => run_todo(workspace_root),
+            Check::ByteOrder => run_byte_order(workspace_root),
             Check::PrBody => env::var(PR_BODY)
                 .map_err(|_| Error::Environment(PR_BODY))
                 .map(|description| {
@@ -138,20 +143,42 @@ fn run_dependencies(workspace_root: &Path) -> Result<Vec<String>, Error> {
 }
 
 fn run_todo(workspace_root: &Path) -> Result<Vec<String>, Error> {
+    run_source_check(workspace_root, |_| true, todo::violations)
+}
+
+fn run_byte_order(workspace_root: &Path) -> Result<Vec<String>, Error> {
+    run_source_check(
+        workspace_root,
+        byte_order::is_checked,
+        byte_order::violations,
+    )
+}
+
+/// Runs `violations` on each `.rs` file of the workspace whose path from the
+/// workspace root `is_checked` keeps, and prefixes each violation with that
+/// path.
+fn run_source_check<Violation: fmt::Display>(
+    workspace_root: &Path,
+    is_checked: fn(&Path) -> bool,
+    violations: fn(&str) -> Vec<Violation>,
+) -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     collect_rust_files(workspace_root, &mut files)?;
-    let mut violations = Vec::new();
+    let mut found = Vec::new();
     for file in files {
+        let relative = file.strip_prefix(workspace_root).unwrap_or(&file);
+        if !is_checked(relative) {
+            continue;
+        }
         let source = std::fs::read_to_string(&file)
             .map_err(|error| Error::Read(file.clone(), error.to_string()))?;
-        let relative = file.strip_prefix(workspace_root).unwrap_or(&file);
-        violations.extend(
-            todo::violations(&source)
+        found.extend(
+            violations(&source)
                 .iter()
                 .map(|violation| format!("{}:{violation}", relative.display())),
         );
     }
-    Ok(violations)
+    Ok(found)
 }
 
 /// Collects the `.rs` files under `directory`, in path order, leaving out
