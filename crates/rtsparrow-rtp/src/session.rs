@@ -394,7 +394,7 @@ impl Session {
                 compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
             })
         });
-        let report_blocks = self.reported.subset(candidates, fit);
+        let (report_blocks, reported) = self.reported.subset(candidates, fit);
         let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
         let len = compound_len(&packets);
         let mut rest = dst;
@@ -413,6 +413,7 @@ impl Session {
                 source.reported();
             }
         }
+        self.reported = reported;
         self.transmission.transmitted(len);
         Ok(Some(len))
     }
@@ -816,20 +817,19 @@ enum Reported {
 
 impl Reported {
     /// The report blocks to write of `candidates`, in the order of their
-    /// SSRC, where `fit` of them fit: all, where all do; otherwise a subset,
-    /// from the source after the last one of the last subset, back to the
-    /// lowest after the highest. Where no block fits, the next subset starts
-    /// where it would have.
+    /// SSRC, where `fit` of them fit, and what is reported after they are
+    /// written: all of them, where all fit; otherwise a subset, from the
+    /// source after the last one of the last subset, back to the lowest after
+    /// the highest. Where no block fits, what is reported stays as it is.
     fn subset(
-        &mut self,
+        self,
         mut candidates: Vec<rtcp::ReceptionReportBlock>,
         fit: usize,
-    ) -> Vec<rtcp::ReceptionReportBlock> {
+    ) -> (Vec<rtcp::ReceptionReportBlock>, Self) {
         if fit >= candidates.len() {
-            *self = Self::AllSources;
-            return candidates;
+            return (candidates, Self::AllSources);
         }
-        let start = match *self {
+        let start = match self {
             Self::AllSources => 0,
             Self::Subset { last } => {
                 candidates.partition_point(|block| block.ssrc.get() <= last.get())
@@ -839,10 +839,10 @@ impl Reported {
         // not panic.
         candidates.rotate_left(start);
         candidates.truncate(fit);
-        if let Some(last) = candidates.last() {
-            *self = Self::Subset { last: last.ssrc };
-        }
-        candidates
+        let reported = candidates
+            .last()
+            .map_or(self, |last| Self::Subset { last: last.ssrc });
+        (candidates, reported)
     }
 }
 
