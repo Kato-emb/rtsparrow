@@ -9,9 +9,10 @@
 //! five octets: one whose lowest bit marks a compound RTCP packet where it is
 //! set and an RTP packet where it is clear, and whose next bit, where it is
 //! set, passes the time to `handle_timeout` after the datagram and takes every
-//! compound RTCP packet `poll_transmit` writes; two that give, in network byte
-//! order, the milliseconds since the datagram before; and two that give its
-//! length in network byte order. The last datagram is what is left when fewer
+//! compound RTCP packet `poll_transmit` writes, into a buffer of 16 octets
+//! times its upper six bits, or of 65536 octets where they are clear; two
+//! that give, in network byte order, the milliseconds since the datagram
+//! before; and two that give its length in network byte order. The last datagram is what is left when fewer
 //! octets remain than its length gives. Payload types 0 to 63 have a clock
 //! rate of 8000 Hz, 64 to 111 of 90000 Hz, and 112 to 127 none. One run passes
 //! the datagrams in order and checks:
@@ -28,13 +29,16 @@
 //!    source that sent one in it, found by following the length fields, holds
 //!    the NTP timestamp and RTP timestamp of the last one, received at the
 //!    time the datagram arrived
-//! 6. each compound RTCP packet written fits in a buffer of 65536 octets, and,
-//!    found by following its length fields: is a multiple of 32 bits long; is
-//!    as long as the lengths of its RTCP packets add up to; starts with a
-//!    receiver report, from the SSRC of the source description; holds
+//! 6. each compound RTCP packet written fits in the buffer it is written to,
+//!    and, found by following its length fields: is a multiple of 32 bits
+//!    long; is as long as the lengths of its RTCP packets add up to; starts
+//!    with a receiver report, from the SSRC of the source description; holds
 //!    receiver reports whose length is that of the report blocks their
 //!    reception report count gives; and holds a source description of one
 //!    chunk with a CNAME item of the CNAME of the session
+//! 7. `poll_transmit` fails exactly where the buffer is shorter than an empty
+//!    receiver report and the source description of the session, and the
+//!    error gives both lengths
 
 #![no_main]
 
@@ -58,6 +62,11 @@ const SOURCE_DESCRIPTION: u8 = 202;
 const CNAME_ITEM: u8 = 1;
 /// The CNAME of the session.
 const CNAME: &str = "fuzz@example.com";
+/// The octets of an empty receiver report and a source description of the
+/// CNAME: 8 of the receiver report; 4 of the RTCP header of the source
+/// description, and its chunk of 4 of SSRC, the item of 2 and the CNAME, and
+/// 1 to 4 null octets that end it on a 32-bit boundary.
+const MINIMUM_LEN: usize = 8 + 4 + (4 + 2 + CNAME.len()) / 4 * 4 + 4;
 
 /// The SSRC, NTP timestamp and RTP timestamp of each sender report of a
 /// compound RTCP packet, found by following the length fields.
@@ -209,8 +218,24 @@ fuzz_target!(|bytes: &[u8]| {
         }
         if kind & 2 == 2 {
             session.handle_timeout(now);
-            while let Some(len) = session.poll_transmit(now, &mut buffer).unwrap() {
-                check_written(&buffer[..len]);
+            let len = match usize::from(kind >> 2) {
+                0 => buffer.len(),
+                units => units * 16,
+            };
+            loop {
+                match session.poll_transmit(now, &mut buffer[..len]) {
+                    Ok(Some(written)) => {
+                        assert!(written <= len);
+                        check_written(&buffer[..written]);
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        assert!(len < MINIMUM_LEN);
+                        assert_eq!((error.required(), error.available()), (MINIMUM_LEN, len));
+                        black_box(error.to_string());
+                        break;
+                    }
+                }
             }
         }
     }

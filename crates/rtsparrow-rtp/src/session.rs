@@ -96,6 +96,7 @@ pub struct Session {
     clock_rates: [Option<ClockRate>; PAYLOAD_TYPES],
     sources: BTreeMap<u32, Source>,
     transmission: Transmission,
+    round_robin: RoundRobin,
 }
 
 impl Session {
@@ -120,6 +121,7 @@ impl Session {
             max_sources: config.max_sources,
             clock_rates: config.clock_rates,
             sources: BTreeMap::new(),
+            round_robin: RoundRobin::AllSourcesReported,
         }
     }
 
@@ -335,15 +337,29 @@ impl Session {
     ///
     /// The compound packet is a receiver report from the SSRC of the session,
     /// with a reception report block for each source an RTP packet has been
-    /// counted from since the last report, in the order of their SSRC; more
-    /// receiver reports follow where there are more than 31 blocks, and
-    /// without any, the receiver report is empty. A source description of the
-    /// CNAME of [`Config::new`] ends it. The delay since last SR of each block
-    /// runs to `now`, and saturates where it does not fit in 32 bits.
+    /// counted from since it was last reported; more receiver reports follow
+    /// where there are more than 31 blocks, and without any, the receiver
+    /// report is empty. A source description of the CNAME of [`Config::new`]
+    /// ends it. The delay since last SR of each block runs to `now`, and
+    /// saturates where it does not fit in 32 bits.
+    ///
+    /// The length of `dst` bounds the compound packet. Where the blocks of
+    /// all those sources fit, they are written in the order of their SSRC.
+    /// Where they do not, a subset is written: as many as fit, in the order
+    /// of their SSRC and back to the lowest after the highest, from the
+    /// source after the last one of the last subset written; from the lowest
+    /// where every block has been written since. A compound packet with room
+    /// for no block leaves where the next subset starts as it is. So over the
+    /// compound packets that follow, every source is reported. The source
+    /// description is always written. A source not written keeps what it is
+    /// reported against, so the fraction lost of its next block counts from
+    /// the last block written for it; and it stays among those to report,
+    /// though no RTP packet comes from it.
     ///
     /// # Errors
     ///
-    /// [`BufferTooSmall`] where the compound packet does not fit in `dst`.
+    /// [`BufferTooSmall`] where `dst` is shorter than an empty receiver
+    /// report and the source description.
     /// Nothing is written, and the compound packet stays due, to be written
     /// by a later call with `dst` large enough; its report blocks are those
     /// of that call. The transmission timer counts from the time the packet
@@ -358,34 +374,47 @@ impl Session {
         if !self.transmission.is_due() {
             return Ok(None);
         }
-        let report_blocks: Vec<rtcp::ReceptionReportBlock> = self
-            .sources
-            .iter()
-            .filter_map(|(&ssrc, source)| source.reception_report_block(Ssrc::from(ssrc), now))
-            .collect();
-        let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
-        let required = compound_len(&packets);
+        let required = compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, &[]));
         if dst.len() < required {
             return Err(BufferTooSmall {
                 required,
                 available: dst.len(),
             });
         }
+        let candidates: Vec<rtcp::ReceptionReportBlock> = self
+            .sources
+            .iter()
+            .filter_map(|(&ssrc, source)| source.reception_report_block(Ssrc::from(ssrc), now))
+            .collect();
+        let counts: Vec<usize> = (1..=candidates.len()).collect();
+        // The compound packet grows with each block it holds, so the counts
+        // that fit in `dst` come before those that do not.
+        let fit = counts.partition_point(|&count| {
+            candidates.get(..count).is_some_and(|blocks| {
+                compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
+            })
+        });
+        let report_blocks = self.round_robin.subset(candidates, fit);
+        let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
+        let len = compound_len(&packets);
         let mut rest = dst;
         for packet in &packets {
             // Every value the packets carry was checked before: the CNAME
             // by `Cname`, at most 31 report blocks to a receiver report, each
             // cumulative number of packets lost clamped to 24 bits; and `dst`
-            // holds the length of them all. So no encoding fails.
+            // holds the length of them all, as `fit` was counted. So no
+            // encoding fails.
             let written = packet.encode(rest).unwrap_or_default();
             rest = rest.get_mut(written..).unwrap_or_default();
         }
         drop(packets);
-        for source in self.sources.values_mut() {
-            source.reported();
+        for block in &report_blocks {
+            if let Some(source) = self.sources.get_mut(&block.ssrc.get()) {
+                source.reported();
+            }
         }
-        self.transmission.transmitted(required);
-        Ok(Some(required))
+        self.transmission.transmitted(len);
+        Ok(Some(len))
     }
 
     /// The members and senders of the session: the session itself and each
@@ -448,7 +477,8 @@ fn compound_len(packets: &[rtcp::Packet<'_>]) -> usize {
 }
 
 /// The buffer passed to [`Session::poll_transmit`] is shorter than the
-/// compound RTCP packet it is to write.
+/// shortest compound RTCP packet it can write: an empty receiver report and
+/// the source description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct BufferTooSmall {
@@ -457,7 +487,7 @@ pub struct BufferTooSmall {
 }
 
 impl BufferTooSmall {
-    /// The octets the compound RTCP packet takes.
+    /// The octets an empty receiver report and the source description take.
     pub fn required(&self) -> usize {
         self.required
     }
@@ -472,7 +502,7 @@ impl fmt::Display for BufferTooSmall {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "buffer of {} octets is shorter than the compound RTCP packet of {} octets",
+            "buffer of {} octets is shorter than the empty receiver report and source description of {} octets",
             self.available, self.required
         )
     }
@@ -771,6 +801,50 @@ impl core::error::Error for Rejected {
     }
 }
 
+/// Where the next subset of the sources to report starts, when their report
+/// blocks do not all fit in one compound RTCP packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundRobin {
+    /// The last compound packet reported all sources it had a block for, or
+    /// none has been written: the next subset starts at the lowest SSRC.
+    AllSourcesReported,
+    /// The last compound packet that reported a subset ended it at the
+    /// source `last`: the next starts after it.
+    SubsetReported { last: Ssrc },
+}
+
+impl RoundRobin {
+    /// The report blocks to write of `candidates`, in the order of their
+    /// SSRC, where `fit` of them fit: all, where all do; otherwise a subset,
+    /// from the source after the last one of the last subset, back to the
+    /// lowest after the highest. Where no block fits, the next subset starts
+    /// where it would have.
+    fn subset(
+        &mut self,
+        mut candidates: Vec<rtcp::ReceptionReportBlock>,
+        fit: usize,
+    ) -> Vec<rtcp::ReceptionReportBlock> {
+        if fit >= candidates.len() {
+            *self = Self::AllSourcesReported;
+            return candidates;
+        }
+        let start = match *self {
+            Self::AllSourcesReported => 0,
+            Self::SubsetReported { last } => {
+                candidates.partition_point(|block| block.ssrc.get() <= last.get())
+            }
+        };
+        // `partition_point` gives at most the length, so `rotate_left` does
+        // not panic.
+        candidates.rotate_left(start);
+        candidates.truncate(fit);
+        if let Some(last) = candidates.last() {
+            *self = Self::SubsetReported { last: last.ssrc };
+        }
+        candidates
+    }
+}
+
 /// Whether a source description has carried a CNAME for a source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CnameReceipt {
@@ -915,7 +989,15 @@ mod tests {
     /// first on, until a compound RTCP packet is due, and returns that time
     /// and the compound packet written at it.
     pub(super) fn next_compound_rtcp_packet(session: &mut Session) -> (Duration, Vec<u8>) {
-        let mut buffer = [0; 1500];
+        next_compound_rtcp_packet_within(session, 1500)
+    }
+
+    /// As `next_compound_rtcp_packet`, with a buffer of `len` octets.
+    pub(super) fn next_compound_rtcp_packet_within(
+        session: &mut Session,
+        len: usize,
+    ) -> (Duration, Vec<u8>) {
+        let mut buffer = vec![0xff; len];
         loop {
             let now = session.poll_timeout().unwrap();
             session.handle_timeout(now);
@@ -1605,6 +1687,23 @@ mod tests {
         include_bytes!("../tests/fixtures/pion/rtcp/0017.bin");
     const PION_32_SOURCES: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0018.bin");
     const PION_LOST: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0019.bin");
+    /// The compound RTCP packets Pion wrote of sources 1 to 3 written with
+    /// room for two report blocks, each block of extended highest sequence
+    /// number received as given and every other field 0: 1 and 2 at 1001; 3
+    /// and 1 at 1002; 2 at 1002; 1 and 2 at 1003.
+    const PION_ROUND_ROBIN: [&[u8]; 4] = [
+        include_bytes!("../tests/fixtures/pion/rtcp/0020.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0021.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0022.bin"),
+        include_bytes!("../tests/fixtures/pion/rtcp/0023.bin"),
+    ];
+    /// The compound RTCP packets Pion wrote of the blocks of `PION_32_SOURCES`
+    /// in two: sources 1 to 31 in one receiver report, and source 32.
+    const PION_FIRST_31_SOURCES: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0024.bin");
+    const PION_SOURCE_32: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0025.bin");
+    /// The octets of an empty receiver report, the source description of
+    /// `CNAME` and two report blocks.
+    const TWO_REPORT_BLOCKS: usize = 88;
 
     /// What the caller sees at each of the first `expiries` expiries of the
     /// transmission timer of `session`: the time `poll_timeout` gave, passed
@@ -1859,6 +1958,133 @@ mod tests {
                 ],
                 Some(PION_EMPTY)
             )
+        );
+    }
+
+    #[test]
+    fn report_blocks_that_do_not_all_fit_take_turns_until_every_source_is_reported() {
+        // Sources 1 to 3, as aiortc wrote them: 1000 and 1001 of each, then
+        // 1002 and 1003 of each in turn; see tests/fixtures/session/README.md.
+        let packets: Vec<&[u8]> =
+            include_bytes!("../tests/fixtures/session/packets/three_sources.bin")
+                .chunks_exact(12)
+                .collect();
+        let (valid, next) = packets.split_at(6);
+        let (second, third) = next.split_at(3);
+        let mut session = Session::join(Duration::ZERO, config());
+        let mut written = vec![];
+        handle_all(&mut session, valid);
+        // 1 and 2, of 3.
+        written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
+        handle_all(&mut session, second);
+        // Room for no block: the next subset still starts after 2.
+        written.push(next_compound_rtcp_packet_within(&mut session, 40).1);
+        // From 3, back to 1; then 2, which has a packet not reported, alone.
+        written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
+        written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
+        handle_all(&mut session, third);
+        // Every source was reported last: from the lowest again.
+        written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
+        let [first, from_third, second_alone, from_lowest] = PION_ROUND_ROBIN;
+        assert_eq!(
+            written,
+            [first, PION_EMPTY, from_third, second_alone, from_lowest].map(<[u8]>::to_vec)
+        );
+    }
+
+    #[test]
+    fn a_second_receiver_report_is_written_where_its_header_and_a_report_block_fit() {
+        // 31 blocks take 784 octets with the empty receiver report and the
+        // source description; the 32nd, 24 octets and 8 of the receiver
+        // report it starts, 816.
+        let packets: Vec<&[u8]> =
+            include_bytes!("../tests/fixtures/session/packets/thirty_two_sources.bin")
+                .chunks_exact(12)
+                .collect();
+        let written = [784, 815, 816].map(|len| {
+            let mut session = Session::join(Duration::ZERO, config());
+            handle_all(&mut session, &packets);
+            let (_, first) = next_compound_rtcp_packet_within(&mut session, len);
+            let (_, second) = next_compound_rtcp_packet(&mut session);
+            (first, second)
+        });
+        assert_eq!(
+            written,
+            [
+                (PION_FIRST_31_SOURCES, PION_SOURCE_32),
+                (PION_FIRST_31_SOURCES, PION_SOURCE_32),
+                (PION_32_SOURCES, PION_EMPTY),
+            ]
+            .map(|(first, second)| (first.to_vec(), second.to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_buffer_of_an_empty_receiver_report_and_the_source_description_leaves_every_source_to_the_next()
+     {
+        // The source of `PION_LOST`, as in the test of its report block.
+        let lost: &[u8] = include_bytes!("../tests/fixtures/rfc3550-appendix-a/packets/lost.bin");
+        let mut session = Session::join(Duration::ZERO, config());
+        let arrivals = [0, 160, 320, 640, 800, 1280, 1440];
+        for (bytes, arrival) in lost.chunks_exact(12).zip(arrivals) {
+            session
+                .handle_rtp_packet(Duration::from_micros(arrival * 125), bytes)
+                .unwrap();
+        }
+        let now = due(&mut session);
+        let mut short = [0xff; 39];
+        let mut exact = [0xff; 40];
+        let results = [
+            session.poll_transmit(now, &mut short),
+            session.poll_transmit(now, &mut exact),
+        ];
+        let (_, next) = next_compound_rtcp_packet(&mut session);
+        assert_eq!(
+            (results, exact.as_slice(), next),
+            (
+                [
+                    Err(BufferTooSmall {
+                        required: 40,
+                        available: 39
+                    }),
+                    Ok(Some(40)),
+                ],
+                PION_EMPTY,
+                PION_LOST.to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn the_average_compound_rtcp_packet_size_counts_the_octets_written() {
+        // Three sources reported in a compound packet of 112 octets; then
+        // packets of the three, with room for two blocks (88 octets written),
+        // or for all (112); and packets of two, with room for all (88). With an
+        // RTCP bandwidth, the next compound packet comes at the same time
+        // after the same octets written.
+        let packets: Vec<&[u8]> =
+            include_bytes!("../tests/fixtures/session/packets/three_sources.bin")
+                .chunks_exact(12)
+                .collect();
+        let (valid, next) = packets.split_at(6);
+        let next = next.get(..3).unwrap();
+        let config = config().with_rtcp_bandwidth(RtcpBandwidth::try_from(10).unwrap());
+        let next_after = |packets: &[&[u8]], len: usize| {
+            let mut session = Session::join(Duration::ZERO, config.clone());
+            handle_all(&mut session, valid);
+            next_compound_rtcp_packet(&mut session);
+            handle_all(&mut session, packets);
+            let (_, written) = next_compound_rtcp_packet_within(&mut session, len);
+            (written.len(), next_compound_rtcp_packet(&mut session).0)
+        };
+        let (subset, all, two) = (
+            next_after(next, TWO_REPORT_BLOCKS),
+            next_after(next, 1500),
+            next_after(next.get(..2).unwrap(), 1500),
+        );
+        assert_eq!(
+            (subset.0, all.0, two.0, subset.1 == two.1, subset.1 == all.1),
+            (88, 112, 88, true, false)
         );
     }
 

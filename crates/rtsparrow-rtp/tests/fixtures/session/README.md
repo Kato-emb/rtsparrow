@@ -67,9 +67,12 @@ They are not seeds of the fuzz target.
 - `thirty_two_sources.bin`: SSRC 1 to 32, each with sequence numbers 1000 and
   1001, of payload type 96, source by source;
 - `members_and_senders.bin`: SSRC 1 with sequence numbers 1000 and 1001, of
-  payload type 96; then SSRC 2 with sequence number 1000, of payload type 97.
+  payload type 96; then SSRC 2 with sequence number 1000, of payload type 97;
+- `three_sources.bin`: SSRC 1 to 3, each with sequence numbers 1000 and 1001,
+  of payload type 96, source by source; then 1002 of each, and 1003 of each.
 
-Taken on 2026-12-02, with `python session_packets.py packets` in the virtual
+Taken on 2026-12-02, with `python session_packets.py packets`; `three_sources`
+was added later, and the program wrote the other two again as the same octets in the virtual
 environment of `../aiortc/README.md`:
 
 ```python
@@ -88,6 +91,8 @@ def write(name, packets):
 write("thirty_two_sources", [(ssrc, 96, seq) for ssrc in range(1, 33) for seq in (1000, 1001)])
 # Source 1 with 1000 and 1001 of payload type 96; source 2 with 1000 of payload type 97.
 write("members_and_senders", [(1, 96, 1000), (1, 96, 1001), (2, 97, 1000)])
+# Sources 1 to 3 with 1000 and 1001 of payload type 96, source by source; then 1002 and 1003, one of each source in turn.
+write("three_sources", [(ssrc, 96, seq) for ssrc in (1, 2, 3) for seq in (1000, 1001)] + [(ssrc, 96, seq) for seq in (1002, 1003) for ssrc in (1, 2, 3)])
 ```
 
 What aiortc read back from each file: its name, the number of packets, and the
@@ -97,5 +102,6 @@ first and last three of a long file):
 ```
 thirty_two_sources 64 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 96, 1000, 0, 2), (2, 96, 1001, 0, 31), (2, 96, 1000, 0, 32), (2, 96, 1001, 0, 32)]
 members_and_senders 3 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 97, 1000, 0, 2)]
+three_sources 12 [(2, 96, 1000, 0, 1), (2, 96, 1001, 0, 1), (2, 96, 1000, 0, 2), (2, 96, 1003, 0, 1), (2, 96, 1003, 0, 2), (2, 96, 1003, 0, 3)]
 ```
 
