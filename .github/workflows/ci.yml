@@ -31,6 +31,7 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
       - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
 
   # A run without features and one with all of them lint every path: a feature
@@ -51,6 +52,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The fuzz targets are a workspace of their own, which the runs above never
+      # reach. They build on stable; only running them needs a nightly.
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
 
   # The tests run instrumented, so one run both gates and measures. Coverage is
   # reported, never gated on: a threshold rewards tests that execute lines
@@ -187,6 +191,63 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny check
+      # The fuzz targets are a workspace of their own, so the check above never
+      # sees libfuzzer-sys or what it pulls in.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml check
+
+  # Each fuzz target for a fixed time, seeded with the test data of the unit
+  # tests, read where they keep it. A failure is a bug, so it blocks the merge. Bounded by time
+  # rather than by a number of runs, so that the wait does not grow with the
+  # corpus. The nightly is pinned so that a regression in it cannot block a
+  # change of ours; it is raised by hand. One job per target, so the wait is the
+  # longest target rather than the sum of them.
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: rtp_packet
+            seeds: >-
+              fixtures/ffmpeg/h264
+              fixtures/ffmpeg/pcmu
+              fixtures/rtpdec/packets
+              fixtures/aiortc/packets
+              fixtures/ffmpeg/rtcp
+              fixtures/aiortc/rtcp
+              fixtures/webrtc-rs/rtcp
+              fixtures/pion/rtcp
+    runs-on: ubuntu-latest
+    env:
+      TARGET: ${{ matrix.target }}
+      SEEDS: ${{ matrix.seeds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly-2026-10-13
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The first directory takes what a run adds, and is never kept. SEEDS is
+      # left unquoted: it is a list of directories.
+      # The target is spelled out: the cargo-fuzz this action installs is a
+      # static musl binary, and defaults to the triple it was built for.
+      # LeakSanitizer rather than AddressSanitizer: unsafe code is forbidden in
+      # every crate the targets reach, so AddressSanitizer's memory checks have
+      # nothing to find and slow every run. Not no sanitizer at all: libFuzzer
+      # fails a run on an allocation past its limit only through a sanitizer's
+      # allocator, and an allocation sized by the input is a bug here.
+      - run: |
+          mkdir -p "$RUNNER_TEMP/corpus"
+          cargo fuzz run "$TARGET" --target x86_64-unknown-linux-gnu --sanitizer leak \
+            "$RUNNER_TEMP/corpus" $SEEDS -- -max_total_time=60
 
   # The checks specific to this repository, as a contributor runs them.
   xtask:
@@ -208,7 +269,7 @@ jobs:
   # pull requests by design.
   ci-success:
     if: always()
-    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny, xtask]
+    needs: [lint, clippy, coverage, test, msrv, no-std, docs, deny, xtask, fuzz]
     runs-on: ubuntu-latest
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
