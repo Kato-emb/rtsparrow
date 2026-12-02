@@ -134,9 +134,11 @@ const MAX_REASON_FOR_LEAVING_LEN: usize = 255;
 ///
 /// [`leave`](Self::leave) starts to leave the session; the session is then
 /// driven as before until [`poll_timeout`](Self::poll_timeout) returns `None`,
-/// at which point it has left. While it leaves, it writes no receiver report:
-/// [`poll_transmit`](Self::poll_transmit) writes the compound BYE packet once,
-/// and the session has left. Datagrams are taken as before, while it leaves
+/// at which point it has left. While it leaves, it sends no more of its
+/// periodic receiver reports: the only compound RTCP packet
+/// [`poll_transmit`](Self::poll_transmit) writes is the compound BYE packet,
+/// once, which starts with an empty receiver report; and then the session has
+/// left. Datagrams are taken as before, while it leaves
 /// and after, with their results and events; but the sources no longer time
 /// out, and the next transmission is no longer brought forward. Once it has
 /// left, `poll_transmit` returns `Ok(None)` and
@@ -363,13 +365,15 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// The session does not change on either.
-    ///
     /// - [`Rejected::InvalidRtcpPacket`]: an RTCP packet of the datagram fails
-    ///   to read, or the datagram is empty.
+    ///   to read, or the datagram is empty. The session does not change.
     /// - [`Rejected::SourceIdentifierTableFull`]: the sources the datagram
     ///   would create do not fit in the sources the session may track; the
-    ///   SSRC is that of the first one that does not.
+    ///   SSRC is that of the first one that does not. No source and no event
+    ///   changes, and nothing of when a receiver report is sent. While the
+    ///   session leaves and holds back its BYE packet, each goodbye of the
+    ///   datagram counts as a member all the same, and the datagram counts
+    ///   in the average compound RTCP packet size where it holds one.
     pub fn handle_compound_rtcp_packet(
         &mut self,
         now: Duration,
@@ -426,7 +430,14 @@ impl Session {
                 rtcp::Packet::ApplicationDefined(_) | rtcp::Packet::Unknown(_) => {}
             }
         }
+        let packet_size = packet_size(bytes.len(), self.lower_layer_headers_len);
         if let Some(ssrc) = staged.first_that_does_not_fit {
+            // §6.3.7 counts a BYE packet "regardless of whether that
+            // participant exists in the member table", so the room the table
+            // has does not decide it.
+            if let State::Leaving { bye, .. } = &mut self.state {
+                bye.received(bye_packets, packet_size);
+            }
             return Err(Rejected::SourceIdentifierTableFull { ssrc });
         }
         for (ssrc, learned) in staged.sources {
@@ -453,7 +464,6 @@ impl Session {
                 | (_, ByeReceipt::NotReceived) => {}
             }
         }
-        let packet_size = packet_size(bytes.len(), self.lower_layer_headers_len);
         match &mut self.state {
             State::Joined { timer, .. } => {
                 // Only a BYE takes members away here, so the members are below
@@ -715,8 +725,10 @@ impl Session {
     /// that of the compound BYE packet and takes in each compound RTCP packet
     /// received that holds a goodbye; the packet is scheduled, and
     /// rescheduled on each expiry of the timer, as a first compound RTCP
-    /// packet is. A compound RTCP packet that was due and not yet written is
-    /// not written.
+    /// packet is. Without an RTCP bandwidth ([`Config::with_rtcp_bandwidth`]),
+    /// the interval is the minimum interval alone, so the goodbyes received
+    /// do not put the BYE packet off. A compound RTCP packet that was due and
+    /// not yet written is not written.
     ///
     /// Once the session has started to leave, a call changes nothing: the
     /// reason for leaving and the schedule stay those of the first.
@@ -1116,8 +1128,10 @@ impl Source {
     /// Whether a BYE has been received for the source.
     ///
     /// The source is then no longer counted among the members and the
-    /// senders, whatever packets of it follow, and its entry is removed once
-    /// it has not been heard for the time a member times out after.
+    /// senders, whatever packets of it follow. Until the session starts to
+    /// leave ([`Session::leave`]), its entry is removed once it has not been
+    /// heard for the time a member times out after; from then on, no source
+    /// times out.
     pub fn has_received_bye(&self) -> bool {
         self.participation == Participation::ByeReceived
     }
@@ -3479,12 +3493,78 @@ mod tests {
     /// wrote its first compound RTCP packet, with `reason_for_leaving`; and
     /// that time.
     fn held_back(reason_for_leaving: Option<ReasonForLeaving>) -> (Session, Duration) {
-        let config =
-            config().with_rtcp_bandwidth(RtcpBandwidth::try_from(SMALL_RTCP_BANDWIDTH).unwrap());
+        held_back_tracking(64, reason_for_leaving)
+    }
+
+    /// As `held_back`, with a session that tracks at most `max_sources`
+    /// sources: with 49, it has no room left.
+    fn held_back_tracking(
+        max_sources: usize,
+        reason_for_leaving: Option<ReasonForLeaving>,
+    ) -> (Session, Duration) {
+        let config = config()
+            .with_rtcp_bandwidth(RtcpBandwidth::try_from(SMALL_RTCP_BANDWIDTH).unwrap())
+            .with_max_sources(max_sources);
         let (mut session, now) =
             reported_with(config, &[AIORTC_48_MEMBERS, AIORTC_ONE_MORE_MEMBER]);
         session.leave(now, reason_for_leaving);
         (session, now)
+    }
+
+    /// The time `session` schedules its BYE packet for after the first
+    /// expiry of its timer.
+    fn rescheduled(mut session: Session) -> Duration {
+        let expiry = session.poll_timeout().unwrap();
+        session.handle_timeout(expiry);
+        session.poll_timeout().unwrap()
+    }
+
+    #[test]
+    fn while_the_bye_packet_is_held_back_a_goodbye_counts_though_its_datagram_does_not_fit_in_the_source_identifier_table()
+     {
+        // A sender report of 0x12345678, its CNAME and its goodbye, 112
+        // octets, as aiortc wrote them; see tests/fixtures/aiortc/README.md.
+        let sender_that_leaves: &[u8] = include_bytes!("../tests/fixtures/aiortc/rtcp/0000.bin");
+        let (mut full, now) = held_back_tracking(49, None);
+        let (mut with_room, _) = held_back_tracking(64, None);
+        let (without, _) = held_back_tracking(49, None);
+        let rejected = full.handle_compound_rtcp_packet(now, sender_that_leaves);
+        with_room
+            .handle_compound_rtcp_packet(now, sender_that_leaves)
+            .unwrap();
+        let (sources, events) = (full.sources().count(), events(&mut full));
+        let [full, with_room, without] = [full, with_room, without].map(rescheduled);
+        assert_eq!(
+            (rejected, sources, events, full, full == without),
+            (
+                Err(Rejected::SourceIdentifierTableFull {
+                    ssrc: Ssrc::from(0x1234_5678)
+                }),
+                49,
+                vec![],
+                with_room,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn while_the_bye_packet_is_held_back_a_goodbye_in_a_datagram_that_fails_to_read_does_not_count()
+    {
+        // The goodbye of aiortc, followed by the RTCP header of a goodbye
+        // whose length runs past the datagram.
+        let mut truncated = AIORTC_GOODBYE.to_vec();
+        truncated.extend_from_slice(&[0x81, 0xcb, 0x00, 0x05]);
+        let (mut session, now) = held_back(None);
+        let (without, _) = held_back(None);
+        let rejected = session.handle_compound_rtcp_packet(now, &truncated);
+        assert_eq!(
+            (
+                matches!(rejected, Err(Rejected::InvalidRtcpPacket(_))),
+                rescheduled(session)
+            ),
+            (true, rescheduled(without))
+        );
     }
 
     /// The time `session` schedules its BYE packet for after it takes

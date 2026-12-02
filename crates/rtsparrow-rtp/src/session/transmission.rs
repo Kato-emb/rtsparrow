@@ -318,7 +318,7 @@ pub(super) struct ByeBackoff {
 }
 
 /// What an expiry of the timer of a BYE packet held back finds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ByeExpiry {
     /// The BYE packet is to be transmitted.
     Due,
@@ -341,15 +341,11 @@ impl ByeBackoff {
     ) -> Self {
         let bye_packets = 1;
         let scaled_average_compound_rtcp_packet_size = packet_size.saturating_mul(AVERAGE_SCALE);
-        let interval = draw_interval(
+        let interval = Self::draw_interval(
             random,
-            Membership {
-                members: bye_packets,
-                senders: 0,
-            },
             rtcp_bandwidth,
+            bye_packets,
             scaled_average_compound_rtcp_packet_size,
-            Sent::NotYet,
         );
         Self {
             last_transmitted: now,
@@ -371,8 +367,16 @@ impl ByeBackoff {
         rtcp_bandwidth: Option<RtcpBandwidth>,
         random: &mut Xoshiro256PlusPlus,
     ) -> ByeExpiry {
-        let interval = self.draw_interval(random, rtcp_bandwidth);
+        let interval = Self::draw_interval(
+            random,
+            rtcp_bandwidth,
+            self.bye_packets,
+            self.scaled_average_compound_rtcp_packet_size,
+        );
         let next = self.last_transmitted.saturating_add(interval);
+        // Due where `next` equals `now` too (§6.3.6, "less than or equal
+        // to"): rescheduled instead, the BYE packet would wait for a time
+        // that has already come, and the next expiry would draw again.
         if next <= now {
             ByeExpiry::Due
         } else {
@@ -396,21 +400,24 @@ impl ByeBackoff {
         );
     }
 
-    /// Draws from `random` the calculated interval T of the BYE packets
-    /// counted as the members, no sender, and no RTCP packet sent.
+    /// Draws from `random` the calculated interval T of the BYE backoff
+    /// algorithm: `bye_packets` counted as the members, no sender, no RTCP
+    /// packet sent, and the average compound RTCP packet size
+    /// `scaled_average_compound_rtcp_packet_size`, scaled by `AVERAGE_SCALE`.
     fn draw_interval(
-        &self,
         random: &mut Xoshiro256PlusPlus,
         rtcp_bandwidth: Option<RtcpBandwidth>,
+        bye_packets: usize,
+        scaled_average_compound_rtcp_packet_size: u64,
     ) -> Duration {
         draw_interval(
             random,
             Membership {
-                members: self.bye_packets,
+                members: bye_packets,
                 senders: 0,
             },
             rtcp_bandwidth,
-            self.scaled_average_compound_rtcp_packet_size,
+            scaled_average_compound_rtcp_packet_size,
             Sent::NotYet,
         )
     }
@@ -1000,6 +1007,24 @@ mod tests {
                     )
                 && rescheduled
         }
+    }
+
+    #[test]
+    fn a_bye_packet_whose_interval_ends_at_the_expiry_is_due() {
+        // RFC 3550 §6.3.6: "If tp + T is less than or equal to tc". The
+        // expiry draws the next number of the generator, which a copy of it
+        // draws first.
+        let decided = Duration::from_secs(10);
+        let mut random = Xoshiro256PlusPlus::from_seed([1; 32]);
+        let mut backoff = ByeBackoff::start(decided, &mut random, None, 104);
+        let interval = ByeBackoff::draw_interval(
+            &mut random.clone(),
+            None,
+            backoff.bye_packets,
+            backoff.scaled_average_compound_rtcp_packet_size,
+        );
+        let expiry = decided.checked_add(interval).unwrap();
+        assert_eq!(backoff.expire(expiry, None, &mut random), ByeExpiry::Due);
     }
 
     #[test]
