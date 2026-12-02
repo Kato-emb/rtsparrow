@@ -14,13 +14,25 @@ fuzz_target!(|input: &[u8]| {
         panic!("an RTP packet read from {} octets", input.len());
     };
 
-    assert_eq!(first_octet >> 6, VERSION);
-    assert_eq!(packet.padding_bit(), first_octet & 0b0010_0000 != 0);
-    assert_eq!(packet.extension_bit(), first_octet & 0b0001_0000 != 0);
     let csrc_count = usize::from(first_octet & 0b0000_1111);
-    assert_eq!(packet.header.csrc_list.len(), csrc_count);
-    assert_eq!(packet.header.marker, second_octet & 0b1000_0000 != 0);
-    assert_eq!(packet.header.payload_type.get(), second_octet & 0b0111_1111);
+    assert_eq!(
+        (
+            VERSION,
+            packet.padding_bit(),
+            packet.extension_bit(),
+            packet.header.csrc_list.len(),
+            packet.header.marker,
+            packet.header.payload_type.get(),
+        ),
+        (
+            first_octet >> 6,
+            first_octet & 0b0010_0000 != 0,
+            first_octet & 0b0001_0000 != 0,
+            csrc_count,
+            second_octet & 0b1000_0000 != 0,
+            second_octet & 0b0111_1111,
+        )
+    );
 
     let header_extension_length = packet
         .header_extension
