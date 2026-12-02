@@ -11,7 +11,7 @@ mod header;
 mod ntp_timestamp;
 
 pub use header::{
-    CsrcCountOutOfRange, CsrcList, PayloadType, PayloadTypeOutOfRange, RtpHeader, RtpTimestamp,
+    CsrcCountOutOfRange, CsrcList, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
     SequenceNumber, SsrcIdentifier,
 };
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};

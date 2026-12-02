@@ -1,4 +1,10 @@
 use core::fmt;
+use core::ops::RangeInclusive;
+
+/// The payload types that RFC 3550 §12 reserves: the octet of the marker and
+/// the payload type must avoid the values 200 and 201, which under the standard
+/// definition of one marker bit are payload types 72 and 73.
+const RESERVED_PAYLOAD_TYPES: RangeInclusive<u8> = 72..=73;
 
 /// The most identifiers a CSRC list holds: "0 to 15 items", as many as the 4
 /// bits of the CSRC count can give.
@@ -46,48 +52,59 @@ pub struct RtpHeader {
 /// The format of an RTP payload, as a value of 7 bits.
 ///
 /// payload type, RFC 3550 §5.1
+///
+/// It does not represent payload types 72 and 73, which RFC 3550 §12 reserves
+/// under the standard definition of one marker bit, so that the octet that
+/// holds the marker and the payload type is never 200 or 201, the packet types
+/// of the RTCP SR and RR.
 #[doc(alias = "PT")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PayloadType(u8);
 
 impl PayloadType {
-    /// The value, from 0 to 127.
+    /// The value, from 0 to 127 except 72 and 73.
     pub fn get(self) -> u8 {
         self.0
     }
 }
 
 impl TryFrom<u8> for PayloadType {
-    type Error = PayloadTypeOutOfRange;
+    type Error = InvalidPayloadType;
 
-    /// The payload type `value`, or an error if it does not fit in 7 bits.
+    /// The payload type `value`, or an error if it does not fit in 7 bits or is
+    /// reserved.
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value <= 127 {
+        if value <= 127 && !RESERVED_PAYLOAD_TYPES.contains(&value) {
             Ok(Self(value))
         } else {
-            Err(PayloadTypeOutOfRange(value))
+            Err(InvalidPayloadType(value))
         }
     }
 }
 
-/// A payload type that does not fit in 7 bits.
+/// A value that is not a payload type: it does not fit in 7 bits, or RFC 3550
+/// reserves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PayloadTypeOutOfRange(u8);
+pub struct InvalidPayloadType(u8);
 
-impl PayloadTypeOutOfRange {
+impl InvalidPayloadType {
     /// The value that was given.
     pub fn get(self) -> u8 {
         self.0
     }
 }
 
-impl fmt::Display for PayloadTypeOutOfRange {
+impl fmt::Display for InvalidPayloadType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "out-of-range payload type {}", self.0)
+        if RESERVED_PAYLOAD_TYPES.contains(&self.0) {
+            write!(formatter, "reserved payload type {}", self.0)
+        } else {
+            write!(formatter, "out-of-range payload type {}", self.0)
+        }
     }
 }
 
-impl core::error::Error for PayloadTypeOutOfRange {}
+impl core::error::Error for InvalidPayloadType {}
 
 /// The position of an RTP packet in the order its source sent it.
 ///
@@ -300,7 +317,15 @@ mod tests {
     #[test]
     fn payload_type_fits_in_7_bits() {
         assert_eq!(PayloadType::try_from(127), Ok(PayloadType(127)));
-        assert_eq!(PayloadType::try_from(128), Err(PayloadTypeOutOfRange(128)));
+        assert_eq!(PayloadType::try_from(128), Err(InvalidPayloadType(128)));
+    }
+
+    #[test]
+    fn payload_types_72_and_73_are_reserved() {
+        assert_eq!(PayloadType::try_from(71), Ok(PayloadType(71)));
+        assert_eq!(PayloadType::try_from(72), Err(InvalidPayloadType(72)));
+        assert_eq!(PayloadType::try_from(73), Err(InvalidPayloadType(73)));
+        assert_eq!(PayloadType::try_from(74), Ok(PayloadType(74)));
     }
 
     #[test]
@@ -337,8 +362,12 @@ mod tests {
     #[test]
     fn errors_name_the_field_and_the_value() {
         assert_eq!(
-            PayloadTypeOutOfRange(128).to_string(),
+            InvalidPayloadType(128).to_string(),
             "out-of-range payload type 128"
+        );
+        assert_eq!(
+            InvalidPayloadType(72).to_string(),
+            "reserved payload type 72"
         );
         assert_eq!(
             CsrcCountOutOfRange(16).to_string(),
