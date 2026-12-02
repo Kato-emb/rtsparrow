@@ -603,6 +603,22 @@ mod tests {
             .collect()
     }
 
+    /// Checks, for the packet in `input` that `label` names, that `input`
+    /// reads as `expected`, and that `expected` has the length of `input` and
+    /// writes exactly `input` into a buffer of that length.
+    fn assert_reads_and_writes(label: &str, input: &[u8], expected: RtpPacket<'_>) {
+        let mut output = vec![0xee; input.len()];
+        assert_eq!(
+            (
+                RtpPacket::decode(input),
+                expected.encoded_len(),
+                expected.encode(&mut output)
+            ),
+            (Ok(expected), input.len(), Ok(input)),
+            "{label}"
+        );
+    }
+
     /// `packet` with its first `length` octets only.
     fn truncated(packet: &[u8], length: usize) -> &[u8] {
         packet.get(..length).unwrap()
@@ -689,11 +705,7 @@ mod tests {
             ),
         ];
         for (file, input, expected) in cases {
-            assert_eq!(
-                (RtpPacket::decode(input), encoded(&expected, input.len())),
-                (Ok(expected), (input.len(), Ok(input.to_vec()))),
-                "{file}"
-            );
+            assert_reads_and_writes(file, input, expected);
         }
     }
 
@@ -715,10 +727,10 @@ mod tests {
             &payload,
             Some(Padding(&[0xd8, 0x7d])),
         );
-        let input = include_bytes!("../../../fixtures/aiortc/packets/0001.bin").as_slice();
-        assert_eq!(
-            (RtpPacket::decode(input), encoded(&expected, input.len())),
-            (Ok(expected), (input.len(), Ok(input.to_vec())))
+        assert_reads_and_writes(
+            "0001",
+            include_bytes!("../../../fixtures/aiortc/packets/0001.bin"),
+            expected,
         );
     }
 
@@ -748,11 +760,7 @@ mod tests {
         ];
         assert_eq!(payloads.len(), cases.len());
         for (index, (input, expected)) in cases.into_iter().enumerate() {
-            assert_eq!(
-                (RtpPacket::decode(input), encoded(&expected, input.len())),
-                (Ok(expected), (input.len(), Ok(input.to_vec()))),
-                "{index:04}"
-            );
+            assert_reads_and_writes(&format!("{index:04}"), input, expected);
         }
     }
 
@@ -856,11 +864,7 @@ mod tests {
                 timestamp,
                 ssrc,
             );
-            assert_eq!(
-                (RtpPacket::decode(input), encoded(&expected, input.len())),
-                (Ok(expected), (input.len(), Ok(input.to_vec()))),
-                "{sequence_number}"
-            );
+            assert_reads_and_writes(&format!("{sequence_number}"), input, expected);
         }
     }
 
@@ -1111,16 +1115,6 @@ mod tests {
         }
     }
 
-    /// `packet`'s encoded length, and what it writes into a buffer of
-    /// `length` octets.
-    fn encoded(packet: &RtpPacket<'_>, length: usize) -> (usize, Result<Vec<u8>, OutputTooShort>) {
-        let mut buffer = vec![0xee; length];
-        (
-            packet.encoded_len(),
-            packet.encode(&mut buffer).map(<[u8]>::to_vec),
-        )
-    }
-
     /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header
     /// extension, a payload and padding.
     #[test]
@@ -1153,13 +1147,14 @@ mod tests {
                     available: shorter,
                 }),
             ),
-            (length, Ok(RTPDEC_0005.to_vec())),
-            (longer, Ok(RTPDEC_0005.to_vec())),
-            (1500, Ok(RTPDEC_0005.to_vec())),
+            (length, Ok(RTPDEC_0005)),
+            (longer, Ok(RTPDEC_0005)),
+            (1500, Ok(RTPDEC_0005)),
         ];
         for (buffer_length, expected) in cases {
+            let mut output = vec![0xee; buffer_length];
             assert_eq!(
-                encoded(&packet, buffer_length),
+                (packet.encoded_len(), packet.encode(&mut output)),
                 (length, expected),
                 "{buffer_length}"
             );
