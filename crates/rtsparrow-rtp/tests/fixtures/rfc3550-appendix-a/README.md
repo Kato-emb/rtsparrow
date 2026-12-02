@@ -834,3 +834,149 @@ session computes in integers, multiplying before it divides, and drops the
 fraction of a nanosecond toward `tc`; the test expects each time at most as
 far from `tc` as the output, and less than a nanosecond nearer, the rounding of
 the output to a picosecond allowed each way.
+
+## The BYE backoff algorithm: `OnExpire` and `OnReceive`
+
+The test of the BYE backoff algorithm (`src/session/transmission.rs`) compares
+it with what `OnExpire` and `OnReceive` of RFC 3550 Appendix A.7 do on their
+paths for a BYE: a participant that has decided to leave, the BYE packets it
+receives while it holds its own back, and the expiry of the timer that
+decides whether to send it. The code is an independent implementation of
+§6.3.7, with §6.3.1 and §6.3.6, copied out of the RFC, built and run as
+below, and not committed. The state the participant starts the algorithm
+from has no code in Appendix A; the program that drives it sets it as the
+first item of §6.3.7 lists it.
+
+- Compilers: `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` and `Ubuntu clang version
+  21.1.8 (6ubuntu1)`, with `-std=c99 -Wall`. Both printed the same output.
+- Taken on 2026-12-02.
+
+This program writes `rfc3550_a7_bye.c`, run as `python3 extract_a7_bye.py
+rfc3550.txt .`:
+
+```python
+"""Write, into <out>/rfc3550_a7_bye.c, the functions rtcp_interval, OnExpire and OnReceive of RFC 3550 <rfc> Appendix A.7, as the RFC prints them, without the page headers and footers that fall inside them."""
+import sys, pathlib, re
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+out = pathlib.Path(sys.argv[2])
+def find(pat, after=0):
+    return next(n for n in range(after, len(lines)) if re.match(pat, lines[n]))
+a7 = find(r"^A\.7 Computing the RTCP Transmission Interval")
+code = []
+for first in (r"^   double rtcp_interval\(int members,$", r"^   void OnExpire\(event e,$", r"^   void OnReceive\(packet p,$"):
+    start = find(first, a7)
+    end = find(r"^   \}$", start)
+    code += [l for l in lines[start:end + 1] if not re.match(r"^(Schulzrinne, et al\.|RFC 3550\s+RTP\s+July 2003)", l) and "\f" not in l]
+(out / "rfc3550_a7_bye.c").write_text("\n".join(code) + "\n")
+```
+
+`OnExpire` calls `exit(1)` after it sends the BYE packet; the program that
+drives it defines `exit` to do nothing, so that it goes on to the next line.
+`drand48` is replaced as for `rtcp_interval` above, each call with the
+32-bit number its line gives: the test draws them from xoshiro256++ seeded
+with 32 octets of 1, 2 or 3, whose first two outputs, in their upper 32 bits,
+are 33686018 and 2172748161; 67372036 and 50529027; and 101058054 and
+2223277188. `ReceivedPacketSize` returns the size each line gives:
+
+```c
+/* Reads lines of
+ *   <rtcp_bw> <bye_size> <tc> <r0> <late> <r1> <n> <size_1> ... <size_n>
+ * from standard input, sizes in octets, tc and late in whole seconds, r0 and
+ * r1 32-bit numbers that replace drand48 by r / 2^32. For each, a participant
+ * decides to leave at tc, and, as RFC 3550 §6.3.7 sets them, tp = tc,
+ * members = pmembers = 1, initial = 1, we_sent = 0, senders = 0, avg_rtcp_size
+ * = bye_size, and the BYE packet is scheduled for tn = tc + T, T drawn with
+ * r0 by rtcp_interval. OnReceive of RFC 3550 Appendix A.7 then takes n BYE
+ * packets of the sizes given, while the BYE is to be sent; and OnExpire takes
+ * the expiry of the timer at tn + late, drawing with r1. Prints the input,
+ * then T and tn in nanoseconds, members and avg_rtcp_size times 16 after the
+ * BYE packets, and the time OnExpire schedules the BYE packet for, in
+ * nanoseconds, or "sent". Decimals to three. */
+#include <stdio.h>
+typedef double time_tp;
+typedef double packet;
+typedef int event;
+enum { FALSE = 0, TRUE = 1 };
+enum { PACKET_RTCP_REPORT, PACKET_RTP, PACKET_BYE };
+enum { EVENT_REPORT, EVENT_BYE };
+static double random_fraction;
+#define drand48() random_fraction
+static int sent;
+static double scheduled;
+#define exit(code) ((void)(code))
+static event TypeOfEvent(event e) { return e; }
+static void SendBYEPacket(event e) { (void)e; sent = 1; }
+static void SendRTCPReport(event e) { (void)e; }
+static double SentPacketSize(event e) { (void)e; return 0; }
+static void Schedule(time_tp t, event e) { (void)e; scheduled = t; }
+static void Reschedule(time_tp t, event e) { (void)e; scheduled = t; }
+static int PacketType(packet p) { (void)p; return PACKET_BYE; }
+static int NewMember(packet p) { (void)p; return TRUE; }
+static int NewSender(packet p) { (void)p; return TRUE; }
+static void AddMember(packet p) { (void)p; }
+static void AddSender(packet p) { (void)p; }
+static void RemoveMember(packet p) { (void)p; }
+static void RemoveSender(packet p) { (void)p; }
+static double ReceivedPacketSize(packet p) { return p; }
+#include "rfc3550_a7_bye.c"
+int main(void) {
+    double rtcp_bw, bye_size, tc0, late; unsigned r0, r1; int n;
+    while (scanf("%lf %lf %lf %u %lf %u %d", &rtcp_bw, &bye_size, &tc0, &r0, &late, &r1, &n) == 7) {
+        printf("%.0f %.0f %.0f %u %.0f %u %d", rtcp_bw, bye_size, tc0, r0, late, r1, n);
+        int members = 1, pmembers = 1, senders = 0, initial = 1, we_sent = 0;
+        double avg = bye_size, tp = tc0;
+        random_fraction = r0 / 4294967296.0;
+        double t = rtcp_interval(members, senders, rtcp_bw, we_sent, avg, initial);
+        double tn = tc0 + t;
+        for (int i = 0; i < n; i++) {
+            double size;
+            if (scanf("%lf", &size) != 1) return 1;
+            printf(" %.0f", size);
+            OnReceive(size, EVENT_BYE, &members, &pmembers, &senders, &avg, &tp, tc0, tn);
+        }
+        sent = 0; scheduled = -1;
+        random_fraction = r1 / 4294967296.0;
+        OnExpire(EVENT_BYE, members, senders, rtcp_bw, we_sent, &avg, &initial, tn + late, &tp, &pmembers);
+        printf(" | %.3f %.3f %d %.3f ", t * 1e9, tn * 1e9, members, avg * 16);
+        if (sent) printf("sent\n"); else printf("%.3f\n", scheduled * 1e9);
+    }
+    return 0;
+}
+```
+
+Built with `gcc -std=c99 -Wall -o a7b harness_bye.c` (and the same with
+`clang`), it was given these lines on standard input:
+
+```
+500 104 10 33686018 0 2172748161 0
+500 104 10 67372036 0 50529027 0
+50 104 10 33686018 0 2172748161 2 120 137
+50 104 10 67372036 0 50529027 60 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104
+50 104 10 67372036 200 50529027 60 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104
+4294967295 104 10 33686018 0 2172748161 5 104 104 104 104 104
+1000 360 100 101058054 3 2223277188 10 360 360 360 360 360 360 360 360 360 360
+```
+
+Each line of the output is the input, then, after `|`, the interval the BYE
+packet is first scheduled after and that time, members and the average
+compound RTCP packet size times 16 after the BYE packets, and the time
+`OnExpire` schedules the BYE packet for, or `sent`:
+
+```
+500 104 10 33686018 0 2172748161 0 | 1042131400.936 11042131400.936 1 1664.000 12064144434.825
+500 104 10 67372036 0 50529027 0 | 1058226094.383 11058226094.383 1 1664.000 sent
+50 104 10 33686018 0 2172748161 2 120 137 | 1156071100.772 11156071100.772 3 1712.000 17067630544.840
+50 104 10 67372036 0 50529027 60 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 | 1173925480.703 11173925480.703 61 1664.000 81064895734.977
+50 104 10 67372036 200 50529027 60 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 104 | 1173925480.703 11173925480.703 61 1664.000 sent
+4294967295 104 10 33686018 0 2172748161 5 104 104 104 104 104 | 1042131400.936 11042131400.936 6 1664.000 12064144434.825
+1000 360 100 101058054 3 2223277188 10 360 360 360 360 360 360 360 360 360 360 | 1074320787.830 101074320787.830 11 5760.000 104410461035.190
+```
+
+The session takes the BYE packets of a compound RTCP packet together, and
+updates the average compound RTCP packet size once with the size of the
+compound packet; the test passes each BYE packet in a compound packet of its
+own, of the size given. The session keeps the average scaled by 16 and drops
+the fraction of a sixteenth with each update; the sizes are chosen so that
+`OnReceive` leaves the average a whole number of octets after each, which the
+session then keeps exactly. The intervals and times are compared as for
+`rtcp_interval` above, from the time the participant decided to leave.

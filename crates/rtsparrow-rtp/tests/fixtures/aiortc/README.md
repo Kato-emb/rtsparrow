@@ -98,6 +98,9 @@ aiortc.
 | `0008` | empty receiver report; goodbye of 1 source |
 | `0009` | empty receiver report; goodbye that lists one source twice, and another |
 | `0010` | empty receiver report; goodbye of the SSRC the session tests draw from their seed |
+| `0011` | empty receiver report; source descriptions of 31 and 17 chunks, each with a CNAME |
+| `0012` | empty receiver report; source description of 1 chunk with a CNAME |
+| `0013` | empty receiver report; goodbye of 1 source; goodbye of no source |
 
 `python aiortc_rtcp.py rtcp` writes the files and prints what aiortc reads from
 each:
@@ -337,4 +340,63 @@ What aiortc read, in the form of the table of `0004`:
 {"file": "0008.bin", "length": 16, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x22222222"]}]}
 {"file": "0009.bin", "length": 24, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x00000001", "0x00000001", "0x33333333"]}]}
 {"file": "0010.bin", "length": 16, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x11131517"]}]}
+```
+
+## A session that leaves: `0011` to `0013`
+
+`0011.bin` to `0013.bin` were written later, on 2026-12-02, with the same
+aiortc, for the session tests of a session that leaves: `0011` makes 48
+sources valid by their CNAME, 0x03000000 to 0x0300002f, so that a session has
+49 members; `0012` makes one more valid, 0x03000030, for 50; `0013` holds two
+goodbyes in one compound packet, one of 0x44444444 and one that lists no
+source. `python aiortc_leave.py rtcp` writes them and prints what aiortc reads
+back from each:
+
+```python
+"""Write, with aiortc, the compound RTCP packets of the session tests of leaving to <out>/0011.bin to 0013.bin, read each back with aiortc, and print what it read."""
+import json, pathlib, sys
+from aiortc import rtp
+
+out = pathlib.Path(sys.argv[1])
+
+def cnames(first, count):
+    return rtp.RtcpSdesPacket(chunks=[
+        rtp.RtcpSourceInfo(ssrc=ssrc, items=[(1, f"member-{ssrc:08x}".encode())])
+        for ssrc in range(first, first + count)])
+
+compounds = [
+    # 48 sources, 0x03000000 to 0x0300002f, each with a CNAME: two source
+    # descriptions, of 31 chunks and of 17.
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]), cnames(0x03000000, 31), cnames(0x0300001F, 17)],
+    # One more, 0x03000030.
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]), cnames(0x03000030, 1)],
+    # Two goodbyes: one of a source no packet has come from, and one that
+    # lists no source.
+    [rtp.RtcpRrPacket(ssrc=0x0A0B0C0D, reports=[]),
+     rtp.RtcpByePacket(sources=[0x44444444]),
+     rtp.RtcpByePacket(sources=[])],
+]
+
+def describe(packet):
+    if isinstance(packet, rtp.RtcpRrPacket):
+        return {"type": "RR", "ssrc": f"0x{packet.ssrc:08x}", "reports": len(packet.reports)}
+    if isinstance(packet, rtp.RtcpSdesPacket):
+        return {"type": "SDES", "chunks": [[f"0x{c.ssrc:08x}", [[t, v.decode()] for t, v in c.items]] for c in packet.chunks]}
+    if isinstance(packet, rtp.RtcpByePacket):
+        return {"type": "BYE", "sources": [f"0x{s:08x}" for s in packet.sources]}
+    return {"type": type(packet).__name__}
+
+for index, packets in enumerate(compounds, start=11):
+    data = b"".join(bytes(p) for p in packets)
+    (out / f"{index:04}.bin").write_bytes(data)
+    print(json.dumps({"file": f"{index:04}.bin", "length": len(data), "packets": [describe(p) for p in rtp.RtcpPacket.parse(data)]}))
+```
+
+What aiortc read, in the form of the table of `0004`; each CNAME is
+`member-` and the SSRC in eight hexadecimal digits:
+
+```
+{"file": "0011.bin", "length": 1168, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "SDES", "chunks": [["0x03000000", [[1, "member-03000000"]]], ["0x03000001", [[1, "member-03000001"]]], ["0x03000002", [[1, "member-03000002"]]], ["0x03000003", [[1, "member-03000003"]]], ["0x03000004", [[1, "member-03000004"]]], ["0x03000005", [[1, "member-03000005"]]], ["0x03000006", [[1, "member-03000006"]]], ["0x03000007", [[1, "member-03000007"]]], ["0x03000008", [[1, "member-03000008"]]], ["0x03000009", [[1, "member-03000009"]]], ["0x0300000a", [[1, "member-0300000a"]]], ["0x0300000b", [[1, "member-0300000b"]]], ["0x0300000c", [[1, "member-0300000c"]]], ["0x0300000d", [[1, "member-0300000d"]]], ["0x0300000e", [[1, "member-0300000e"]]], ["0x0300000f", [[1, "member-0300000f"]]], ["0x03000010", [[1, "member-03000010"]]], ["0x03000011", [[1, "member-03000011"]]], ["0x03000012", [[1, "member-03000012"]]], ["0x03000013", [[1, "member-03000013"]]], ["0x03000014", [[1, "member-03000014"]]], ["0x03000015", [[1, "member-03000015"]]], ["0x03000016", [[1, "member-03000016"]]], ["0x03000017", [[1, "member-03000017"]]], ["0x03000018", [[1, "member-03000018"]]], ["0x03000019", [[1, "member-03000019"]]], ["0x0300001a", [[1, "member-0300001a"]]], ["0x0300001b", [[1, "member-0300001b"]]], ["0x0300001c", [[1, "member-0300001c"]]], ["0x0300001d", [[1, "member-0300001d"]]], ["0x0300001e", [[1, "member-0300001e"]]]]}, {"type": "SDES", "chunks": [["0x0300001f", [[1, "member-0300001f"]]], ["0x03000020", [[1, "member-03000020"]]], ["0x03000021", [[1, "member-03000021"]]], ["0x03000022", [[1, "member-03000022"]]], ["0x03000023", [[1, "member-03000023"]]], ["0x03000024", [[1, "member-03000024"]]], ["0x03000025", [[1, "member-03000025"]]], ["0x03000026", [[1, "member-03000026"]]], ["0x03000027", [[1, "member-03000027"]]], ["0x03000028", [[1, "member-03000028"]]], ["0x03000029", [[1, "member-03000029"]]], ["0x0300002a", [[1, "member-0300002a"]]], ["0x0300002b", [[1, "member-0300002b"]]], ["0x0300002c", [[1, "member-0300002c"]]], ["0x0300002d", [[1, "member-0300002d"]]], ["0x0300002e", [[1, "member-0300002e"]]], ["0x0300002f", [[1, "member-0300002f"]]]]}]}
+{"file": "0012.bin", "length": 36, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "SDES", "chunks": [["0x03000030", [[1, "member-03000030"]]]]}]}
+{"file": "0013.bin", "length": 20, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x44444444"]}, {"type": "BYE", "sources": []}]}
 ```
