@@ -8,5 +8,10 @@
 extern crate std;
 
 mod ntp_timestamp;
+mod rtp_fixed_header;
 
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
+pub use rtp_fixed_header::{
+    CsrcCount, CsrcCountOutOfRange, CsrcList, PayloadType, PayloadTypeOutOfRange, RtpFixedHeader,
+    RtpTimestamp, SequenceNumber, SsrcIdentifier,
+};
