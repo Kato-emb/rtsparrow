@@ -96,7 +96,8 @@ pub struct Session {
     clock_rates: [Option<ClockRate>; PAYLOAD_TYPES],
     sources: BTreeMap<u32, Source>,
     transmission: Transmission,
-    reported: Reported,
+    /// The SSRC of the source of the last report block written, if any.
+    last_reported: Option<Ssrc>,
 }
 
 impl Session {
@@ -121,7 +122,7 @@ impl Session {
             max_sources: config.max_sources,
             clock_rates: config.clock_rates,
             sources: BTreeMap::new(),
-            reported: Reported::AllSources,
+            last_reported: None,
         }
     }
 
@@ -345,11 +346,9 @@ impl Session {
     ///
     /// The length of `dst` bounds the compound packet. Where the blocks of
     /// all those sources fit, they are written in the order of their SSRC.
-    /// Where they do not, a subset is written: as many as fit, in the order
-    /// of their SSRC and back to the lowest after the highest, from the
-    /// source after the last one of the last subset written; from the lowest
-    /// where every block has been written since. A compound packet with room
-    /// for no block leaves where the next subset starts as it is. So over the
+    /// Where they do not, a subset is written: as many as fit, round-robin,
+    /// in the order of their SSRC from the source after the last one a block
+    /// was written for, and back to the lowest after the highest. So over the
     /// compound packets that follow, every source is reported. The source
     /// description is always written. A source not written keeps what it is
     /// reported against, so the fraction lost of its next block counts from
@@ -394,7 +393,7 @@ impl Session {
                 compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
             })
         });
-        let (report_blocks, reported) = self.reported.subset(candidates, fit);
+        let report_blocks = report_blocks_that_fit(candidates, fit, self.last_reported);
         let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
         let len = compound_len(&packets);
         let mut rest = dst;
@@ -413,7 +412,9 @@ impl Session {
                 source.reported();
             }
         }
-        self.reported = reported;
+        if let Some(last) = report_blocks.last() {
+            self.last_reported = Some(last.ssrc);
+        }
         self.transmission.transmitted(len);
         Ok(Some(len))
     }
@@ -468,6 +469,28 @@ fn compound_rtcp_packet<'a>(
         }],
     }));
     packets
+}
+
+/// The report blocks of `candidates`, in the order of their SSRC, to write
+/// where `fit` of them fit: all, where all do; otherwise as many as fit, in
+/// the order of their SSRC from the source after `after`, or from the lowest
+/// without one, and back to the lowest after the highest.
+fn report_blocks_that_fit(
+    mut candidates: Vec<rtcp::ReceptionReportBlock>,
+    fit: usize,
+    after: Option<Ssrc>,
+) -> Vec<rtcp::ReceptionReportBlock> {
+    if fit >= candidates.len() {
+        return candidates;
+    }
+    let start = after.map_or(0, |after| {
+        candidates.partition_point(|block| block.ssrc.get() <= after.get())
+    });
+    // `partition_point` gives at most the length, so `rotate_left` does not
+    // panic.
+    candidates.rotate_left(start);
+    candidates.truncate(fit);
+    candidates
 }
 
 /// The octets `packets` take, encoded one after another.
@@ -799,50 +822,6 @@ impl core::error::Error for Rejected {
             | Self::InvalidSequenceNumber { .. }
             | Self::UnknownPayloadType { .. } => None,
         }
-    }
-}
-
-/// What the compound RTCP packets written so far reported: all sources they
-/// had a block for, or a subset, which tells where the next subset starts
-/// when the report blocks do not all fit in one compound packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reported {
-    /// The last compound packet reported all sources it had a block for, or
-    /// none has been written: the next subset starts at the lowest SSRC.
-    AllSources,
-    /// The last compound packet that reported a subset ended it at the
-    /// source `last`: the next starts after it.
-    Subset { last: Ssrc },
-}
-
-impl Reported {
-    /// The report blocks to write of `candidates`, in the order of their
-    /// SSRC, where `fit` of them fit, and what is reported after they are
-    /// written: all of them, where all fit; otherwise a subset, from the
-    /// source after the last one of the last subset, back to the lowest after
-    /// the highest. Where no block fits, what is reported stays as it is.
-    fn subset(
-        self,
-        mut candidates: Vec<rtcp::ReceptionReportBlock>,
-        fit: usize,
-    ) -> (Vec<rtcp::ReceptionReportBlock>, Self) {
-        if fit >= candidates.len() {
-            return (candidates, Self::AllSources);
-        }
-        let start = match self {
-            Self::AllSources => 0,
-            Self::Subset { last } => {
-                candidates.partition_point(|block| block.ssrc.get() <= last.get())
-            }
-        };
-        // `partition_point` gives at most the length, so `rotate_left` does
-        // not panic.
-        candidates.rotate_left(start);
-        candidates.truncate(fit);
-        let reported = candidates
-            .last()
-            .map_or(self, |last| Self::Subset { last: last.ssrc });
-        (candidates, reported)
     }
 }
 
@@ -1691,7 +1670,7 @@ mod tests {
     /// The compound RTCP packets Pion wrote of sources 1 to 3 written with
     /// room for two report blocks, each block of extended highest sequence
     /// number received as given and every other field 0: 1 and 2 at 1001; 3
-    /// and 1 at 1002; 2 at 1002; 1 and 2 at 1003.
+    /// and 1 at 1002; 2 at 1002; 3 and 1 at 1003.
     const PION_SUBSETS: [&[u8]; 4] = [
         include_bytes!("../tests/fixtures/pion/rtcp/0020.bin"),
         include_bytes!("../tests/fixtures/pion/rtcp/0021.bin"),
@@ -1702,6 +1681,10 @@ mod tests {
     /// in two: sources 1 to 31 in one receiver report, and source 32.
     const PION_FIRST_31_SOURCES: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0024.bin");
     const PION_SOURCE_32: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0025.bin");
+    /// The compound RTCP packet Pion wrote of the blocks of sources 1, 2 and
+    /// 3 in that order, each of extended highest sequence number received
+    /// 1002 and every other field 0.
+    const PION_THREE_SOURCES: &[u8] = include_bytes!("../tests/fixtures/pion/rtcp/0026.bin");
     /// The octets of an empty receiver report, the source description of
     /// `CNAME` and two report blocks.
     const TWO_REPORT_BLOCKS: usize = 88;
@@ -1984,12 +1967,40 @@ mod tests {
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         handle_all(&mut session, third);
-        // Every source was reported last: from the lowest again.
+        // Every block fitted last, ending at 2: from 3 again.
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
-        let [first, from_third, second_alone, from_lowest] = PION_SUBSETS;
+        let [first, from_third, second_alone, from_third_again] = PION_SUBSETS;
         assert_eq!(
             written,
-            [first, PION_EMPTY, from_third, second_alone, from_lowest].map(<[u8]>::to_vec)
+            [
+                first,
+                PION_EMPTY,
+                from_third,
+                second_alone,
+                from_third_again
+            ]
+            .map(<[u8]>::to_vec)
+        );
+    }
+
+    #[test]
+    fn report_blocks_that_all_fit_are_written_in_the_order_of_their_ssrc_wherever_the_last_subset_ended()
+     {
+        // Sources 1 to 3, as in the test above: a subset of 1 and 2, then
+        // packets of the three, with room for all.
+        let packets: Vec<&[u8]> =
+            include_bytes!("../tests/fixtures/session/packets/three_sources.bin")
+                .chunks_exact(12)
+                .collect();
+        let (valid, next) = packets.split_at(6);
+        let mut session = Session::join(Duration::ZERO, config());
+        handle_all(&mut session, valid);
+        let (_, subset) = next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS);
+        handle_all(&mut session, next.get(..3).unwrap());
+        let (_, all) = next_compound_rtcp_packet(&mut session);
+        assert_eq!(
+            (subset, all),
+            (PION_SUBSETS[0].to_vec(), PION_THREE_SOURCES.to_vec())
         );
     }
 

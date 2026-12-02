@@ -569,7 +569,7 @@ as in [Sender and receiver reports](#sender-and-receiver-reports):
 
 ## Compound packets of a receiving session
 
-`rtcp/0016.bin` to `0025.bin` hold the compound RTCP packet that the session
+`rtcp/0016.bin` to `0026.bin` hold the compound RTCP packet that the session
 tests (`src/session.rs`) expect `Session::poll_transmit` to write, as
 `rtcp.Marshal` wrote it from values: a receiver report, or two, and a source
 description of one chunk with the CNAME `receiver@example.com`, both from SSRC
@@ -585,13 +585,16 @@ compare what the session writes with these octets.
 | `0020` | SSRC 1 and 2, each with extended highest sequence number received 1001 and every other field 0 |
 | `0021` | SSRC 3 and 1, in that order, each with extended highest sequence number received 1002 and every other field 0 |
 | `0022` | SSRC 2, with extended highest sequence number received 1002 and every other field 0 |
-| `0023` | SSRC 1 and 2, each with extended highest sequence number received 1003 and every other field 0 |
+| `0023` | SSRC 3 and 1, in that order, each with extended highest sequence number received 1003 and every other field 0 |
 | `0024` | SSRC 1 to 31 of `0018`, in one receiver report |
 | `0025` | SSRC 32 of `0018` |
+| `0026` | SSRC 1, 2 and 3, each with extended highest sequence number received 1002 and every other field 0 |
 
 `0020` to `0023` are the compound packets of three sources written with room
 for two report blocks (88 octets), which take turns; `0024` and `0025`, those
-of 32 sources written with room for 31 blocks and then with room for all.
+of 32 sources written with room for 31 blocks and then with room for all;
+`0026`, that of the three sources written with room for all after a subset
+that ended at source 2.
 They were added later, by the same program with those packets added; it wrote `0016.bin` to `0019.bin` again as the same octets.
 
 The values come from the inputs of each test, as its comment works out; the
@@ -696,14 +699,17 @@ func main() {
 				LastSenderReport: 0, Delay: 0},
 		}}, cname()},
 		// Sources 1 to 3 with room for two report blocks, round-robin:
-		// 1 and 2 at 1001; 3 and 1 at 1002; 2 at 1002 alone; 1 and 2 at 1003.
+		// 1 and 2 at 1001; 3 and 1 at 1002; 2 at 1002 alone; 3 and 1 at 1003.
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(1, 1001), block(2, 1001)}}, cname()},
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(3, 1002), block(1, 1002)}}, cname()},
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(2, 1002)}}, cname()},
-		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(1, 1003), block(2, 1003)}}, cname()},
+		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(3, 1003), block(1, 1003)}}, cname()},
 		// 32 sources with room for 31 report blocks: 1 to 31; then 32.
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: thirtyOne}, cname()},
 		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: one}, cname()},
+		// Sources 1 to 3 after a subset that ended at 2, with room for all:
+		// in the order of their SSRC, at 1002.
+		{&rtcp.ReceiverReport{SSRC: ssrc, Reports: []rtcp.ReceptionReport{block(1, 1002), block(2, 1002), block(3, 1002)}}, cname()},
 	}
 	for index, packets := range files {
 		data, err := rtcp.Marshal(packets)
@@ -808,8 +814,9 @@ Pion and aiortc read, with the programs above, what the session wrote in the
 tests of the report blocks that do not all fit: the three sources with room
 for two blocks, then none, then two, two and two (`written0.bin` to
 `written4.bin`), and the 32 sources with room for 31 blocks and then for all
-(`written5.bin`, `written6.bin`). Each was the same octets as the file the
-test expects (`0020`, `0016`, `0021`, `0022`, `0023`, `0024`, `0025`), and
+(`written5.bin`, `written6.bin`), and the three sources with room for all
+after a subset (`written7.bin`). Each was the same octets as the file the
+test expects (`0020`, `0016`, `0021`, `0022`, `0023`, `0024`, `0025`, `0026`), and
 aiortc read the same values as Pion. Pion read:
 
 ```
@@ -836,8 +843,8 @@ written3.bin (64 octets):
   chunk 0x11131517 item 1 "receiver@example.com"
 written4.bin (88 octets):
  RR ssrc 0x11131517 blocks 2 extensions 0
+  block ssrc 0x00000003 fraction 0 lost 0 highest 1003 jitter 0 lsr 0x00000000 dlsr 0
   block ssrc 0x00000001 fraction 0 lost 0 highest 1003 jitter 0 lsr 0x00000000 dlsr 0
-  block ssrc 0x00000002 fraction 0 lost 0 highest 1003 jitter 0 lsr 0x00000000 dlsr 0
  SDES chunks 1
   chunk 0x11131517 item 1 "receiver@example.com"
 written5.bin (784 octets):
@@ -850,6 +857,13 @@ written5.bin (784 octets):
 written6.bin (64 octets):
  RR ssrc 0x11131517 blocks 1 extensions 0
   block ssrc 0x00000020 fraction 0 lost 0 highest 1001 jitter 0 lsr 0x00000000 dlsr 0
+ SDES chunks 1
+  chunk 0x11131517 item 1 "receiver@example.com"
+written7.bin (112 octets):
+ RR ssrc 0x11131517 blocks 3 extensions 0
+  block ssrc 0x00000001 fraction 0 lost 0 highest 1002 jitter 0 lsr 0x00000000 dlsr 0
+  block ssrc 0x00000002 fraction 0 lost 0 highest 1002 jitter 0 lsr 0x00000000 dlsr 0
+  block ssrc 0x00000003 fraction 0 lost 0 highest 1002 jitter 0 lsr 0x00000000 dlsr 0
  SDES chunks 1
   chunk 0x11131517 item 1 "receiver@example.com"
 ```
