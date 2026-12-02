@@ -4,22 +4,20 @@ use core::fmt;
 /// bits of the CSRC count can give.
 const MAX_CSRC_COUNT: usize = 15;
 
-/// The header that starts every RTP packet, with its list of contributing
-/// sources.
+/// The first twelve octets of every RTP packet.
 ///
 /// fixed RTP header, RFC 3550 §5.1
 ///
-/// It has the standard form that RFC 3550 shows: one marker bit, a 7-bit
-/// payload type, and no fields after the SSRC field other than the CSRC list.
-/// It does not represent the forms a profile may define instead (RFC 3550
-/// §5.3): an octet of the marker and the payload type redefined, or additional
-/// fixed fields after the SSRC field.
+/// It has the standard form that RFC 3550 shows: one marker bit and a 7-bit
+/// payload type, ending with the SSRC field. It does not represent the forms a
+/// profile may define instead (RFC 3550 §5.3): an octet of the marker and the
+/// payload type redefined, or additional fixed fields after the SSRC field.
 ///
 /// Every combination of field values is a valid fixed header. The version, the
-/// padding bit, the extension bit and the CSRC count are not fields: the CSRC
-/// count follows from the CSRC list.
-#[doc(alias = "RTP header")]
-#[doc(alias = "RTP data header")]
+/// padding bit, the extension bit and the CSRC count are not fields: the
+/// version is always 2, and the other three follow from what comes after the
+/// fixed header, that is the padding, the header extension and the CSRC list.
+#[doc(alias = "fixed header")]
 #[expect(
     clippy::exhaustive_structs,
     reason = "the fixed header gains fields only with a new version of RTP (RFC 3550 §5.3)"
@@ -38,16 +36,6 @@ pub struct RtpFixedHeader {
     pub timestamp: RtpTimestamp,
     /// The synchronization source of the packet.
     pub ssrc: SsrcIdentifier,
-    /// The contributing sources of the payload.
-    pub csrc_list: CsrcList,
-}
-
-impl RtpFixedHeader {
-    /// The number of identifiers in the CSRC list.
-    #[doc(alias = "CC")]
-    pub fn csrc_count(&self) -> CsrcCount {
-        self.csrc_list.count
-    }
 }
 
 /// The format of an RTP payload, as a value of 7 bits.
@@ -330,21 +318,6 @@ mod tests {
             CsrcList::try_from(identifiers(16)),
             Err(CsrcCountOutOfRange(16))
         );
-    }
-
-    #[test]
-    fn csrc_count_is_the_number_of_identifiers_in_the_csrc_list() {
-        for count in [0, 2, 15] {
-            let header = RtpFixedHeader {
-                marker: false,
-                payload_type: PayloadType(0),
-                sequence_number: SequenceNumber(0),
-                timestamp: RtpTimestamp(0),
-                ssrc: SsrcIdentifier(0),
-                csrc_list: CsrcList::try_from(identifiers(count)).unwrap(),
-            };
-            assert_eq!(header.csrc_count(), CsrcCount(count));
-        }
     }
 
     #[test]
