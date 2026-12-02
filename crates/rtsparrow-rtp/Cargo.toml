@@ -1,7 +1,7 @@
 [package]
 name = "rtsparrow-rtp"
 version = "0.0.0"
-description = "Sans-IO RTP and RTCP: packets and the RTP session (RFC 3550)"
+description = "Sans-IO RTP and RTCP (RFC 3550)"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -14,15 +14,3 @@ workspace = true
 
 [dev-dependencies]
 criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support"] }
-
-[[bench]]
-name = "packet"
-harness = false
-
-[[bench]]
-name = "rtcp"
-harness = false
-
-[[bench]]
-name = "session"
-harness = false
