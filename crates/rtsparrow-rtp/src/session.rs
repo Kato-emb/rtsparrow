@@ -1878,16 +1878,14 @@ mod tests {
 
     #[test]
     fn at_most_one_compound_rtcp_packet_waits_to_be_written() {
-        // The timer is passed the times it gives, without writing, until it
-        // finds a compound packet due a second time: the last transmission
-        // time moves on only then.
+        // Until a compound packet is written, the interval is at most 2.5
+        // seconds times 1.5, divided by 1.21828, about 3.08 seconds: 10
+        // seconds after the first packet became due, the timer finds another
+        // due, while the first still waits.
         let mut session = Session::join(Duration::ZERO, config());
         let first = due(&mut session);
-        let mut now = first;
-        while session.transmission.last_transmitted() == first {
-            now = session.poll_timeout().unwrap();
-            session.handle_timeout(now);
-        }
+        let now = first + Duration::from_secs(10);
+        session.handle_timeout(now);
         let mut buffer = [0; 1500];
         assert_eq!(
             [

@@ -115,13 +115,6 @@ impl Transmission {
         self.next_scheduled
     }
 
-    /// The last time an RTCP packet was transmitted: the time the last one
-    /// became due, or the time of joining before the first.
-    #[cfg(test)]
-    pub(super) fn last_transmitted(&self) -> Duration {
-        self.last_transmitted
-    }
-
     /// Takes the time `now`, and, where the transmission timer has expired,
     /// reconsiders it (RFC 3550 §6.3.6).
     pub(super) fn handle_timeout(&mut self, now: Duration, membership: Membership) {
