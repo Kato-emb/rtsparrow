@@ -389,9 +389,8 @@ impl Session {
         // The compound packet grows with each block it holds, so the counts
         // that fit in `dst` come before those that do not.
         let fit = counts.partition_point(|&count| {
-            candidates.get(..count).is_some_and(|blocks| {
-                compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
-            })
+            let (blocks, _) = candidates.split_at(count);
+            compound_len(&compound_rtcp_packet(self.ssrc, &self.cname, blocks)) <= dst.len()
         });
         let report_blocks = report_blocks_that_fit(candidates, fit, self.last_reported);
         let packets = compound_rtcp_packet(self.ssrc, &self.cname, &report_blocks);
@@ -1958,16 +1957,12 @@ mod tests {
         let mut session = Session::join(Duration::ZERO, config());
         let mut written = vec![];
         handle_all(&mut session, valid);
-        // 1 and 2, of 3.
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         handle_all(&mut session, second);
-        // Room for no block: the next subset still starts after 2.
         written.push(next_compound_rtcp_packet_within(&mut session, 40).1);
-        // From 3, back to 1; then 2, which has a packet not reported, alone.
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         handle_all(&mut session, third);
-        // Every block fitted last, ending at 2: from 3 again.
         written.push(next_compound_rtcp_packet_within(&mut session, TWO_REPORT_BLOCKS).1);
         let [first, from_third, second_alone, from_third_again] = PION_SUBSETS;
         assert_eq!(

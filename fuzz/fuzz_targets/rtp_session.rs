@@ -36,9 +36,11 @@
 //!    receiver reports whose length is that of the report blocks their
 //!    reception report count gives; and holds a source description of one
 //!    chunk with a CNAME item of the CNAME of the session
-//! 7. `poll_transmit` fails exactly where the buffer is shorter than an empty
-//!    receiver report and the source description of the session, and the
-//!    error gives both lengths
+//! 7. `poll_transmit` writes a compound RTCP packet exactly where a copy of
+//!    the session, given a buffer of 65536 octets, writes one and the buffer
+//!    is at least an empty receiver report and the source description of the
+//!    session long; fails exactly where the copy writes one and the buffer is
+//!    shorter, the error giving both lengths; and returns nothing otherwise
 
 #![no_main]
 
@@ -223,14 +225,19 @@ fuzz_target!(|bytes: &[u8]| {
                 units => units * 16,
             };
             loop {
+                let is_due = matches!(session.clone().poll_transmit(now, &mut buffer), Ok(Some(_)));
                 match session.poll_transmit(now, &mut buffer[..len]) {
                     Ok(Some(written)) => {
+                        assert!(is_due && len >= MINIMUM_LEN);
                         assert!(written <= len);
                         check_written(&buffer[..written]);
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        assert!(!is_due);
+                        break;
+                    }
                     Err(error) => {
-                        assert!(len < MINIMUM_LEN);
+                        assert!(is_due && len < MINIMUM_LEN);
                         assert_eq!((error.required(), error.available()), (MINIMUM_LEN, len));
                         black_box(error.to_string());
                         break;
