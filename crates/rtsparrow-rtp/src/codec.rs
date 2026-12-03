@@ -170,10 +170,12 @@ impl UnexpectedEnd {
 
 impl fmt::Display for UnexpectedEnd {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
+        write_end(
             formatter,
-            "{} octets requested at octet {}, {} available",
-            self.requested, self.position, self.available
+            "unexpected end",
+            self.position,
+            self.requested,
+            self.available,
         )
     }
 }
@@ -183,12 +185,23 @@ impl core::error::Error for UnexpectedEnd {}
 /// A buffer that ended before a field that was to be written into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferTooSmall {
-    pub(crate) position: usize,
-    pub(crate) requested: usize,
-    pub(crate) available: usize,
+    position: usize,
+    requested: usize,
+    available: usize,
 }
 
 impl BufferTooSmall {
+    /// A buffer of `buffer_length` octets that ended before the
+    /// `encoded_length` octets that were to be written into it: none are left
+    /// at its end for the octets past it.
+    pub(crate) fn shorter_than(buffer_length: usize, encoded_length: usize) -> Self {
+        Self {
+            position: buffer_length,
+            requested: encoded_length.saturating_sub(buffer_length),
+            available: 0,
+        }
+    }
+
     /// The number of octets before the field, from the first octet of the
     /// buffer.
     pub fn position(&self) -> usize {
@@ -209,15 +222,32 @@ impl BufferTooSmall {
 
 impl fmt::Display for BufferTooSmall {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
+        write_end(
             formatter,
-            "{} octets requested at octet {}, {} available",
-            self.requested, self.position, self.available
+            "buffer too small",
+            self.position,
+            self.requested,
+            self.available,
         )
     }
 }
 
 impl core::error::Error for BufferTooSmall {}
+
+/// Writes `what` ran out of octets, then the octet the field starts at, the
+/// octets it takes and those that were left.
+fn write_end(
+    formatter: &mut fmt::Formatter<'_>,
+    what: &str,
+    position: usize,
+    requested: usize,
+    available: usize,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "{what} at octet {position}, requested {requested}, available {available}"
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -235,7 +265,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "4 octets requested at octet 12, 2 available"
+            "unexpected end at octet 12, requested 4, available 2"
         );
     }
 
@@ -248,7 +278,19 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "4 octets requested at octet 8, 0 available"
+            "buffer too small at octet 8, requested 4, available 0"
+        );
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_encoded_length_has_nothing_left_for_the_octets_past_its_end() {
+        assert_eq!(
+            BufferTooSmall::shorter_than(30, 38),
+            BufferTooSmall {
+                position: 30,
+                requested: 8,
+                available: 0,
+            }
         );
     }
 }

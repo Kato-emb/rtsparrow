@@ -231,11 +231,9 @@ impl RtpPacket<'_> {
         let needed = self.encoded_len();
         // Every write above succeeded, so buffer holds at least the
         // encoded_len() octets written and the fallback is never taken.
-        buffer.get(..needed).ok_or(BufferTooSmall {
-            position: buffer.len(),
-            requested: needed.saturating_sub(buffer.len()),
-            available: 0,
-        })
+        buffer
+            .get(..needed)
+            .ok_or_else(|| BufferTooSmall::shorter_than(buffer.len(), needed))
     }
 
     /// Whether the packet has padding octets at the end: whether
@@ -1140,7 +1138,7 @@ mod tests {
             (
                 within_header,
                 "truncated RTP header",
-                Some("4 octets requested at octet 12, 2 available"),
+                Some("unexpected end at octet 12, requested 4, available 2"),
             ),
             (
                 InvalidRtpPacket::UnsupportedVersion(1),
@@ -1155,7 +1153,7 @@ mod tests {
             (
                 within_header_extension,
                 "truncated header extension",
-                Some("8 octets requested at octet 16, 4 available"),
+                Some("unexpected end at octet 16, requested 8, available 4"),
             ),
             (
                 InvalidRtpPacket::MissingPadding,
@@ -1208,15 +1206,14 @@ mod tests {
         .concat();
         let length = RTPDEC_0005.len();
         for buffer_length in 0..length {
-            let (position, requested, available) = field_at(&fields, buffer_length);
             let mut buffer = vec![0xee; buffer_length];
             assert_eq!(
-                packet.encode(&mut buffer),
-                Err(BufferTooSmall {
-                    position,
-                    requested,
-                    available,
-                }),
+                packet.encode(&mut buffer).map_err(|too_small| (
+                    too_small.position(),
+                    too_small.requested(),
+                    too_small.available()
+                )),
+                Err(field_at(&fields, buffer_length)),
                 "{buffer_length}"
             );
         }
