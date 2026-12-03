@@ -68,7 +68,15 @@ impl<'a> HeaderExtension<'a> {
 
     /// The number of octets that `write` writes.
     pub(crate) fn encoded_len(&self) -> usize {
-        OCTETS_PER_WORD.saturating_add(self.data.as_bytes().len())
+        #[expect(
+            clippy::expect_used,
+            reason = "the data is one slice of at most isize::MAX octets, so the first 16 bits \
+                      and the length field more still fit a usize"
+        )]
+        let encoded_len = OCTETS_PER_WORD
+            .checked_add(self.data.as_bytes().len())
+            .expect("the octets of a header extension should fit a usize");
+        encoded_len
     }
 }
 
