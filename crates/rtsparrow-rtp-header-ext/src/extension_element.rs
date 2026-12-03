@@ -76,6 +76,14 @@ impl<'a> ExtensionElementData<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }
+
+    /// The data of the first `length` octets of `octets`, or `None` if there
+    /// are fewer octets.
+    pub(crate) fn from_prefix(octets: &'a [u8], length: u8) -> Option<Self> {
+        // Every u8 length is at most the largest length that the data holds,
+        // so it is built without the check of its TryFrom.
+        octets.get(..usize::from(length)).map(Self)
+    }
 }
 
 impl<'a> TryFrom<&'a [u8]> for ExtensionElementData<'a> {

@@ -81,11 +81,19 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "rtsparrow-rtp",
+ "rtsparrow-rtp-header-ext",
 ]
 
 [[package]]
 name = "rtsparrow-rtp"
 version = "0.0.0"
+
+[[package]]
+name = "rtsparrow-rtp-header-ext"
+version = "0.0.0"
+dependencies = [
+ "rtsparrow-rtp",
+]
 
 [[package]]
 name = "shlex"

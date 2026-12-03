@@ -240,6 +240,9 @@ dependencies = [
 [[package]]
 name = "rtsparrow-rtp-header-ext"
 version = "0.0.0"
+dependencies = [
+ "rtsparrow-rtp",
+]
 
 [[package]]
 name = "same-file"

@@ -2,10 +2,12 @@
 #![no_std]
 
 mod extension_element;
+mod extension_elements;
 mod header_form;
 
 pub use extension_element::{
     ExtensionElement, ExtensionElementData, ExtensionElementDataLengthOutOfRange, LocalIdentifier,
     LocalIdentifierZero,
 };
-pub use header_form::{Appbits, AppbitsOutOfRange, HeaderForm};
+pub use extension_elements::{ExtensionElements, TruncatedExtensionElement};
+pub use header_form::{Appbits, AppbitsOutOfRange, HeaderForm, UnsupportedHeaderForm};

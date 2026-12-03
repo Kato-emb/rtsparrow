@@ -17,10 +17,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 rtsparrow-rtp = { path = "../crates/rtsparrow-rtp" }
+rtsparrow-rtp-header-ext = { path = "../crates/rtsparrow-rtp-header-ext" }
 
 [[bin]]
 name = "rtp_packet"
 path = "fuzz_targets/rtp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtp_header_extension_elements"
+path = "fuzz_targets/rtp_header_extension_elements.rs"
 test = false
 doc = false
 bench = false
