@@ -1,5 +1,7 @@
 use core::fmt;
 
+use crate::codec::{Reader, UnexpectedEnd};
+
 /// The number of octets in a 32-bit word, the unit of the length field.
 pub(crate) const OCTETS_PER_WORD: usize = 4;
 
@@ -28,7 +30,22 @@ pub struct HeaderExtension<'a> {
     pub data: HeaderExtensionData<'a>,
 }
 
-impl HeaderExtension<'_> {
+impl<'a> HeaderExtension<'a> {
+    /// Reads the header extension that `reader` is at: its first 16 bits, its
+    /// length field, then the 32-bit words that the length field gives.
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, UnexpectedEnd> {
+        let extension_profile = ExtensionProfile::from(reader.read_u16()?);
+        let length = reader.read_u16()?;
+        let data = reader.read_slice(usize::from(length) * OCTETS_PER_WORD)?;
+        Ok(Self {
+            extension_profile,
+            // The data is as many whole 32-bit words as the 16-bit length
+            // field counts, which are the octets that HeaderExtensionData
+            // holds, so it is built without the check of its TryFrom.
+            data: HeaderExtensionData(data),
+        })
+    }
+
     /// The value of the length field: the number of 32-bit words in the data.
     pub fn length(&self) -> u16 {
         // HeaderExtensionData holds only octets whose words the length field

@@ -1,16 +1,32 @@
 //! Reads any octets as one RTP packet, checks that a packet read agrees with
 //! the format of the RTP header (RFC 3550 §5.1) and of the header extension
-//! (RFC 3550 §5.3.1), and that writing it gives back the octets read.
+//! (RFC 3550 §5.3.1), and that writing it gives back the octets read. Checks
+//! that octets that end within a field are reported at a field that ends past
+//! them, and that writing into a buffer too small for the packet fails.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::{RtpPacket, VERSION};
+use rtsparrow_rtp::{InvalidRtpPacket, RtpPacket, VERSION};
 
 fuzz_target!(|input: &[u8]| {
-    let Ok(packet) = RtpPacket::decode(input) else {
-        return;
+    let packet = match RtpPacket::decode(input) {
+        Ok(packet) => packet,
+        Err(
+            InvalidRtpPacket::TruncatedHeader(end)
+            | InvalidRtpPacket::TruncatedHeaderExtension(end),
+        ) => {
+            assert_eq!(
+                (
+                    end.position() + end.available(),
+                    end.available() < end.requested()
+                ),
+                (input.len(), true)
+            );
+            return;
+        }
+        Err(_) => return,
     };
-    let [first_octet, second_octet, ..] = *input else {
+    let [first_octet, second_octet, .., last_octet] = *input else {
         panic!("an RTP packet read from {} octets", input.len());
     };
 
@@ -53,8 +69,17 @@ fuzz_target!(|input: &[u8]| {
     }
 
     let mut output = vec![0; input.len()];
+    let result = packet.encode(&mut output);
     assert_eq!(
-        (packet.encoded_len(), packet.encode(&mut output)),
-        (input.len(), Ok(input))
+        (packet.encoded_len(), result, output.as_slice()),
+        (input.len(), Ok(()), input)
+    );
+
+    let short_length = input.len() * usize::from(last_octet) / 256;
+    let mut short = vec![0; short_length];
+    assert!(
+        packet.encode(&mut short).is_err(),
+        "a packet of {} octets written into {short_length}",
+        input.len()
     );
 });
