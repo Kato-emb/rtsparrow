@@ -50,34 +50,43 @@ const ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER: u8 = 15;
 pub struct ExtensionElements<'a> {
     header_form: HeaderForm,
     data: &'a [u8],
-    remaining: &'a [u8],
+    position: usize,
 }
 
-impl ExtensionElements<'_> {
+impl<'a> ExtensionElements<'a> {
     /// The header form of the header extension.
     pub fn header_form(&self) -> HeaderForm {
         self.header_form
     }
 
-    /// The number of octets of the header extension data before what is left.
-    fn current_position(&self) -> usize {
+    /// The octets of the header extension data after the position.
+    fn remaining(&self) -> &'a [u8] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the position only moves past octets taken from what is left, or to the end \
+                      of the data, so it never passes the end"
+        )]
+        &self.data[self.position..]
+    }
+
+    /// Moves the position past `count` octets taken from what is left.
+    fn advance(&mut self, count: usize) {
         #[expect(
             clippy::expect_used,
-            reason = "what is left is always the end of the header extension data, or empty, \
-                      so it is never longer than the data"
+            reason = "count is a number of octets taken from what is left, so the position stays \
+                      within the length of the data"
         )]
         let position = self
-            .data
-            .len()
-            .checked_sub(self.remaining.len())
-            .expect("what is left should be no longer than the header extension data");
-        position
+            .position
+            .checked_add(count)
+            .expect("the position should not pass the end of the header extension data");
+        self.position = position;
     }
 
     /// Takes the next octet of what is left, or `None` if nothing is left.
     fn split_octet(&mut self) -> Option<u8> {
-        let (&octet, rest) = self.remaining.split_first()?;
-        self.remaining = rest;
+        let &octet = self.remaining().first()?;
+        self.advance(size_of::<u8>());
         Some(octet)
     }
 }
@@ -91,7 +100,7 @@ impl<'a> TryFrom<HeaderExtension<'a>> for ExtensionElements<'a> {
         Ok(Self {
             header_form: HeaderForm::try_from(header_extension.extension_profile)?,
             data: header_extension.data.as_bytes(),
-            remaining: header_extension.data.as_bytes(),
+            position: 0,
         })
     }
 }
@@ -110,14 +119,14 @@ impl<'a> Iterator for ExtensionElements<'a> {
                     match LocalIdentifier::try_from(octet >> ONE_BYTE_HEADER_LENGTH_WIDTH) {
                         Err(LocalIdentifierZero) if length_field == 0 => continue,
                         Err(LocalIdentifierZero) => {
-                            self.remaining = &[];
+                            self.position = self.data.len();
                             return None;
                         }
                         Ok(local_identifier)
                             if local_identifier.get()
                                 == ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER =>
                         {
-                            self.remaining = &[];
+                            self.position = self.data.len();
                             return None;
                         }
                         Ok(local_identifier) => {
@@ -139,25 +148,24 @@ impl<'a> Iterator for ExtensionElements<'a> {
                     };
                     let Some(length) = self.split_octet() else {
                         return Some(Err(TruncatedExtensionElement {
-                            position: self.current_position(),
+                            position: self.position,
                             requested: size_of::<u8>(),
-                            available: self.remaining.len(),
+                            available: self.remaining().len(),
                         }));
                     };
                     (local_identifier, length)
                 }
             };
-            let Some((data, rest)) = ExtensionElementData::split_from(self.remaining, length)
-            else {
+            let Some((data, _)) = ExtensionElementData::split_from(self.remaining(), length) else {
                 let error = TruncatedExtensionElement {
-                    position: self.current_position(),
+                    position: self.position,
                     requested: usize::from(length),
-                    available: self.remaining.len(),
+                    available: self.remaining().len(),
                 };
-                self.remaining = &[];
+                self.position = self.data.len();
                 return Some(Err(error));
             };
-            self.remaining = rest;
+            self.advance(data.as_bytes().len());
             return Some(Ok(ExtensionElement {
                 local_identifier,
                 data,
@@ -173,8 +181,8 @@ impl fmt::Debug for ExtensionElements<'_> {
         formatter
             .debug_struct("ExtensionElements")
             .field("header_form", &self.header_form)
-            .field("position", &self.current_position())
-            .field("remaining", &self.remaining.len())
+            .field("position", &self.position)
+            .field("remaining", &self.remaining().len())
             .finish()
     }
 }
@@ -474,16 +482,25 @@ mod tests {
         );
     }
 
+    /// After the end at a local identifier of 15, and at a local identifier of
+    /// 0 with a length field greater than 0, the octets after the terminating
+    /// octet would read as an element.
     #[test]
     fn yields_nothing_after_an_error_or_after_it_has_ended() {
         let truncated = [0x10, 0xaa, 0x23, 0xbb];
         let reserved = [0x10, 0xaa, 0xF0, 0x20, 0xbb, 0x00, 0x00, 0x00];
-        let [after_error, after_end] = [truncated.as_slice(), reserved.as_slice()].map(|data| {
+        let zero_with_length = [0x10, 0xaa, 0x03, 0x20, 0xbb, 0x00, 0x00, 0x00];
+        let after = [
+            truncated.as_slice(),
+            reserved.as_slice(),
+            zero_with_length.as_slice(),
+        ]
+        .map(|data| {
             let mut elements = elements(ONE_BYTE, data).unwrap();
             elements.by_ref().take(2).for_each(drop);
             [elements.next(), elements.next()]
         });
-        assert_eq!((after_error, after_end), ([None, None], [None, None]));
+        assert_eq!(after, [[None, None], [None, None], [None, None]]);
     }
 
     #[test]
