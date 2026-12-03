@@ -94,7 +94,8 @@ impl RtpPacket<'_> {
             clippy::expect_used,
             clippy::missing_panics_doc,
             reason = "the payload is one slice of at most isize::MAX octets, the other parts are \
-                      bounded by their fields, and usize has at least 32 bits, so the sum fits a usize"
+                      counted by fields of at most 16 bits, and usize has at least 32 bits, so the \
+                      sum fits a usize"
         )]
         let encoded_len = self
             .header

@@ -70,11 +70,11 @@ impl<'a> HeaderExtension<'a> {
     pub(crate) fn encoded_len(&self) -> usize {
         #[expect(
             clippy::expect_used,
-            reason = "the data is one slice of at most isize::MAX octets, so the first 16 bits \
-                      and the length field more still fit a usize"
+            reason = "the words that the 16-bit length field counts, and one word more, take \
+                      fewer octets than a usize counts, since usize has at least 32 bits"
         )]
         let encoded_len = OCTETS_PER_WORD
-            .checked_add(self.data.as_bytes().len())
+            .checked_add(usize::from(self.length()) * OCTETS_PER_WORD)
             .expect("the octets of a header extension should fit a usize");
         encoded_len
     }
