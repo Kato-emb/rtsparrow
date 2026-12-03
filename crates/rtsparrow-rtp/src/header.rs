@@ -113,6 +113,8 @@ impl RtpHeader {
             *identifier =
                 SsrcIdentifier::from(reader.read_u32().map_err(InvalidRtpHeader::Truncated)?);
         }
+        // The bits of CSRC_COUNT_MASK count no more than MAX_CSRC_COUNT, the
+        // bound that len keeps.
         csrc_list.len = csrc_count;
 
         let payload_type = PayloadType::try_from(second_octet & PAYLOAD_TYPE_MASK)
@@ -144,6 +146,7 @@ impl RtpHeader {
         let first_octet = VERSION << VERSION_SHIFT
             | if padding_bit { PADDING_BIT } else { 0 }
             | if extension_bit { EXTENSION_BIT } else { 0 }
+            // len never exceeds MAX_CSRC_COUNT, which the bits of CSRC_COUNT_MASK hold.
             | self.csrc_list.len;
         let second_octet = if self.marker { MARKER_BIT } else { 0 } | self.payload_type.get();
 
