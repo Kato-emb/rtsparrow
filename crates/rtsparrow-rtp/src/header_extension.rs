@@ -1,9 +1,9 @@
 use core::fmt;
 
-use crate::codec::{Reader, UnexpectedEnd};
+use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
 
 /// The number of octets in a 32-bit word, the unit of the length field.
-pub(crate) const OCTETS_PER_WORD: usize = 4;
+const OCTETS_PER_WORD: usize = 4;
 
 /// Additional information appended to the RTP header of a packet, in a format
 /// that a profile defines.
@@ -56,6 +56,19 @@ impl<'a> HeaderExtension<'a> {
         let length = words(self.data.0.len())
             .expect("the words of header extension data should fit the length field");
         length
+    }
+
+    /// Writes the header extension: the 16 bits a profile defines, the
+    /// length, and the data.
+    pub(crate) fn write(&self, writer: &mut Writer<'_>) -> Result<(), BufferTooSmall> {
+        writer.write_u16(self.extension_profile.get())?;
+        writer.write_u16(self.length())?;
+        writer.write_slice(self.data.as_bytes())
+    }
+
+    /// The number of octets that `write` writes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        OCTETS_PER_WORD.saturating_add(self.data.as_bytes().len())
     }
 }
 
