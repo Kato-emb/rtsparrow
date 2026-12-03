@@ -296,13 +296,12 @@ impl Padding<'static> {
     /// [`PaddingOctetCountZero`] if `octet_count` is zero.
     pub fn new(octet_count: u8) -> Result<Self, PaddingOctetCountZero> {
         let before_last = octet_count.checked_sub(1).ok_or(PaddingOctetCountZero)?;
-        // The octets before the last number fewer than MAX_OCTET_COUNT, as
-        // many as ZEROS holds at most, so the fallback is never taken.
-        Ok(Self(
-            ZEROS
-                .get(..usize::from(before_last))
-                .unwrap_or(ZEROS.as_slice()),
-        ))
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "ZEROS holds MAX_OCTET_COUNT - 1 octets, the most that a u8 less one counts"
+        )]
+        let zeros = &ZEROS[..usize::from(before_last)];
+        Ok(Self(zeros))
     }
 }
 
@@ -310,10 +309,14 @@ impl Padding<'_> {
     /// The number of padding octets, from 1 to 255, counting the last octet,
     /// which holds this number.
     pub fn octet_count(&self) -> u8 {
-        // A padding holds the octets before the last, whose number fits in a
-        // u8 with one to add, so the fallback is never taken.
-        u8::try_from(self.0.len())
-            .map_or(MAX_OCTET_COUNT, |before_last| before_last.saturating_add(1))
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "a padding holds at most MAX_OCTET_COUNT - 1 octets before the last"
+        )]
+        let octet_count = u8::try_from(self.0.len().saturating_add(1))
+            .expect("the octets of a padding should number at most MAX_OCTET_COUNT");
+        octet_count
     }
 }
 
