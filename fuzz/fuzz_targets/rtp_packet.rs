@@ -1,6 +1,6 @@
-//! Reads any octets as one RTP packet, and checks that a packet read agrees
-//! with the format of the RTP header (RFC 3550 §5.1) and of the header
-//! extension (RFC 3550 §5.3.1).
+//! Reads any octets as one RTP packet, checks that a packet read agrees with
+//! the format of the RTP header (RFC 3550 §5.1) and of the header extension
+//! (RFC 3550 §5.3.1), and that writing it gives back the octets read.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -51,4 +51,10 @@ fuzz_target!(|input: &[u8]| {
     if let Some(padding) = packet.padding {
         assert_eq!(input.last(), Some(&padding.octet_count()));
     }
+
+    let mut output = vec![0; input.len()];
+    assert_eq!(
+        (packet.encoded_len(), packet.encode(&mut output)),
+        (input.len(), Ok(input))
+    );
 });
