@@ -104,26 +104,21 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Writes `N` octets, or returns an error if fewer are left.
-    fn write_array<const N: usize>(&mut self, octets: [u8; N]) -> Result<(), BufferTooSmall> {
-        self.write_slice(&octets)
-    }
-
     /// Writes an octet, or returns an error if none is left.
     pub(crate) fn write_u8(&mut self, value: u8) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
+        self.write_slice(&value.to_be_bytes())
     }
 
     /// Writes a 16-bit integer field, or returns an error if fewer than two
     /// octets are left.
     pub(crate) fn write_u16(&mut self, value: u16) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
+        self.write_slice(&value.to_be_bytes())
     }
 
     /// Writes a 32-bit integer field, or returns an error if fewer than four
     /// octets are left.
     pub(crate) fn write_u32(&mut self, value: u32) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
+        self.write_slice(&value.to_be_bytes())
     }
 
     /// Writes `octets`, or returns an error if fewer are left.
