@@ -44,6 +44,8 @@ impl TryFrom<u8> for Appbits {
 
     /// The appbits `bits`, or an error if they do not fit four bits.
     fn try_from(bits: u8) -> Result<Self, Self::Error> {
+        // A number fits the appbits field only when every bit above the
+        // width of the field is zero.
         if bits >> APPBITS_WIDTH != 0 {
             return Err(AppbitsOutOfRange(bits));
         }

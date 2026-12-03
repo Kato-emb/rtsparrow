@@ -46,7 +46,9 @@ impl core::error::Error for LocalIdentifierZero {}
 ///
 /// extension element, RFC 8285 §4.1
 ///
-/// Any local identifier with any data makes a valid extension element.
+/// Any local identifier and data can be combined in this value.
+/// The selected header form determines which identifiers and lengths fit.
+#[doc(alias = "header extension element")]
 #[expect(
     clippy::exhaustive_structs,
     reason = "an extension element gains fields only with a revision of RFC 8285"
@@ -62,9 +64,10 @@ pub struct ExtensionElement<'a> {
 
 /// The data of an extension element: at most 255 octets.
 ///
-/// RFC 8285 §4.3
+/// extension data, RFC 8285 §4.3
 ///
 /// It borrows the octets, and two values are equal when their octets are.
+#[doc(alias = "element data")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtensionElementData<'a>(&'a [u8]);
 
@@ -80,6 +83,9 @@ impl<'a> TryFrom<&'a [u8]> for ExtensionElementData<'a> {
 
     /// The data `octets`, or an error if there are more than 255 of them.
     fn try_from(octets: &'a [u8]) -> Result<Self, Self::Error> {
+        // The length field of the two-byte header is a u8 whose every value,
+        // the largest included, is a valid length, so data fits it exactly
+        // while its length is at most u8::MAX.
         if octets.len() > usize::from(u8::MAX) {
             return Err(ExtensionElementDataLengthOutOfRange(octets.len()));
         }
@@ -139,8 +145,8 @@ mod tests {
         );
     }
 
-    /// RFC 8285 §4.3: "the length field signals data lengths between 0 and
-    /// 255 bytes", and "The value zero (0) indicates that there is no
+    /// RFC 8285 §4.1.2: "the length field signals data lengths between 0 and
+    /// 255 bytes"; §4.3: "The value zero (0) indicates that there is no
     /// subsequent data."
     #[test]
     fn data_is_0_to_255_octets() {
