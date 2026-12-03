@@ -85,8 +85,8 @@ pub struct RtpHeader {
 
 impl RtpHeader {
     /// Reads an RTP header, with the padding bit and the extension bit that
-    /// its first octet holds, in that order.
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, bool, bool), InvalidRtpHeader> {
+    /// its first octet holds.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, PaddingAndExtensionBits), Error> {
         let mut fixed = || {
             Ok((
                 reader.read_u8()?,
@@ -97,10 +97,10 @@ impl RtpHeader {
             ))
         };
         let (first_octet, second_octet, sequence_number, timestamp, ssrc) =
-            fixed().map_err(InvalidRtpHeader::Truncated)?;
+            fixed().map_err(Error::Truncated)?;
         let version = first_octet >> VERSION_SHIFT;
         if version != VERSION {
-            return Err(InvalidRtpHeader::UnsupportedVersion(version));
+            return Err(Error::UnsupportedVersion(version));
         }
 
         let csrc_count = first_octet & CSRC_COUNT_MASK;
@@ -110,15 +110,14 @@ impl RtpHeader {
             .iter_mut()
             .take(usize::from(csrc_count))
         {
-            *identifier =
-                SsrcIdentifier::from(reader.read_u32().map_err(InvalidRtpHeader::Truncated)?);
+            *identifier = SsrcIdentifier::from(reader.read_u32().map_err(Error::Truncated)?);
         }
         // The bits of CSRC_COUNT_MASK count no more than MAX_CSRC_COUNT, the
         // bound that len keeps.
         csrc_list.len = csrc_count;
 
         let payload_type = PayloadType::try_from(second_octet & PAYLOAD_TYPE_MASK)
-            .map_err(InvalidRtpHeader::ReservedPayloadType)?;
+            .map_err(Error::ReservedPayloadType)?;
 
         let header = Self {
             marker: second_octet & MARKER_BIT != 0,
@@ -128,11 +127,11 @@ impl RtpHeader {
             ssrc: SsrcIdentifier::from(ssrc),
             csrc_list,
         };
-        Ok((
-            header,
-            first_octet & PADDING_BIT != 0,
-            first_octet & EXTENSION_BIT != 0,
-        ))
+        let bits = PaddingAndExtensionBits {
+            padding_bit: first_octet & PADDING_BIT != 0,
+            extension_bit: first_octet & EXTENSION_BIT != 0,
+        };
+        Ok((header, bits))
     }
 
     /// Writes the RTP header, with the padding bit and the extension bit that
@@ -140,12 +139,11 @@ impl RtpHeader {
     pub(crate) fn write(
         &self,
         writer: &mut Writer<'_>,
-        padding_bit: bool,
-        extension_bit: bool,
+        bits: PaddingAndExtensionBits,
     ) -> Result<(), BufferTooSmall> {
         let first_octet = VERSION << VERSION_SHIFT
-            | if padding_bit { PADDING_BIT } else { 0 }
-            | if extension_bit { EXTENSION_BIT } else { 0 }
+            | if bits.padding_bit { PADDING_BIT } else { 0 }
+            | if bits.extension_bit { EXTENSION_BIT } else { 0 }
             // len never exceeds MAX_CSRC_COUNT, which the bits of CSRC_COUNT_MASK hold.
             | self.csrc_list.len;
         let second_octet = if self.marker { MARKER_BIT } else { 0 } | self.payload_type.get();
@@ -168,15 +166,43 @@ impl RtpHeader {
     }
 }
 
+/// The bits of the first octet of the RTP header that say which parts
+/// accompany the header: the padding bit and the extension bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PaddingAndExtensionBits {
+    pub(crate) padding_bit: bool,
+    pub(crate) extension_bit: bool,
+}
+
 /// Why octets are not an RTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum InvalidRtpHeader {
+pub(crate) enum Error {
     /// The octets end within the header.
     Truncated(UnexpectedEnd),
     /// The version is not [`VERSION`].
     UnsupportedVersion(u8),
     /// The payload type is one that `PayloadType` refuses.
     ReservedPayloadType(InvalidPayloadType),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated(_) => formatter.write_str("truncated RTP header"),
+            Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
+            Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
+        }
+    }
+}
+
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Truncated(error) => Some(error),
+            Self::ReservedPayloadType(error) => Some(error),
+            Self::UnsupportedVersion(_) => None,
+        }
+    }
 }
 
 /// The format of an RTP payload, as a value of 7 bits.
@@ -508,6 +534,35 @@ mod tests {
             CsrcList::try_from(ordered.as_slice()),
             CsrcList::try_from(reversed.as_slice())
         );
+    }
+
+    #[test]
+    fn each_reason_a_header_is_refused_names_what_is_wrong_and_a_reserved_payload_type_or_an_unexpected_end_is_its_source()
+     {
+        use core::error::Error as _;
+        let within_csrc_list = [0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let version_1 = [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let payload_type_72 = [0x80, 72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cases = [
+            (
+                within_csrc_list.as_slice(),
+                "truncated RTP header",
+                Some("unexpected end at octet 12, requested 4, available 2"),
+            ),
+            (version_1.as_slice(), "unsupported version 1", None),
+            (
+                payload_type_72.as_slice(),
+                "invalid payload type",
+                Some("reserved payload type 72"),
+            ),
+        ];
+        for (octets, text, source) in cases {
+            let error = RtpHeader::read(&mut Reader::new(octets)).unwrap_err();
+            assert_eq!(
+                (error.to_string(), error.source().map(ToString::to_string)),
+                (text.to_string(), source.map(ToString::to_string))
+            );
+        }
     }
 
     #[test]

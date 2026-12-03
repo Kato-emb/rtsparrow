@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
-use crate::header::InvalidRtpHeader;
+use crate::header::{self, PaddingAndExtensionBits};
 use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
 
 /// The most padding octets a packet has: as many as the last octet, which
@@ -53,9 +53,9 @@ impl<'a> RtpPacket<'a> {
     /// [`InvalidRtpPacket`] if `input` is not an RTP packet.
     pub fn decode(input: &'a [u8]) -> Result<Self, InvalidRtpPacket> {
         let mut reader = Reader::new(input);
-        let (header, padding_bit, extension_bit) = RtpHeader::read(&mut reader)?;
+        let (header, bits) = RtpHeader::read(&mut reader)?;
 
-        let header_extension = if extension_bit {
+        let header_extension = if bits.extension_bit {
             Some(
                 HeaderExtension::read(&mut reader)
                     .map_err(InvalidRtpPacket::TruncatedHeaderExtension)?,
@@ -65,7 +65,7 @@ impl<'a> RtpPacket<'a> {
         };
 
         let rest = reader.rest();
-        let (payload, padding) = if padding_bit {
+        let (payload, padding) = if bits.padding_bit {
             let (&octet_count, before_last) =
                 rest.split_last().ok_or(InvalidRtpPacket::MissingPadding)?;
             let (payload, padding) = usize::from(octet_count)
@@ -120,8 +120,13 @@ impl RtpPacket<'_> {
     /// [`RtpPacket::encoded_len`]. What `buffer` then holds is unspecified.
     pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
         let mut writer = Writer::new(buffer);
-        self.header
-            .write(&mut writer, self.padding_bit(), self.extension_bit())?;
+        self.header.write(
+            &mut writer,
+            PaddingAndExtensionBits {
+                padding_bit: self.padding_bit(),
+                extension_bit: self.extension_bit(),
+            },
+        )?;
         if let Some(extension) = self.header_extension {
             extension.write(&mut writer)?;
         }
@@ -309,12 +314,12 @@ impl core::error::Error for InvalidRtpPacket {
     }
 }
 
-impl From<InvalidRtpHeader> for InvalidRtpPacket {
-    fn from(error: InvalidRtpHeader) -> Self {
+impl From<header::Error> for InvalidRtpPacket {
+    fn from(error: header::Error) -> Self {
         match error {
-            InvalidRtpHeader::Truncated(end) => Self::TruncatedHeader(end),
-            InvalidRtpHeader::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
-            InvalidRtpHeader::ReservedPayloadType(error) => Self::ReservedPayloadType(error),
+            header::Error::Truncated(end) => Self::TruncatedHeader(end),
+            header::Error::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
+            header::Error::ReservedPayloadType(error) => Self::ReservedPayloadType(error),
         }
     }
 }
