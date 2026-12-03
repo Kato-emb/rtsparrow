@@ -49,8 +49,8 @@ const ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER: u8 = 15;
 #[derive(Clone)]
 pub struct ExtensionElements<'a> {
     header_form: HeaderForm,
+    data: &'a [u8],
     remaining: &'a [u8],
-    position: usize,
 }
 
 impl ExtensionElements<'_> {
@@ -59,20 +59,25 @@ impl ExtensionElements<'_> {
         self.header_form
     }
 
+    /// The number of octets of the header extension data before what is left.
+    fn current_position(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "what is left is always the end of the header extension data, or empty, \
+                      so it is never longer than the data"
+        )]
+        let position = self
+            .data
+            .len()
+            .checked_sub(self.remaining.len())
+            .expect("what is left should be no longer than the header extension data");
+        position
+    }
+
     /// Takes the next octet of what is left, or `None` if nothing is left.
     fn split_octet(&mut self) -> Option<u8> {
         let (&octet, rest) = self.remaining.split_first()?;
-        #[expect(
-            clippy::expect_used,
-            reason = "the octet comes from what is left of the header extension data, \
-                      so the position stays within the length of a slice"
-        )]
-        let position = self
-            .position
-            .checked_add(1)
-            .expect("the position should not pass the length of the header extension data");
         self.remaining = rest;
-        self.position = position;
         Some(octet)
     }
 }
@@ -85,8 +90,8 @@ impl<'a> TryFrom<HeaderExtension<'a>> for ExtensionElements<'a> {
     fn try_from(header_extension: HeaderExtension<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             header_form: HeaderForm::try_from(header_extension.extension_profile)?,
+            data: header_extension.data.as_bytes(),
             remaining: header_extension.data.as_bytes(),
-            position: 0,
         })
     }
 }
@@ -134,7 +139,7 @@ impl<'a> Iterator for ExtensionElements<'a> {
                     };
                     let Some(length) = self.split_octet() else {
                         return Some(Err(TruncatedExtensionElement {
-                            position: self.position,
+                            position: self.current_position(),
                             requested: size_of::<u8>(),
                             available: self.remaining.len(),
                         }));
@@ -144,23 +149,15 @@ impl<'a> Iterator for ExtensionElements<'a> {
             };
             let Some((data, rest)) = ExtensionElementData::split_from(self.remaining, length)
             else {
-                return Some(Err(TruncatedExtensionElement {
-                    position: self.position,
+                let error = TruncatedExtensionElement {
+                    position: self.current_position(),
                     requested: usize::from(length),
-                    available: core::mem::take(&mut self.remaining).len(),
-                }));
+                    available: self.remaining.len(),
+                };
+                self.remaining = &[];
+                return Some(Err(error));
             };
-            #[expect(
-                clippy::expect_used,
-                reason = "the data comes from what is left of the header extension data, \
-                          so the position stays within the length of a slice"
-            )]
-            let position = self
-                .position
-                .checked_add(data.as_bytes().len())
-                .expect("the position should not pass the length of the header extension data");
             self.remaining = rest;
-            self.position = position;
             return Some(Ok(ExtensionElement {
                 local_identifier,
                 data,
@@ -176,7 +173,7 @@ impl fmt::Debug for ExtensionElements<'_> {
         formatter
             .debug_struct("ExtensionElements")
             .field("header_form", &self.header_form)
-            .field("position", &self.position)
+            .field("position", &self.current_position())
             .field("remaining", &self.remaining.len())
             .finish()
     }
