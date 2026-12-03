@@ -77,13 +77,12 @@ impl<'a> ExtensionElementData<'a> {
         self.0
     }
 
-    /// Splits `octets` into the data of `length` octets and what follows it,
-    /// or `None` if there are fewer octets.
-    pub(crate) fn split_from(octets: &'a [u8], length: u8) -> Option<(Self, &'a [u8])> {
-        let (data, rest) = octets.split_at_checked(usize::from(length))?;
+    /// The data of the first `length` octets of `octets`, or `None` if there
+    /// are fewer octets.
+    pub(crate) fn from_prefix(octets: &'a [u8], length: u8) -> Option<Self> {
         // Every u8 length is at most the largest length that the data holds,
         // so it is built without the check of its TryFrom.
-        Some((Self(data), rest))
+        octets.get(..usize::from(length)).map(Self)
     }
 }
 

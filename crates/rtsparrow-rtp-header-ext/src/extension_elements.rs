@@ -156,7 +156,7 @@ impl<'a> Iterator for ExtensionElements<'a> {
                     (local_identifier, length)
                 }
             };
-            let Some((data, _)) = ExtensionElementData::split_from(self.remaining(), length) else {
+            let Some(data) = ExtensionElementData::from_prefix(self.remaining(), length) else {
                 let error = TruncatedExtensionElement {
                     position: self.position,
                     requested: usize::from(length),
