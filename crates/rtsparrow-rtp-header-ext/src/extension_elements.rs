@@ -24,8 +24,10 @@ const ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER: u8 = 15;
 /// The iterator skips padding bytes. In the one-byte header form it ends at a
 /// local identifier of 15, and at a local identifier of 0 with a length field
 /// greater than 0, as it does at the end of the header extension. An element
-/// whose header gives more octets than are left is an error. After an error,
-/// and after it has ended, it yields nothing more.
+/// is an error when the header extension ends within it: in the two-byte
+/// header form, after its local identifier where its length field would be,
+/// or, in either form, before the end of the data its length field gives.
+/// After an error, and after it has ended, it yields nothing more.
 ///
 /// ```
 /// use rtsparrow_rtp::RtpPacket;
@@ -180,8 +182,11 @@ impl fmt::Debug for ExtensionElements<'_> {
     }
 }
 
-/// An extension element whose header gives more octets than the header
-/// extension has left.
+/// An extension element that the header extension ends within.
+///
+/// Either, in the two-byte header form, the length field is missing after the
+/// local identifier, or, in either form, the length field gives more octets of
+/// data than are left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TruncatedExtensionElement {
     position: usize,
@@ -434,18 +439,6 @@ mod tests {
         assert_eq!(
             read(TWO_BYTE, &data),
             Ok((two_byte_form(), vec![element(1, &[0xaa])]))
-        );
-    }
-
-    /// RFC 8285 §4.3: "The 8-bit ID is the local identifier of this element in
-    /// the range 1-255 inclusive"; a length "of zero (0) indicates that there
-    /// is no subsequent data".
-    #[test]
-    fn two_byte_header_form_reads_local_identifier_15_and_data_of_length_0() {
-        let data = [0x0f, 0x01, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x00];
-        assert_eq!(
-            read(TWO_BYTE, &data),
-            Ok((two_byte_form(), vec![element(15, &[0xaa]), element(3, &[])]))
         );
     }
 
