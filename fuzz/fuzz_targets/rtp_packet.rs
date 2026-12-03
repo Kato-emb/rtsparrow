@@ -1,8 +1,8 @@
 //! Reads any octets as one RTP packet, checks that a packet read agrees with
 //! the format of the RTP header (RFC 3550 §5.1) and of the header extension
 //! (RFC 3550 §5.3.1), and that writing it gives back the octets read. Checks
-//! that octets that end within a field, and a buffer too small for the packet,
-//! are reported at a field that ends past them.
+//! that octets that end within a field are reported at a field that ends past
+//! them, and that writing into a buffer too small for the packet fails.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -15,12 +15,12 @@ fuzz_target!(|input: &[u8]| {
             InvalidRtpPacket::TruncatedHeader(end)
             | InvalidRtpPacket::TruncatedHeaderExtension(end),
         ) => {
-            assert_ends_within_field(
-                "input",
-                input.len(),
-                end.position(),
-                end.requested(),
-                end.available(),
+            assert_eq!(
+                (
+                    end.position() + end.available(),
+                    end.available() < end.requested()
+                ),
+                (input.len(), true)
             );
             return;
         }
@@ -69,41 +69,17 @@ fuzz_target!(|input: &[u8]| {
     }
 
     let mut output = vec![0; input.len()];
+    let result = packet.encode(&mut output);
     assert_eq!(
-        (packet.encoded_len(), packet.encode(&mut output)),
-        (input.len(), Ok(input))
+        (packet.encoded_len(), result, output.as_slice()),
+        (input.len(), Ok(()), input)
     );
 
     let short_length = input.len() * usize::from(last_octet) / 256;
     let mut short = vec![0; short_length];
-    let Err(too_small) = packet.encode(&mut short) else {
-        panic!(
-            "a packet of {} octets written into {short_length}",
-            input.len()
-        );
-    };
-    assert_ends_within_field(
-        "buffer",
-        short_length,
-        too_small.position(),
-        too_small.requested(),
-        too_small.available(),
+    assert!(
+        packet.encode(&mut short).is_err(),
+        "a packet of {} octets written into {short_length}",
+        input.len()
     );
 });
-
-/// Checks that octets, or a buffer, of `length` that `label` names end within
-/// the field after the first `position`, of `requested` octets, with
-/// `available` of them present.
-fn assert_ends_within_field(
-    label: &str,
-    length: usize,
-    position: usize,
-    requested: usize,
-    available: usize,
-) {
-    assert_eq!(
-        (position + available, available < requested),
-        (length, true),
-        "{label}"
-    );
-}

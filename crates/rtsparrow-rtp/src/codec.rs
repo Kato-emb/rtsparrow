@@ -3,8 +3,7 @@
 
 use core::fmt;
 
-/// The octets of a packet that are yet to be read, and the number already
-/// read.
+/// The octets of a packet, and how many of them were read.
 pub(crate) struct Reader<'a> {
     octets: &'a [u8],
     position: usize,
@@ -21,16 +20,17 @@ impl<'a> Reader<'a> {
 
     /// The next `N` octets, or an error if fewer are left.
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], UnexpectedEnd> {
-        let (array, rest) = self.octets.split_first_chunk::<N>().ok_or(UnexpectedEnd {
-            position: self.position,
-            requested: N,
-            available: self.octets.len(),
-        })?;
-        self.octets = rest;
-        // The position counts octets of one slice, which never exceed
-        // isize::MAX, so the sum never saturates.
-        self.position = self.position.saturating_add(N);
-        Ok(*array)
+        let end = self
+            .position
+            .checked_add(N)
+            .ok_or_else(|| self.unexpected_end(N))?;
+        let array = *self
+            .octets
+            .get(self.position..end)
+            .and_then(<[u8]>::first_chunk::<N>)
+            .ok_or_else(|| self.unexpected_end(N))?;
+        self.position = end;
+        Ok(array)
     }
 
     /// The next octet, or an error if none is left.
@@ -52,26 +52,44 @@ impl<'a> Reader<'a> {
 
     /// The next `count` octets, or an error if fewer are left.
     pub(crate) fn read_slice(&mut self, count: usize) -> Result<&'a [u8], UnexpectedEnd> {
-        let (slice, rest) = self.octets.split_at_checked(count).ok_or(UnexpectedEnd {
-            position: self.position,
-            requested: count,
-            available: self.octets.len(),
-        })?;
-        self.octets = rest;
-        // The position counts octets of one slice, which never exceed
-        // isize::MAX, so the sum never saturates.
-        self.position = self.position.saturating_add(count);
+        let end = self
+            .position
+            .checked_add(count)
+            .ok_or_else(|| self.unexpected_end(count))?;
+        let slice = self
+            .octets
+            .get(self.position..end)
+            .ok_or_else(|| self.unexpected_end(count))?;
+        self.position = end;
         Ok(slice)
     }
 
-    /// The octets that are left.
+    /// The octets not yet read.
     pub(crate) fn rest(self) -> &'a [u8] {
-        self.octets
+        self.unread()
+    }
+
+    /// The octets after the position.
+    fn unread(&self) -> &'a [u8] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the position only moves to the end of octets that were read, so it never passes the end"
+        )]
+        &self.octets[self.position..]
+    }
+
+    /// The end of the octets, reached before a field of `requested` octets at
+    /// the position.
+    fn unexpected_end(&self, requested: usize) -> UnexpectedEnd {
+        UnexpectedEnd {
+            position: self.position,
+            requested,
+            available: self.unread().len(),
+        }
     }
 }
 
-/// The part of a buffer that is yet to be written, and the number of octets
-/// already written.
+/// A buffer, and how many of its octets were written.
 pub(crate) struct Writer<'a> {
     buffer: &'a mut [u8],
     position: usize,
@@ -88,21 +106,7 @@ impl<'a> Writer<'a> {
 
     /// Writes `N` octets, or returns an error if fewer are left.
     fn write_array<const N: usize>(&mut self, octets: [u8; N]) -> Result<(), BufferTooSmall> {
-        // Taking the rest empties the buffer, so the error is built before.
-        let too_small = BufferTooSmall {
-            position: self.position,
-            requested: N,
-            available: self.buffer.len(),
-        };
-        let (array, rest) = core::mem::take(&mut self.buffer)
-            .split_first_chunk_mut::<N>()
-            .ok_or(too_small)?;
-        *array = octets;
-        self.buffer = rest;
-        // The position counts octets of one slice, which never exceed
-        // isize::MAX, so the sum never saturates.
-        self.position = self.position.saturating_add(N);
-        Ok(())
+        self.write_slice(&octets)
     }
 
     /// Writes an octet, or returns an error if none is left.
@@ -124,20 +128,15 @@ impl<'a> Writer<'a> {
 
     /// Writes `octets`, or returns an error if fewer are left.
     pub(crate) fn write_slice(&mut self, octets: &[u8]) -> Result<(), BufferTooSmall> {
-        // Taking the rest empties the buffer, so the error is built before.
-        let too_small = BufferTooSmall {
-            position: self.position,
-            requested: octets.len(),
-            available: self.buffer.len(),
-        };
-        let (slice, rest) = core::mem::take(&mut self.buffer)
-            .split_at_mut_checked(octets.len())
-            .ok_or(too_small)?;
-        slice.copy_from_slice(octets);
-        self.buffer = rest;
-        // The position counts octets of one slice, which never exceed
-        // isize::MAX, so the sum never saturates.
-        self.position = self.position.saturating_add(octets.len());
+        let end = self
+            .position
+            .checked_add(octets.len())
+            .ok_or(BufferTooSmall)?;
+        self.buffer
+            .get_mut(self.position..end)
+            .ok_or(BufferTooSmall)?
+            .copy_from_slice(octets);
+        self.position = end;
         Ok(())
     }
 }
@@ -170,84 +169,28 @@ impl UnexpectedEnd {
 
 impl fmt::Display for UnexpectedEnd {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_end(
+        write!(
             formatter,
-            "unexpected end",
-            self.position,
-            self.requested,
-            self.available,
+            "unexpected end at octet {}, requested {}, available {}",
+            self.position, self.requested, self.available
         )
     }
 }
 
 impl core::error::Error for UnexpectedEnd {}
 
-/// A buffer that ended before a field that was to be written into it.
+/// A buffer too small for what was to be written into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BufferTooSmall {
-    position: usize,
-    requested: usize,
-    available: usize,
-}
-
-impl BufferTooSmall {
-    /// A buffer of `buffer_length` octets that ended before the
-    /// `encoded_length` octets that were to be written into it: none are left
-    /// at its end for the octets past it.
-    pub(crate) fn shorter_than(buffer_length: usize, encoded_length: usize) -> Self {
-        Self {
-            position: buffer_length,
-            requested: encoded_length.saturating_sub(buffer_length),
-            available: 0,
-        }
-    }
-
-    /// The number of octets before the field, from the first octet of the
-    /// buffer.
-    pub fn position(&self) -> usize {
-        self.position
-    }
-
-    /// The number of octets that the field takes.
-    pub fn requested(&self) -> usize {
-        self.requested
-    }
-
-    /// The number of octets that were left in the buffer for the field, fewer
-    /// than [`BufferTooSmall::requested`].
-    pub fn available(&self) -> usize {
-        self.available
-    }
-}
+#[non_exhaustive]
+pub struct BufferTooSmall;
 
 impl fmt::Display for BufferTooSmall {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_end(
-            formatter,
-            "buffer too small",
-            self.position,
-            self.requested,
-            self.available,
-        )
+        formatter.write_str("buffer too small")
     }
 }
 
 impl core::error::Error for BufferTooSmall {}
-
-/// Writes `what` ran out of octets, then the octet the field starts at, the
-/// octets it takes and those that were left.
-fn write_end(
-    formatter: &mut fmt::Formatter<'_>,
-    what: &str,
-    position: usize,
-    requested: usize,
-    available: usize,
-) -> fmt::Result {
-    write!(
-        formatter,
-        "{what} at octet {position}, requested {requested}, available {available}"
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -270,27 +213,44 @@ mod tests {
     }
 
     #[test]
-    fn a_buffer_too_small_names_the_octets_requested_where_and_those_available() {
-        let error = BufferTooSmall {
-            position: 8,
-            requested: 4,
-            available: 0,
-        };
+    fn a_buffer_too_small_says_so() {
+        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
+    }
+
+    #[test]
+    fn the_rest_is_the_octets_after_those_read_and_empty_once_all_are_read() {
+        let octets = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut reader = Reader::new(&octets);
+        let fields = (reader.read_u8(), reader.read_u16(), reader.read_slice(1));
         assert_eq!(
-            error.to_string(),
-            "buffer too small at octet 8, requested 4, available 0"
+            (fields, reader.rest()),
+            (
+                (Ok(1), Ok(0x0203), Ok([4].as_slice())),
+                [5, 6, 7, 8].as_slice()
+            )
+        );
+
+        let mut reader = Reader::new(&octets);
+        let fields = (reader.read_u32(), reader.read_u32());
+        assert_eq!(
+            (fields, reader.rest()),
+            ((Ok(0x0102_0304), Ok(0x0506_0708)), [].as_slice())
         );
     }
 
     #[test]
-    fn a_buffer_shorter_than_the_encoded_length_has_nothing_left_for_the_octets_past_its_end() {
+    fn a_writer_writes_the_fields_in_order_from_the_first_octet_and_leaves_the_octets_after_them() {
+        let mut buffer = [0xee; 12];
+        let mut writer = Writer::new(&mut buffer);
+        let results = [
+            writer.write_u8(1),
+            writer.write_u16(0x0203),
+            writer.write_u32(0x0405_0607),
+            writer.write_slice(&[8, 9]),
+        ];
         assert_eq!(
-            BufferTooSmall::shorter_than(30, 38),
-            BufferTooSmall {
-                position: 30,
-                requested: 8,
-                available: 0,
-            }
+            (results, buffer),
+            ([Ok(()); 4], [1, 2, 3, 4, 5, 6, 7, 8, 9, 0xee, 0xee, 0xee])
         );
     }
 }

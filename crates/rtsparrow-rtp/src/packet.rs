@@ -174,8 +174,8 @@ impl RtpPacket<'_> {
             )
     }
 
-    /// Writes the packet at the start of `buffer`, and returns the octets
-    /// written.
+    /// Writes the packet into the first [`RtpPacket::encoded_len`] octets of
+    /// `buffer`, and leaves the octets after them as they were.
     ///
     /// The padding is written with the octets it holds: zeros before the last
     /// for a padding that [`Padding::new`] builds, and the octets as found for
@@ -185,12 +185,8 @@ impl RtpPacket<'_> {
     /// # Errors
     ///
     /// [`BufferTooSmall`] if `buffer` is shorter than
-    /// [`RtpPacket::encoded_len`], for the first field that does not fit.
-    /// What `buffer` then holds is unspecified.
-    pub fn encode<'buffer>(
-        &self,
-        buffer: &'buffer mut [u8],
-    ) -> Result<&'buffer [u8], BufferTooSmall> {
+    /// [`RtpPacket::encoded_len`]. What `buffer` then holds is unspecified.
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
         let header = &self.header;
         // The CSRC list holds at most MAX_CSRC_COUNT identifiers, which the 4
         // bits of the CSRC count hold, so the fallback is never taken.
@@ -205,35 +201,26 @@ impl RtpPacket<'_> {
             | csrc_count;
         let second_octet = if header.marker { MARKER_BIT } else { 0 } | header.payload_type.get();
 
-        let mut writer = Writer::new(&mut *buffer);
-        let mut write = || {
-            writer.write_u8(first_octet)?;
-            writer.write_u8(second_octet)?;
-            writer.write_u16(header.sequence_number.get())?;
-            writer.write_u32(header.timestamp.get())?;
-            writer.write_u32(header.ssrc.get())?;
-            for identifier in &header.csrc_list {
-                writer.write_u32(identifier.get())?;
-            }
-            if let Some(extension) = self.header_extension {
-                writer.write_u16(extension.extension_profile.get())?;
-                writer.write_u16(extension.length())?;
-                writer.write_slice(extension.data.as_bytes())?;
-            }
-            writer.write_slice(self.payload.0)?;
-            if let Some(padding) = self.padding {
-                writer.write_slice(padding.0)?;
-                writer.write_u8(padding.octet_count())?;
-            }
-            Ok(())
-        };
-        write()?;
-        let needed = self.encoded_len();
-        // Every write above succeeded, so buffer holds at least the
-        // encoded_len() octets written and the fallback is never taken.
-        buffer
-            .get(..needed)
-            .ok_or_else(|| BufferTooSmall::shorter_than(buffer.len(), needed))
+        let mut writer = Writer::new(buffer);
+        writer.write_u8(first_octet)?;
+        writer.write_u8(second_octet)?;
+        writer.write_u16(header.sequence_number.get())?;
+        writer.write_u32(header.timestamp.get())?;
+        writer.write_u32(header.ssrc.get())?;
+        for identifier in &header.csrc_list {
+            writer.write_u32(identifier.get())?;
+        }
+        if let Some(extension) = self.header_extension {
+            writer.write_u16(extension.extension_profile.get())?;
+            writer.write_u16(extension.length())?;
+            writer.write_slice(extension.data.as_bytes())?;
+        }
+        writer.write_slice(self.payload.0)?;
+        if let Some(padding) = self.padding {
+            writer.write_slice(padding.0)?;
+            writer.write_u8(padding.octet_count())?;
+        }
+        Ok(())
     }
 
     /// Whether the packet has padding octets at the end: whether
@@ -606,13 +593,15 @@ mod tests {
     /// writes exactly `input` into a buffer of that length.
     fn assert_reads_and_writes(label: &str, input: &[u8], expected: RtpPacket<'_>) {
         let mut output = vec![0xee; input.len()];
+        let result = expected.encode(&mut output);
         assert_eq!(
             (
                 RtpPacket::decode(input),
                 expected.encoded_len(),
-                expected.encode(&mut output)
+                result,
+                output.as_slice()
             ),
-            (Ok(expected), input.len(), Ok(input)),
+            (Ok(expected), input.len(), Ok(()), input),
             "{label}"
         );
     }
@@ -1175,13 +1164,9 @@ mod tests {
     }
 
     /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header
-    /// extension, a payload and padding. Its fields, as the octets before
-    /// each and the octets it takes (RFC 3550 §5.1, §5.3.1): the first twelve
-    /// octets; 2 CSRC identifiers; the first 16 bits, the length field and
-    /// the 1 word of data of the header extension; the payload of 8 octets;
-    /// the padding octet before the last, and the last.
+    /// extension, a payload and padding.
     #[test]
-    fn a_buffer_shorter_than_the_packet_is_too_small_at_the_field_it_ends_within_and_a_longer_one_gets_the_packet_at_its_start()
+    fn a_buffer_shorter_than_the_packet_is_too_small_and_a_longer_one_gets_the_packet_at_its_start_and_the_rest_as_it_was()
      {
         let packet = rtpdec_packet(
             6,
@@ -1190,38 +1175,22 @@ mod tests {
             RTPDEC_PAYLOADS.chunks(8).nth(5).unwrap(),
             Some(2),
         );
-        let fields = [
-            FIRST_TWELVE_OCTETS.as_slice(),
-            &[
-                (12, 4),
-                (16, 4),
-                (20, 2),
-                (22, 2),
-                (24, 4),
-                (28, 8),
-                (36, 1),
-                (37, 1),
-            ],
-        ]
-        .concat();
         let length = RTPDEC_0005.len();
         for buffer_length in 0..length {
             let mut buffer = vec![0xee; buffer_length];
             assert_eq!(
-                packet.encode(&mut buffer).map_err(|too_small| (
-                    too_small.position(),
-                    too_small.requested(),
-                    too_small.available()
-                )),
-                Err(field_at(&fields, buffer_length)),
+                packet.encode(&mut buffer),
+                Err(BufferTooSmall),
                 "{buffer_length}"
             );
         }
         for buffer_length in [length, length.checked_add(1).unwrap(), 1500] {
             let mut buffer = vec![0xee; buffer_length];
+            let result = packet.encode(&mut buffer);
+            let after = vec![0xee; buffer_length.checked_sub(length).unwrap()];
             assert_eq!(
-                (packet.encoded_len(), packet.encode(&mut buffer)),
-                (length, Ok(RTPDEC_0005)),
+                (packet.encoded_len(), result, buffer),
+                (length, Ok(()), [RTPDEC_0005, &after].concat()),
                 "{buffer_length}"
             );
         }
