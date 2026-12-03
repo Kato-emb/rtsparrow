@@ -48,9 +48,14 @@ impl<'a> HeaderExtension<'a> {
 
     /// The value of the length field: the number of 32-bit words in the data.
     pub fn length(&self) -> u16 {
-        // HeaderExtensionData holds only octets whose words the length field
-        // can count, so the fallback is never taken.
-        words(self.data.0.len()).unwrap_or(u16::MAX)
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "HeaderExtensionData holds only octets whose words the length field counts"
+        )]
+        let length = words(self.data.0.len())
+            .expect("the words of header extension data should fit the length field");
+        length
     }
 }
 

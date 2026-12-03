@@ -222,7 +222,11 @@ impl CsrcList {
 
     /// The identifiers, in the order of the list.
     pub fn as_slice(&self) -> &[SsrcIdentifier] {
-        self.identifiers.get(..self.len()).unwrap_or_default()
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "len never exceeds MAX_CSRC_COUNT, the length of identifiers"
+        )]
+        &self.identifiers[..self.len]
     }
 
     /// An iterator over the identifiers, in the order of the list.
