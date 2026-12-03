@@ -90,20 +90,29 @@ impl<'a> RtpPacket<'a> {
 impl RtpPacket<'_> {
     /// The number of octets that [`RtpPacket::encode`] writes.
     pub fn encoded_len(&self) -> usize {
-        // The payload is one slice, of at most isize::MAX octets, and the
-        // other parts are bounded by their fields far below that, so the sum
-        // never saturates.
-        self.header
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "the payload is one slice of at most isize::MAX octets, the other parts are \
+                      counted by fields of at most 16 bits, and usize has at least 32 bits, so the \
+                      sum fits a usize"
+        )]
+        let encoded_len = self
+            .header
             .encoded_len()
-            .saturating_add(
+            .checked_add(
                 self.header_extension
                     .map_or(0, |extension| extension.encoded_len()),
             )
-            .saturating_add(self.payload.0.len())
-            .saturating_add(
-                self.padding
-                    .map_or(0, |padding| usize::from(padding.octet_count())),
-            )
+            .and_then(|sum| sum.checked_add(self.payload.0.len()))
+            .and_then(|sum| {
+                sum.checked_add(
+                    self.padding
+                        .map_or(0, |padding| usize::from(padding.octet_count())),
+                )
+            })
+            .expect("the octets of an RTP packet should fit a usize");
+        encoded_len
     }
 
     /// Writes the packet into the first [`RtpPacket::encoded_len`] octets of
@@ -229,7 +238,11 @@ impl Padding<'_> {
             clippy::missing_panics_doc,
             reason = "a padding holds at most MAX_OCTET_COUNT - 1 octets before the last"
         )]
-        let octet_count = u8::try_from(self.0.len().saturating_add(1))
+        let octet_count = self
+            .0
+            .len()
+            .checked_add(1)
+            .and_then(|count| u8::try_from(count).ok())
             .expect("the octets of a padding should number at most MAX_OCTET_COUNT");
         octet_count
     }

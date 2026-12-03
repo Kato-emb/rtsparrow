@@ -161,8 +161,15 @@ impl RtpHeader {
 
     /// The number of octets that `write` writes.
     pub(crate) fn encoded_len(&self) -> usize {
-        OCTETS_IN_EVERY_PACKET
-            .saturating_add(self.csrc_list.len().saturating_mul(OCTETS_PER_IDENTIFIER))
+        #[expect(
+            clippy::expect_used,
+            reason = "the identifiers that a u8 counts take far fewer octets than a usize counts, \
+                      so the octets in every packet more still fit a usize"
+        )]
+        let encoded_len = OCTETS_IN_EVERY_PACKET
+            .checked_add(usize::from(self.csrc_list.len) * OCTETS_PER_IDENTIFIER)
+            .expect("the octets of an RTP header should fit a usize");
+        encoded_len
     }
 }
 
