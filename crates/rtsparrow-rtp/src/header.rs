@@ -1,6 +1,9 @@
 use core::fmt;
 use core::ops::RangeInclusive;
 
+use crate::VERSION;
+use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
+
 /// The payload types that RFC 3550 §12 reserves: the octet of the marker and
 /// the payload type must avoid the values 200 and 201, which under the standard
 /// definition of one marker bit are payload types 72 and 73.
@@ -8,7 +11,34 @@ const RESERVED_PAYLOAD_TYPES: RangeInclusive<u8> = 72..=73;
 
 /// The most identifiers a CSRC list holds: "0 to 15 items", as many as the 4
 /// bits of the CSRC count can give.
-pub(crate) const MAX_CSRC_COUNT: usize = 15;
+const MAX_CSRC_COUNT: usize = 15;
+
+/// The number of octets that are present in every RTP packet, at its start.
+const OCTETS_IN_EVERY_PACKET: usize = 12;
+
+/// The position of the version in the first octet of an RTP packet: its two
+/// most significant bits, shifted down by this many bits.
+const VERSION_SHIFT: u32 = 6;
+
+/// The padding bit in the first octet of an RTP packet.
+const PADDING_BIT: u8 = 0x20;
+
+/// The extension bit in the first octet of an RTP packet.
+const EXTENSION_BIT: u8 = 0x10;
+
+/// The CSRC count in the first octet of an RTP packet: its four least
+/// significant bits.
+const CSRC_COUNT_MASK: u8 = 0x0f;
+
+/// The marker in the second octet of an RTP packet: its most significant bit.
+const MARKER_BIT: u8 = 0x80;
+
+/// The payload type in the second octet of an RTP packet: its seven least
+/// significant bits.
+const PAYLOAD_TYPE_MASK: u8 = 0x7f;
+
+/// The number of octets of one identifier in the CSRC list: "32 bits each".
+const OCTETS_PER_IDENTIFIER: usize = 4;
 
 /// The header at the start of every RTP packet, up to the list of the sources
 /// that contributed to its payload.
@@ -51,6 +81,99 @@ pub struct RtpHeader {
     pub ssrc: SsrcIdentifier,
     /// The contributing sources of the payload.
     pub csrc_list: CsrcList,
+}
+
+impl RtpHeader {
+    /// Reads an RTP header, with the padding bit and the extension bit that
+    /// its first octet holds, in that order.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, bool, bool), InvalidRtpHeader> {
+        let mut fixed = || {
+            Ok((
+                reader.read_u8()?,
+                reader.read_u8()?,
+                reader.read_u16()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+            ))
+        };
+        let (first_octet, second_octet, sequence_number, timestamp, ssrc) =
+            fixed().map_err(InvalidRtpHeader::Truncated)?;
+        let version = first_octet >> VERSION_SHIFT;
+        if version != VERSION {
+            return Err(InvalidRtpHeader::UnsupportedVersion(version));
+        }
+
+        let csrc_count = first_octet & CSRC_COUNT_MASK;
+        let mut csrc_list = CsrcList::new();
+        for identifier in csrc_list
+            .identifiers
+            .iter_mut()
+            .take(usize::from(csrc_count))
+        {
+            *identifier =
+                SsrcIdentifier::from(reader.read_u32().map_err(InvalidRtpHeader::Truncated)?);
+        }
+        csrc_list.len = csrc_count;
+
+        let payload_type = PayloadType::try_from(second_octet & PAYLOAD_TYPE_MASK)
+            .map_err(InvalidRtpHeader::ReservedPayloadType)?;
+
+        let header = Self {
+            marker: second_octet & MARKER_BIT != 0,
+            payload_type,
+            sequence_number: SequenceNumber::from(sequence_number),
+            timestamp: RtpTimestamp::from(timestamp),
+            ssrc: SsrcIdentifier::from(ssrc),
+            csrc_list,
+        };
+        Ok((
+            header,
+            first_octet & PADDING_BIT != 0,
+            first_octet & EXTENSION_BIT != 0,
+        ))
+    }
+
+    /// Writes the RTP header, with the padding bit and the extension bit that
+    /// the packet gives.
+    pub(crate) fn write(
+        &self,
+        writer: &mut Writer<'_>,
+        padding_bit: bool,
+        extension_bit: bool,
+    ) -> Result<(), BufferTooSmall> {
+        let first_octet = VERSION << VERSION_SHIFT
+            | if padding_bit { PADDING_BIT } else { 0 }
+            | if extension_bit { EXTENSION_BIT } else { 0 }
+            | self.csrc_list.len;
+        let second_octet = if self.marker { MARKER_BIT } else { 0 } | self.payload_type.get();
+
+        writer.write_u8(first_octet)?;
+        writer.write_u8(second_octet)?;
+        writer.write_u16(self.sequence_number.get())?;
+        writer.write_u32(self.timestamp.get())?;
+        writer.write_u32(self.ssrc.get())?;
+        for identifier in &self.csrc_list {
+            writer.write_u32(identifier.get())?;
+        }
+        Ok(())
+    }
+
+    /// The number of octets that `write` writes.
+    pub(crate) fn encoded_len(&self) -> usize {
+        OCTETS_IN_EVERY_PACKET
+            .saturating_add(self.csrc_list.len().saturating_mul(OCTETS_PER_IDENTIFIER))
+    }
+}
+
+/// Why octets are not an RTP header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InvalidRtpHeader {
+    /// The octets end within the header.
+    Truncated(UnexpectedEnd),
+    /// The version is not [`VERSION`].
+    UnsupportedVersion(u8),
+    /// The payload type is one that `PayloadType` refuses.
+    ReservedPayloadType(InvalidPayloadType),
 }
 
 /// The format of an RTP payload, as a value of 7 bits.
@@ -194,7 +317,7 @@ pub struct CsrcList {
     // Why not a hand-written `PartialEq` and `Hash` over `as_slice`: the
     // elements after `len` stay zero, so the derived ones compare the list.
     identifiers: [SsrcIdentifier; MAX_CSRC_COUNT],
-    len: usize,
+    len: u8,
 }
 
 impl CsrcList {
@@ -212,7 +335,7 @@ impl CsrcList {
     #[doc(alias = "CC")]
     #[doc(alias = "CSRC count")]
     pub fn len(&self) -> usize {
-        self.len
+        usize::from(self.len)
     }
 
     /// Whether the list holds no identifier.
@@ -226,7 +349,7 @@ impl CsrcList {
             clippy::indexing_slicing,
             reason = "len never exceeds MAX_CSRC_COUNT, the length of identifiers"
         )]
-        &self.identifiers[..self.len]
+        &self.identifiers[..usize::from(self.len)]
     }
 
     /// An iterator over the identifiers, in the order of the list.
@@ -256,12 +379,14 @@ impl TryFrom<&[SsrcIdentifier]> for CsrcList {
     /// The list of `identifiers`, in their order, or an error if there are more
     /// than 15.
     fn try_from(identifiers: &[SsrcIdentifier]) -> Result<Self, Self::Error> {
+        let out_of_range = CsrcCountOutOfRange(identifiers.len());
+        let len = u8::try_from(identifiers.len()).map_err(|_| out_of_range)?;
         let mut list = Self::new();
         list.identifiers
-            .get_mut(..identifiers.len())
-            .ok_or(CsrcCountOutOfRange(identifiers.len()))?
+            .get_mut(..usize::from(len))
+            .ok_or(out_of_range)?
             .copy_from_slice(identifiers);
-        list.len = identifiers.len();
+        list.len = len;
         Ok(list)
     }
 }
@@ -298,6 +423,7 @@ mod tests {
 
     extern crate alloc;
     use alloc::string::ToString;
+    use alloc::vec;
 
     const SIXTEEN_IDENTIFIERS: [SsrcIdentifier; 16] = [
         SsrcIdentifier(0x1111_1111),
@@ -351,6 +477,20 @@ mod tests {
             CsrcList::try_from(identifiers(16)),
             Err(CsrcCountOutOfRange(16))
         );
+    }
+
+    /// 256 and 271 identifiers: 0 and 15 when counted modulo 256, counts that
+    /// a list holds.
+    #[test]
+    fn more_than_255_identifiers_are_refused_with_their_count() {
+        for count in [256, 271] {
+            let identifiers = vec![SsrcIdentifier(0x1111_1111); count];
+            assert_eq!(
+                CsrcList::try_from(identifiers.as_slice()),
+                Err(CsrcCountOutOfRange(count)),
+                "{count}"
+            );
+        }
     }
 
     #[test]

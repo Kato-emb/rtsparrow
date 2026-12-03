@@ -1,12 +1,8 @@
 use core::fmt;
 
 use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
-use crate::header::MAX_CSRC_COUNT;
-use crate::header_extension::OCTETS_PER_WORD;
-use crate::{
-    CsrcList, HeaderExtension, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
-    SequenceNumber, SsrcIdentifier, VERSION,
-};
+use crate::header::InvalidRtpHeader;
+use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
 
 /// The most padding octets a packet has: as many as the last octet, which
 /// holds their number, can count.
@@ -14,30 +10,6 @@ const MAX_OCTET_COUNT: u8 = u8::MAX;
 
 /// The octets before the last of the most padding, all zero.
 static ZEROS: [u8; MAX_OCTET_COUNT as usize - 1] = [0; MAX_OCTET_COUNT as usize - 1];
-
-/// The number of octets that are present in every RTP packet, at its start.
-const OCTETS_IN_EVERY_PACKET: usize = 12;
-
-/// The position of the version in the first octet of an RTP packet: its two
-/// most significant bits, shifted down by this many bits.
-const VERSION_SHIFT: u32 = 6;
-
-/// The padding bit in the first octet of an RTP packet.
-const PADDING_BIT: u8 = 0x20;
-
-/// The extension bit in the first octet of an RTP packet.
-const EXTENSION_BIT: u8 = 0x10;
-
-/// The CSRC count in the first octet of an RTP packet: its four least
-/// significant bits.
-const CSRC_COUNT_MASK: u8 = 0x0f;
-
-/// The marker in the second octet of an RTP packet: its most significant bit.
-const MARKER_BIT: u8 = 0x80;
-
-/// The payload type in the second octet of an RTP packet: its seven least
-/// significant bits.
-const PAYLOAD_TYPE_MASK: u8 = 0x7f;
 
 /// One packet of the data that RTP transports: a header, the payload, and the
 /// parts that the header says may accompany them.
@@ -49,6 +21,8 @@ const PAYLOAD_TYPE_MASK: u8 = 0x7f;
 /// reports whether the packet has padding, and [`RtpPacket::extension_bit`]
 /// whether it has a header extension. Every
 /// combination of the parts is a valid RTP packet, an empty payload among them.
+///
+/// [`VERSION`]: crate::VERSION
 #[doc(alias = "RTP data packet")]
 #[expect(
     clippy::exhaustive_structs,
@@ -79,45 +53,9 @@ impl<'a> RtpPacket<'a> {
     /// [`InvalidRtpPacket`] if `input` is not an RTP packet.
     pub fn decode(input: &'a [u8]) -> Result<Self, InvalidRtpPacket> {
         let mut reader = Reader::new(input);
-        let mut fixed = || {
-            Ok((
-                reader.read_u8()?,
-                reader.read_u8()?,
-                reader.read_u16()?,
-                reader.read_u32()?,
-                reader.read_u32()?,
-            ))
-        };
-        let (first_octet, second_octet, sequence_number, timestamp, ssrc) =
-            fixed().map_err(InvalidRtpPacket::TruncatedHeader)?;
-        let version = first_octet >> VERSION_SHIFT;
-        if version != VERSION {
-            return Err(InvalidRtpPacket::UnsupportedVersion(version));
-        }
-        let has_padding = first_octet & PADDING_BIT != 0;
-        let has_header_extension = first_octet & EXTENSION_BIT != 0;
-        let csrc_count = usize::from(first_octet & CSRC_COUNT_MASK);
+        let (header, padding_bit, extension_bit) = RtpHeader::read(&mut reader)?;
 
-        let mut identifiers = [SsrcIdentifier::from(0); MAX_CSRC_COUNT];
-        for identifier in identifiers.iter_mut().take(csrc_count) {
-            *identifier = SsrcIdentifier::from(
-                reader
-                    .read_u32()
-                    .map_err(InvalidRtpPacket::TruncatedHeader)?,
-            );
-        }
-        // The CSRC count has 4 bits, which count no more than MAX_CSRC_COUNT
-        // identifiers, so the list always builds and the fallback is never
-        // taken.
-        let csrc_list = identifiers
-            .get(..csrc_count)
-            .and_then(|identifiers| CsrcList::try_from(identifiers).ok())
-            .unwrap_or_default();
-
-        let payload_type = PayloadType::try_from(second_octet & PAYLOAD_TYPE_MASK)
-            .map_err(InvalidRtpPacket::ReservedPayloadType)?;
-
-        let header_extension = if has_header_extension {
+        let header_extension = if extension_bit {
             Some(
                 HeaderExtension::read(&mut reader)
                     .map_err(InvalidRtpPacket::TruncatedHeaderExtension)?,
@@ -127,7 +65,7 @@ impl<'a> RtpPacket<'a> {
         };
 
         let rest = reader.rest();
-        let (payload, padding) = if has_padding {
+        let (payload, padding) = if padding_bit {
             let (&octet_count, before_last) =
                 rest.split_last().ok_or(InvalidRtpPacket::MissingPadding)?;
             let (payload, padding) = usize::from(octet_count)
@@ -141,14 +79,7 @@ impl<'a> RtpPacket<'a> {
         };
 
         Ok(Self {
-            header: RtpHeader {
-                marker: second_octet & MARKER_BIT != 0,
-                payload_type,
-                sequence_number: SequenceNumber::from(sequence_number),
-                timestamp: RtpTimestamp::from(timestamp),
-                ssrc: SsrcIdentifier::from(ssrc),
-                csrc_list,
-            },
+            header,
             header_extension,
             payload: RtpPayload(payload),
             padding,
@@ -162,11 +93,12 @@ impl RtpPacket<'_> {
         // The payload is one slice, of at most isize::MAX octets, and the
         // other parts are bounded by their fields far below that, so the sum
         // never saturates.
-        OCTETS_IN_EVERY_PACKET
-            .saturating_add(self.header.csrc_list.len().saturating_mul(OCTETS_PER_WORD))
-            .saturating_add(self.header_extension.map_or(0, |extension| {
-                OCTETS_PER_WORD.saturating_add(extension.data.as_bytes().len())
-            }))
+        self.header
+            .encoded_len()
+            .saturating_add(
+                self.header_extension
+                    .map_or(0, |extension| extension.encoded_len()),
+            )
             .saturating_add(self.payload.0.len())
             .saturating_add(
                 self.padding
@@ -187,33 +119,11 @@ impl RtpPacket<'_> {
     /// [`BufferTooSmall`] if `buffer` is shorter than
     /// [`RtpPacket::encoded_len`]. What `buffer` then holds is unspecified.
     pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
-        let header = &self.header;
-        // The CSRC list holds at most MAX_CSRC_COUNT identifiers, which the 4
-        // bits of the CSRC count hold, so the fallback is never taken.
-        let csrc_count = u8::try_from(header.csrc_list.len()).unwrap_or(CSRC_COUNT_MASK);
-        let first_octet = VERSION << VERSION_SHIFT
-            | if self.padding_bit() { PADDING_BIT } else { 0 }
-            | if self.extension_bit() {
-                EXTENSION_BIT
-            } else {
-                0
-            }
-            | csrc_count;
-        let second_octet = if header.marker { MARKER_BIT } else { 0 } | header.payload_type.get();
-
         let mut writer = Writer::new(buffer);
-        writer.write_u8(first_octet)?;
-        writer.write_u8(second_octet)?;
-        writer.write_u16(header.sequence_number.get())?;
-        writer.write_u32(header.timestamp.get())?;
-        writer.write_u32(header.ssrc.get())?;
-        for identifier in &header.csrc_list {
-            writer.write_u32(identifier.get())?;
-        }
+        self.header
+            .write(&mut writer, self.padding_bit(), self.extension_bit())?;
         if let Some(extension) = self.header_extension {
-            writer.write_u16(extension.extension_profile.get())?;
-            writer.write_u16(extension.length())?;
-            writer.write_slice(extension.data.as_bytes())?;
+            extension.write(&mut writer)?;
         }
         writer.write_slice(self.payload.0)?;
         if let Some(padding) = self.padding {
@@ -354,6 +264,8 @@ pub enum InvalidRtpPacket {
     /// then the CSRC identifiers that the CSRC count gives.
     TruncatedHeader(UnexpectedEnd),
     /// The version field does not hold [`VERSION`].
+    ///
+    /// [`VERSION`]: crate::VERSION
     UnsupportedVersion(u8),
     /// The payload type is one that RFC 3550 reserves.
     ReservedPayloadType(InvalidPayloadType),
@@ -397,10 +309,23 @@ impl core::error::Error for InvalidRtpPacket {
     }
 }
 
+impl From<InvalidRtpHeader> for InvalidRtpPacket {
+    fn from(error: InvalidRtpHeader) -> Self {
+        match error {
+            InvalidRtpHeader::Truncated(end) => Self::TruncatedHeader(end),
+            InvalidRtpHeader::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
+            InvalidRtpHeader::ReservedPayloadType(error) => Self::ReservedPayloadType(error),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExtensionProfile, HeaderExtensionData};
+    use crate::{
+        CsrcList, ExtensionProfile, HeaderExtensionData, PayloadType, RtpTimestamp, SequenceNumber,
+        SsrcIdentifier,
+    };
 
     extern crate alloc;
     use alloc::format;
