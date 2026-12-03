@@ -217,6 +217,9 @@ jobs:
               fixtures/aiortc/rtcp
               fixtures/webrtc-rs/rtcp
               fixtures/pion/rtcp
+          - target: rtp_header_extension_elements
+            seeds: >-
+              fixtures/aiortc/packets
     runs-on: ubuntu-latest
     env:
       TARGET: ${{ matrix.target }}

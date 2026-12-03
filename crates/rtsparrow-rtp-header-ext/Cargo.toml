@@ -9,5 +9,8 @@ repository.workspace = true
 readme.workspace = true
 license.workspace = true
 
+[dependencies]
+rtsparrow-rtp = { path = "../rtsparrow-rtp" }
+
 [lints]
 workspace = true

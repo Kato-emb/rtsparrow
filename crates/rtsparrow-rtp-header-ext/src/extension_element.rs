@@ -76,6 +76,15 @@ impl<'a> ExtensionElementData<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }
+
+    /// Splits `octets` into the data of `length` octets and what follows it,
+    /// or `None` if there are fewer octets.
+    pub(crate) fn split_from(octets: &'a [u8], length: u8) -> Option<(Self, &'a [u8])> {
+        let (data, rest) = octets.split_at_checked(usize::from(length))?;
+        // Every u8 length is at most the largest length that the data holds,
+        // so it is built without the check of its TryFrom.
+        Some((Self(data), rest))
+    }
 }
 
 impl<'a> TryFrom<&'a [u8]> for ExtensionElementData<'a> {
