@@ -1,11 +1,11 @@
 use core::fmt;
 
-use crate::codec::{OutputTooShort, Reader, Writer};
+use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
 use crate::header::MAX_CSRC_COUNT;
 use crate::header_extension::OCTETS_PER_WORD;
 use crate::{
-    CsrcList, ExtensionProfile, HeaderExtension, HeaderExtensionData, InvalidPayloadType,
-    PayloadType, RtpHeader, RtpTimestamp, SequenceNumber, SsrcIdentifier, VERSION,
+    CsrcList, HeaderExtension, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
+    SequenceNumber, SsrcIdentifier, VERSION,
 };
 
 /// The most padding octets a packet has: as many as the last octet, which
@@ -80,7 +80,7 @@ impl<'a> RtpPacket<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self, InvalidRtpPacket> {
         let mut reader = Reader::new(input);
         let mut fixed = || {
-            Some((
+            Ok((
                 reader.read_u8()?,
                 reader.read_u8()?,
                 reader.read_u16()?,
@@ -89,7 +89,7 @@ impl<'a> RtpPacket<'a> {
             ))
         };
         let (first_octet, second_octet, sequence_number, timestamp, ssrc) =
-            fixed().ok_or(InvalidRtpPacket::TruncatedHeader)?;
+            fixed().map_err(InvalidRtpPacket::TruncatedHeader)?;
         let version = first_octet >> VERSION_SHIFT;
         if version != VERSION {
             return Err(InvalidRtpPacket::UnsupportedVersion(version));
@@ -100,8 +100,11 @@ impl<'a> RtpPacket<'a> {
 
         let mut identifiers = [SsrcIdentifier::from(0); MAX_CSRC_COUNT];
         for identifier in identifiers.iter_mut().take(csrc_count) {
-            *identifier =
-                SsrcIdentifier::from(reader.read_u32().ok_or(InvalidRtpPacket::TruncatedHeader)?);
+            *identifier = SsrcIdentifier::from(
+                reader
+                    .read_u32()
+                    .map_err(InvalidRtpPacket::TruncatedHeader)?,
+            );
         }
         // The CSRC count has 4 bits, which count no more than MAX_CSRC_COUNT
         // identifiers, so the list always builds and the fallback is never
@@ -115,19 +118,10 @@ impl<'a> RtpPacket<'a> {
             .map_err(InvalidRtpPacket::ReservedPayloadType)?;
 
         let header_extension = if has_header_extension {
-            let mut extension = || {
-                let extension_profile = ExtensionProfile::from(reader.read_u16()?);
-                let length = reader.read_u16()?;
-                let data = reader.read_slice(usize::from(length) * OCTETS_PER_WORD)?;
-                Some(HeaderExtension {
-                    extension_profile,
-                    // The data is as many whole 32-bit words as the 16-bit
-                    // length field counts, which HeaderExtensionData always
-                    // holds, so this never returns None.
-                    data: HeaderExtensionData::try_from(data).ok()?,
-                })
-            };
-            Some(extension().ok_or(InvalidRtpPacket::TruncatedHeaderExtension)?)
+            Some(
+                HeaderExtension::read(&mut reader)
+                    .map_err(InvalidRtpPacket::TruncatedHeaderExtension)?,
+            )
         } else {
             None
         };
@@ -180,7 +174,7 @@ impl RtpPacket<'_> {
             )
     }
 
-    /// Writes the packet at the start of `output`, and returns the octets
+    /// Writes the packet at the start of `buffer`, and returns the octets
     /// written.
     ///
     /// The padding is written with the octets it holds: zeros before the last
@@ -190,17 +184,13 @@ impl RtpPacket<'_> {
     ///
     /// # Errors
     ///
-    /// [`OutputTooShort`] if `output` is shorter than
-    /// [`RtpPacket::encoded_len`]. What `output` then holds is unspecified.
-    pub fn encode<'output>(
+    /// [`BufferTooSmall`] if `buffer` is shorter than
+    /// [`RtpPacket::encoded_len`], for the first field that does not fit.
+    /// What `buffer` then holds is unspecified.
+    pub fn encode<'buffer>(
         &self,
-        output: &'output mut [u8],
-    ) -> Result<&'output [u8], OutputTooShort> {
-        let needed = self.encoded_len();
-        let too_short = |output: &[u8]| OutputTooShort {
-            needed,
-            available: output.len(),
-        };
+        buffer: &'buffer mut [u8],
+    ) -> Result<&'buffer [u8], BufferTooSmall> {
         let header = &self.header;
         // The CSRC list holds at most MAX_CSRC_COUNT identifiers, which the 4
         // bits of the CSRC count hold, so the fallback is never taken.
@@ -215,7 +205,7 @@ impl RtpPacket<'_> {
             | csrc_count;
         let second_octet = if header.marker { MARKER_BIT } else { 0 } | header.payload_type.get();
 
-        let mut writer = Writer::new(&mut *output);
+        let mut writer = Writer::new(&mut *buffer);
         let mut write = || {
             writer.write_u8(first_octet)?;
             writer.write_u8(second_octet)?;
@@ -235,12 +225,17 @@ impl RtpPacket<'_> {
                 writer.write_slice(padding.0)?;
                 writer.write_u8(padding.octet_count())?;
             }
-            Some(())
+            Ok(())
         };
-        write().ok_or_else(|| too_short(output))?;
-        // Every write above succeeded, so output holds at least the
+        write()?;
+        let needed = self.encoded_len();
+        // Every write above succeeded, so buffer holds at least the
         // encoded_len() octets written and the fallback is never taken.
-        output.get(..needed).ok_or_else(|| too_short(output))
+        buffer.get(..needed).ok_or(BufferTooSmall {
+            position: buffer.len(),
+            requested: needed.saturating_sub(buffer.len()),
+            available: 0,
+        })
     }
 
     /// Whether the packet has padding octets at the end: whether
@@ -369,7 +364,7 @@ impl core::error::Error for PaddingOctetCountZero {}
 pub enum InvalidRtpPacket {
     /// The octets end before the RTP header does: its first twelve octets,
     /// then the CSRC identifiers that the CSRC count gives.
-    TruncatedHeader,
+    TruncatedHeader(UnexpectedEnd),
     /// The version field does not hold [`VERSION`].
     UnsupportedVersion(u8),
     /// The payload type is one that RFC 3550 reserves.
@@ -377,7 +372,7 @@ pub enum InvalidRtpPacket {
     /// The extension bit is set, and the octets end before the header
     /// extension does: its first 16 bits and its length field, then the
     /// 32-bit words that the length field gives.
-    TruncatedHeaderExtension,
+    TruncatedHeaderExtension(UnexpectedEnd),
     /// The padding bit is set, and no octet follows the RTP header and the
     /// header extension to hold the number of padding octets.
     MissingPadding,
@@ -390,10 +385,10 @@ pub enum InvalidRtpPacket {
 impl fmt::Display for InvalidRtpPacket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TruncatedHeader => formatter.write_str("truncated RTP header"),
+            Self::TruncatedHeader(_) => formatter.write_str("truncated RTP header"),
             Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
             Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
-            Self::TruncatedHeaderExtension => formatter.write_str("truncated header extension"),
+            Self::TruncatedHeaderExtension(_) => formatter.write_str("truncated header extension"),
             Self::MissingPadding => formatter.write_str("padding bit set with no padding octet"),
             Self::InvalidPaddingOctetCount(octet_count) => {
                 write!(formatter, "invalid padding octet count {octet_count}")
@@ -406,9 +401,8 @@ impl core::error::Error for InvalidRtpPacket {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ReservedPayloadType(error) => Some(error),
-            Self::TruncatedHeader
-            | Self::UnsupportedVersion(_)
-            | Self::TruncatedHeaderExtension
+            Self::TruncatedHeader(error) | Self::TruncatedHeaderExtension(error) => Some(error),
+            Self::UnsupportedVersion(_)
             | Self::MissingPadding
             | Self::InvalidPaddingOctetCount(_) => None,
         }
@@ -418,6 +412,7 @@ impl core::error::Error for InvalidRtpPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ExtensionProfile, HeaderExtensionData};
 
     extern crate alloc;
     use alloc::format;
@@ -640,6 +635,50 @@ mod tests {
     /// `packet` with its last octet replaced by `value`.
     fn with_last_octet(packet: &[u8], value: u8) -> Vec<u8> {
         changed(packet, packet.len().checked_sub(1).unwrap(), |_| value)
+    }
+
+    /// The first twelve octets of an RTP header (RFC 3550 §5.1), as the
+    /// octets before each field and the octets it takes: version, padding,
+    /// extension and CSRC count; marker and payload type; sequence number;
+    /// timestamp; SSRC.
+    const FIRST_TWELVE_OCTETS: [(usize, usize); 5] = [(0, 1), (1, 1), (2, 2), (4, 4), (8, 4)];
+
+    /// Of `fields`, each the octets before it and the octets it takes, in
+    /// order, the first that does not end within `length` octets: the octets
+    /// before it, the octets it takes, and those of it within `length`.
+    fn field_at(fields: &[(usize, usize)], length: usize) -> (usize, usize, usize) {
+        let &(position, width) = fields
+            .iter()
+            .find(|(position, width)| length < position.checked_add(*width).unwrap())
+            .unwrap();
+        (position, width, length.checked_sub(position).unwrap())
+    }
+
+    /// The part of an RTP packet that octets ended within.
+    #[derive(Debug, PartialEq)]
+    enum Truncated {
+        Header,
+        HeaderExtension,
+    }
+
+    /// Checks, for the octets `input` that `label` names, that they end
+    /// within `part`, at the field that `expected` gives: the octets before
+    /// it, the octets it takes, and those of it left.
+    fn assert_ends_within(
+        label: &str,
+        input: &[u8],
+        part: Truncated,
+        expected: (usize, usize, usize),
+    ) {
+        let found = match RtpPacket::decode(input) {
+            Err(InvalidRtpPacket::TruncatedHeader(end)) => Some((Truncated::Header, end)),
+            Err(InvalidRtpPacket::TruncatedHeaderExtension(end)) => {
+                Some((Truncated::HeaderExtension, end))
+            }
+            _ => None,
+        }
+        .map(|(part, end)| (part, (end.position(), end.requested(), end.available())));
+        assert_eq!(found, Some((part, expected)), "{label}");
     }
 
     /// A packet that aiortc wrote in `fixtures/aiortc/packets/`, with the
@@ -946,14 +985,16 @@ mod tests {
     }
 
     #[test]
-    fn fewer_than_twelve_octets_are_a_truncated_header_whatever_their_version() {
+    fn fewer_than_twelve_octets_are_a_truncated_header_at_the_field_they_end_within_whatever_their_version()
+     {
         let version_0 = changed(RTPDEC_0000, 0, |octet| octet & 0x3f);
         for length in 0..12 {
             for packet in [RTPDEC_0000, version_0.as_slice()] {
-                assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeader),
-                    "{length}"
+                assert_ends_within(
+                    &format!("{length}"),
+                    truncated(packet, length),
+                    Truncated::Header,
+                    field_at(&FIRST_TWELVE_OCTETS, length),
                 );
             }
         }
@@ -973,16 +1014,22 @@ mod tests {
         }
     }
 
-    /// 15 CSRC identifiers follow the first twelve octets of 0001.
+    /// 15 CSRC identifiers of 32 bits each follow the first twelve octets
+    /// of 0001.
     #[test]
-    fn octets_that_end_within_the_csrc_list_are_a_truncated_header() {
+    fn octets_that_end_within_the_csrc_list_are_a_truncated_header_at_the_identifier_they_end_within()
+     {
+        let identifiers: Vec<(usize, usize)> = (0..15)
+            .map(|index: usize| (index.checked_mul(4).unwrap().checked_add(12).unwrap(), 4))
+            .collect();
         let reserved = changed(RTPDEC_0001, 1, |_| 200);
         for length in 12..72 {
             for packet in [RTPDEC_0001, reserved.as_slice()] {
-                assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeader),
-                    "{length}"
+                assert_ends_within(
+                    &format!("{length}"),
+                    truncated(packet, length),
+                    Truncated::Header,
+                    field_at(&identifiers, length),
                 );
             }
         }
@@ -1009,17 +1056,21 @@ mod tests {
         }
     }
 
-    /// The header extension of 0002 is the 4 octets of its first 16 bits
-    /// and its length field, then 2 words.
+    /// The header extension of 0002 follows the first twelve octets (RFC
+    /// 3550 §5.3.1): its first 16 bits, its length field, then the 2 words
+    /// that the length field gives, read as one field.
     #[test]
-    fn octets_that_end_within_the_header_extension_are_a_truncated_header_extension() {
+    fn octets_that_end_within_the_header_extension_are_a_truncated_header_extension_at_the_field_they_end_within()
+     {
+        let header_extension = [(12, 2), (14, 2), (16, 8)];
         let with_padding_bit = changed(RTPDEC_0002, 0, |octet| octet | 0x20);
         for length in 12..24 {
             for packet in [RTPDEC_0002, with_padding_bit.as_slice()] {
-                assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeaderExtension),
-                    "{length}"
+                assert_ends_within(
+                    &format!("{length}"),
+                    truncated(packet, length),
+                    Truncated::HeaderExtension,
+                    field_at(&header_extension, length),
                 );
             }
         }
@@ -1076,15 +1127,20 @@ mod tests {
         assert_eq!(RtpPacket::decode(&only_padding), Ok(expected));
     }
 
+    /// 0001 cut within its first CSRC identifier, and 0002 within the data
+    /// of its header extension.
     #[test]
-    fn each_reason_names_what_is_wrong_and_a_reserved_payload_type_is_its_source() {
+    fn each_reason_names_what_is_wrong_and_a_reserved_payload_type_or_an_unexpected_end_is_its_source()
+     {
         use core::error::Error as _;
         let reserved = PayloadType::try_from(72).unwrap_err();
+        let within_header = RtpPacket::decode(truncated(RTPDEC_0001, 14)).unwrap_err();
+        let within_header_extension = RtpPacket::decode(truncated(RTPDEC_0002, 20)).unwrap_err();
         let cases = [
             (
-                InvalidRtpPacket::TruncatedHeader,
+                within_header,
                 "truncated RTP header",
-                None,
+                Some("4 octets requested at octet 12, 2 available"),
             ),
             (
                 InvalidRtpPacket::UnsupportedVersion(1),
@@ -1097,9 +1153,9 @@ mod tests {
                 Some("reserved payload type 72"),
             ),
             (
-                InvalidRtpPacket::TruncatedHeaderExtension,
+                within_header_extension,
                 "truncated header extension",
-                None,
+                Some("8 octets requested at octet 16, 4 available"),
             ),
             (
                 InvalidRtpPacket::MissingPadding,
@@ -1121,10 +1177,14 @@ mod tests {
     }
 
     /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header
-    /// extension, a payload and padding.
+    /// extension, a payload and padding. Its fields, as the octets before
+    /// each and the octets it takes (RFC 3550 §5.1, §5.3.1): the first twelve
+    /// octets; 2 CSRC identifiers; the first 16 bits, the length field and
+    /// the 1 word of data of the header extension; the payload of 8 octets;
+    /// the padding octet before the last, and the last.
     #[test]
-    fn a_buffer_shorter_than_the_packet_is_too_short_and_a_longer_one_gets_the_packet_at_its_start()
-    {
+    fn a_buffer_shorter_than_the_packet_is_too_small_at_the_field_it_ends_within_and_a_longer_one_gets_the_packet_at_its_start()
+     {
         let packet = rtpdec_packet(
             6,
             2,
@@ -1132,35 +1192,39 @@ mod tests {
             RTPDEC_PAYLOADS.chunks(8).nth(5).unwrap(),
             Some(2),
         );
+        let fields = [
+            FIRST_TWELVE_OCTETS.as_slice(),
+            &[
+                (12, 4),
+                (16, 4),
+                (20, 2),
+                (22, 2),
+                (24, 4),
+                (28, 8),
+                (36, 1),
+                (37, 1),
+            ],
+        ]
+        .concat();
         let length = RTPDEC_0005.len();
-        let (shorter, longer) = (
-            length.checked_sub(1).unwrap(),
-            length.checked_add(1).unwrap(),
-        );
-        let cases = [
-            (
-                0,
-                Err(OutputTooShort {
-                    needed: length,
-                    available: 0,
-                }),
-            ),
-            (
-                shorter,
-                Err(OutputTooShort {
-                    needed: length,
-                    available: shorter,
-                }),
-            ),
-            (length, Ok(RTPDEC_0005)),
-            (longer, Ok(RTPDEC_0005)),
-            (1500, Ok(RTPDEC_0005)),
-        ];
-        for (buffer_length, expected) in cases {
-            let mut output = vec![0xee; buffer_length];
+        for buffer_length in 0..length {
+            let (position, requested, available) = field_at(&fields, buffer_length);
+            let mut buffer = vec![0xee; buffer_length];
             assert_eq!(
-                (packet.encoded_len(), packet.encode(&mut output)),
-                (length, expected),
+                packet.encode(&mut buffer),
+                Err(BufferTooSmall {
+                    position,
+                    requested,
+                    available,
+                }),
+                "{buffer_length}"
+            );
+        }
+        for buffer_length in [length, length.checked_add(1).unwrap(), 1500] {
+            let mut buffer = vec![0xee; buffer_length];
+            assert_eq!(
+                (packet.encoded_len(), packet.encode(&mut buffer)),
+                (length, Ok(RTPDEC_0005)),
                 "{buffer_length}"
             );
         }
