@@ -1,0 +1,13 @@
+[package]
+name = "rtsparrow-rtp-header-ext"
+version = "0.0.0"
+description = "Sans-IO RTP header extension elements (RFC 8285)"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
