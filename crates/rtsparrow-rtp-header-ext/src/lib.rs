@@ -5,7 +5,7 @@
 extern crate alloc;
 
 mod extension_element;
-mod extension_elements;
+mod extension_element_sequence;
 mod header_form;
 
 pub use extension_element::{
@@ -13,8 +13,8 @@ pub use extension_element::{
     LocalIdentifierZero,
 };
 #[cfg(feature = "alloc")]
-pub use extension_elements::{ExtensionElementDoesNotFit, ExtensionElementSequence};
-pub use extension_elements::{
+pub use extension_element_sequence::{ExtensionElementDoesNotFit, ExtensionElementSequence};
+pub use extension_element_sequence::{
     ExtensionElementSequenceRef, ExtensionElements, InvalidExtensionElementSequence,
     TruncatedExtensionElement,
 };
