@@ -56,7 +56,8 @@ impl ExtensionElementSequence {
     /// for a local identifier of 15 or more, then
     /// [`ExtensionElementDoesNotFit::DataLength`] for data of 0 or more than 16
     /// octets. In either form, [`ExtensionElementDoesNotFit::HeaderExtensionLength`]
-    /// if the header extension would be longer than its length field counts.
+    /// with the number of octets that the data of the header extension would
+    /// have, if it would be longer than its length field counts.
     pub fn push(
         &mut self,
         element: ExtensionElement<'_>,
@@ -73,15 +74,24 @@ impl ExtensionElementSequence {
             written.expect("every extension element that push wrote should be whole");
             end = cursor.taken().len();
         }
-        // The length field counts 32-bit words in 16 bits, so the header
-        // extension fits only when its octets, padded to a word, are a number
-        // of words that fits 16 bits.
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "push keeps the octets within the 32-bit words that the length field \
+                      counts, and adds to them at most a two-byte header, the largest data, and \
+                      the padding up to a word, which together fit a usize of at least 32 bits"
+        )]
         let padded = end
             .checked_add(header.as_bytes().len())
             .and_then(|octets| octets.checked_add(element.data.as_bytes().len()))
             .and_then(|octets| octets.checked_next_multiple_of(OCTETS_PER_WORD))
-            .filter(|padded| u16::try_from(padded / OCTETS_PER_WORD).is_ok())
-            .ok_or(ExtensionElementDoesNotFit::HeaderExtensionLength)?;
+            .expect("the octets with the element, padded to a word, should fit a usize");
+        // The length field counts 32-bit words in 16 bits, so the header
+        // extension fits only when its octets, padded to a word, are a number
+        // of words that fits 16 bits.
+        if u16::try_from(padded / OCTETS_PER_WORD).is_err() {
+            return Err(ExtensionElementDoesNotFit::HeaderExtensionLength(padded));
+        }
         self.octets.truncate(end);
         self.octets.extend_from_slice(header.as_bytes());
         self.octets.extend_from_slice(element.data.as_bytes());
@@ -353,7 +363,7 @@ mod tests {
             ),
             (
                 u16::MAX,
-                Err(ExtensionElementDoesNotFit::HeaderExtensionLength),
+                Err(ExtensionElementDoesNotFit::HeaderExtensionLength(262144)),
                 full
             )
         );

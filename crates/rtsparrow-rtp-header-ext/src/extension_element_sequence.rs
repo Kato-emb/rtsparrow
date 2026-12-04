@@ -265,9 +265,10 @@ pub enum ExtensionElementDoesNotFit {
     /// The one-byte header form takes data of 1 to 16 octets. The value is
     /// the number of octets of the data that was given.
     DataLength(u8),
-    /// With the extension element, the header extension would be longer than
-    /// the 65535 32-bit words that its length field counts.
-    HeaderExtensionLength,
+    /// With the extension element, the data of the header extension would be
+    /// longer than the 65535 32-bit words that its length field counts. The
+    /// value is the number of octets that the data would have.
+    HeaderExtensionLength(usize),
 }
 
 #[cfg(feature = "alloc")]
@@ -283,8 +284,11 @@ impl fmt::Display for ExtensionElementDoesNotFit {
                 formatter,
                 "extension element data length {length} does not fit the one-byte header form"
             ),
-            Self::HeaderExtensionLength => {
-                formatter.write_str("header extension length out of range")
+            Self::HeaderExtensionLength(length) => {
+                write!(
+                    formatter,
+                    "out-of-range header extension data length {length}"
+                )
             }
         }
     }
@@ -363,12 +367,12 @@ mod tests {
                 ExtensionElementDoesNotFit::LocalIdentifier(LocalIdentifier::try_from(15).unwrap())
                     .to_string(),
                 ExtensionElementDoesNotFit::DataLength(17).to_string(),
-                ExtensionElementDoesNotFit::HeaderExtensionLength.to_string(),
+                ExtensionElementDoesNotFit::HeaderExtensionLength(262144).to_string(),
             ],
             [
                 "local identifier 15 does not fit the one-byte header form",
                 "extension element data length 17 does not fit the one-byte header form",
-                "header extension length out of range",
+                "out-of-range header extension data length 262144",
             ]
         );
     }
