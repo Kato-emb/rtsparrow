@@ -557,16 +557,12 @@ mod tests {
         let reserved_then_element = [0x10, 0xaa, 0xF0, 0x20, 0xbb, 0x00, 0x00, 0x00];
         let reserved_then_padding = [0x10, 0xaa, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00];
         let zero_with_length = [0x10, 0xaa, 0x03, 0x20, 0xbb, 0x00, 0x00, 0x00];
+        let expected = sequence(ONE_BYTE, &reserved_then_element).unwrap();
         assert_eq!(
-            [
-                sequence(ONE_BYTE, &reserved_then_padding),
-                sequence(ONE_BYTE, &zero_with_length),
-            ],
-            [
-                sequence(ONE_BYTE, &reserved_then_element),
-                sequence(ONE_BYTE, &reserved_then_element),
-            ]
+            sequence(ONE_BYTE, &reserved_then_padding).unwrap(),
+            expected
         );
+        assert_eq!(sequence(ONE_BYTE, &zero_with_length).unwrap(), expected);
     }
 
     /// After a local identifier of 15, a length field of 7 gives 8 octets of
