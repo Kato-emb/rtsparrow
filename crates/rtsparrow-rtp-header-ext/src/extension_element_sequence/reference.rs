@@ -1,20 +1,10 @@
 use core::fmt;
-use core::iter::FusedIterator;
 
 use rtsparrow_rtp::HeaderExtension;
 
-use crate::extension_element::{
-    ExtensionElement, ExtensionElementData, LocalIdentifier, LocalIdentifierZero,
-};
+use super::{Cursor, ExtensionElements, TruncatedExtensionElement};
+use crate::extension_element::ExtensionElement;
 use crate::header_form::{HeaderForm, UnsupportedHeaderForm};
-
-/// The number of bits in the length field of a one-byte header, which are the
-/// low bits of its octet; the local identifier is the bits above them.
-const ONE_BYTE_HEADER_LENGTH_WIDTH: u32 = 4;
-
-/// The local identifier that the one-byte header form reserves for a future
-/// extension, at which reading ends.
-const ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER: u8 = 15;
 
 /// The extension elements that the header extension of an RTP packet is
 /// formed of, with the header form they are in.
@@ -57,13 +47,7 @@ impl<'a> ExtensionElementSequenceRef<'a> {
 
     /// The extension elements, in the order they are in.
     pub fn extension_elements(&self) -> ExtensionElements<'a> {
-        ExtensionElements {
-            cursor: Cursor {
-                header_form: self.header_form,
-                octets: self.octets,
-                position: 0,
-            },
-        }
+        ExtensionElements::new(self.header_form, self.octets)
     }
 }
 
@@ -74,16 +58,13 @@ impl<'a> TryFrom<HeaderExtension<'a>> for ExtensionElementSequenceRef<'a> {
     /// of, or an error if its first 16 bits indicate neither header form, or
     /// if it ends within an extension element.
     fn try_from(header_extension: HeaderExtension<'a>) -> Result<Self, Self::Error> {
-        let mut cursor = Cursor {
-            header_form: HeaderForm::try_from(header_extension.extension_profile)?,
-            octets: header_extension.data.as_bytes(),
-            position: 0,
-        };
+        let header_form = HeaderForm::try_from(header_extension.extension_profile)?;
+        let mut cursor = Cursor::new(header_form, header_extension.data.as_bytes());
         while let Some(element) = cursor.next_element() {
             element?;
         }
         Ok(Self {
-            header_form: cursor.header_form,
+            header_form,
             octets: cursor.taken(),
         })
     }
@@ -105,163 +86,6 @@ impl fmt::Debug for ExtensionElementSequenceRef<'_> {
             .field("header_form", &self.header_form)
             .field("octets", &self.octets.len())
             .finish()
-    }
-}
-
-/// An iterator over the extension elements of a sequence, in the order they
-/// are in.
-///
-/// It skips padding bytes.
-#[derive(Clone)]
-pub struct ExtensionElements<'a> {
-    cursor: Cursor<'a>,
-}
-
-impl<'a> Iterator for ExtensionElements<'a> {
-    type Item = ExtensionElement<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        #[expect(
-            clippy::expect_used,
-            reason = "the iterator is made only from a sequence whose every extension element was \
-                      read whole when the sequence was made"
-        )]
-        let element = self
-            .cursor
-            .next_element()?
-            .expect("every extension element of a sequence should be whole");
-        Some(element)
-    }
-}
-
-impl FusedIterator for ExtensionElements<'_> {}
-
-impl fmt::Debug for ExtensionElements<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ExtensionElements")
-            .field("header_form", &self.cursor.header_form)
-            .field("position", &self.cursor.position)
-            .field("remaining", &self.cursor.remaining().len())
-            .finish()
-    }
-}
-
-/// The position in the octets of a header extension at which the next
-/// extension element is looked for.
-#[derive(Clone)]
-struct Cursor<'a> {
-    header_form: HeaderForm,
-    octets: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Cursor<'a> {
-    /// The octets before the position.
-    fn taken(&self) -> &'a [u8] {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the position only moves past octets taken from what is left, so it never \
-                      passes the end"
-        )]
-        &self.octets[..self.position]
-    }
-
-    /// The octets after the position.
-    fn remaining(&self) -> &'a [u8] {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the position only moves past octets taken from what is left, so it never \
-                      passes the end"
-        )]
-        &self.octets[self.position..]
-    }
-
-    /// Moves the position past `count` octets taken from what is left.
-    fn advance(&mut self, count: usize) {
-        #[expect(
-            clippy::expect_used,
-            reason = "count is a number of octets taken from what is left, so the position stays \
-                      within the length of the octets"
-        )]
-        let position = self
-            .position
-            .checked_add(count)
-            .expect("the position should not pass the end of the octets");
-        self.position = position;
-    }
-
-    /// Reads the next extension element, skipping padding bytes, or returns
-    /// `None` where reading ends, or an error if the octets end within the
-    /// element.
-    ///
-    /// Reading ends at the end of the octets, and, in the one-byte header
-    /// form, at a local identifier of 15 or at a local identifier of 0 with a
-    /// length field greater than 0, before which the position stays. After an
-    /// error, the position is not one to read on from.
-    fn next_element(&mut self) -> Option<Result<ExtensionElement<'a>, TruncatedExtensionElement>> {
-        // Every pass takes an octet from what is left, or returns, so the loop
-        // ends by the time nothing is left.
-        loop {
-            let octet = *self.remaining().first()?;
-            let (local_identifier, length) = match self.header_form {
-                HeaderForm::OneByte => {
-                    let length_field = octet & !(u8::MAX << ONE_BYTE_HEADER_LENGTH_WIDTH);
-                    match LocalIdentifier::try_from(octet >> ONE_BYTE_HEADER_LENGTH_WIDTH) {
-                        Err(LocalIdentifierZero) if length_field == 0 => {
-                            self.advance(size_of::<u8>());
-                            continue;
-                        }
-                        Err(LocalIdentifierZero) => return None,
-                        Ok(local_identifier)
-                            if local_identifier.get()
-                                == ONE_BYTE_HEADER_RESERVED_LOCAL_IDENTIFIER =>
-                        {
-                            return None;
-                        }
-                        Ok(local_identifier) => {
-                            self.advance(size_of::<u8>());
-                            #[expect(
-                                clippy::expect_used,
-                                reason = "the length field of a one-byte header is narrower \
-                                          than an octet, so one more still fits an octet"
-                            )]
-                            let length = length_field
-                                .checked_add(1)
-                                .expect("one more than the length field should fit an octet");
-                            (local_identifier, length)
-                        }
-                    }
-                }
-                HeaderForm::TwoByte { .. } => {
-                    self.advance(size_of::<u8>());
-                    let Ok(local_identifier) = LocalIdentifier::try_from(octet) else {
-                        continue;
-                    };
-                    let Some(&length) = self.remaining().first() else {
-                        return Some(Err(TruncatedExtensionElement {
-                            position: self.position,
-                            requested: size_of::<u8>(),
-                            available: self.remaining().len(),
-                        }));
-                    };
-                    self.advance(size_of::<u8>());
-                    (local_identifier, length)
-                }
-            };
-            let Some(data) = ExtensionElementData::from_prefix(self.remaining(), length) else {
-                return Some(Err(TruncatedExtensionElement {
-                    position: self.position,
-                    requested: usize::from(length),
-                    available: self.remaining().len(),
-                }));
-            };
-            self.advance(data.as_bytes().len());
-            return Some(Ok(ExtensionElement {
-                local_identifier,
-                data,
-            }));
-        }
     }
 }
 
@@ -308,48 +132,6 @@ impl From<TruncatedExtensionElement> for InvalidExtensionElementSequence {
     }
 }
 
-/// An extension element that the header extension ends within.
-///
-/// Either, in the two-byte header form, the length field is missing after the
-/// local identifier, or, in either form, the length field gives more octets of
-/// data than are left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TruncatedExtensionElement {
-    position: usize,
-    requested: usize,
-    available: usize,
-}
-
-impl TruncatedExtensionElement {
-    /// The number of octets of the header extension data before the field
-    /// that does not fit.
-    pub fn position(&self) -> usize {
-        self.position
-    }
-
-    /// The number of octets that the field takes.
-    pub fn requested(&self) -> usize {
-        self.requested
-    }
-
-    /// The number of octets left at the position.
-    pub fn available(&self) -> usize {
-        self.available
-    }
-}
-
-impl fmt::Display for TruncatedExtensionElement {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "truncated extension element at octet {}, requested {}, available {}",
-            self.position, self.requested, self.available
-        )
-    }
-}
-
-impl core::error::Error for TruncatedExtensionElement {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +145,7 @@ mod tests {
 
     use rtsparrow_rtp::{ExtensionProfile, HeaderExtensionData, RtpPacket};
 
+    use crate::extension_element::{ExtensionElementData, LocalIdentifier};
     use crate::header_form::Appbits;
 
     /// The first 16 bits of the one-byte header form, RFC 8285 §4.2.
@@ -429,8 +212,8 @@ mod tests {
     #[test]
     fn reads_the_elements_aiortc_wrote_in_the_one_byte_header_form() {
         let packets = [
-            include_bytes!("../../../fixtures/aiortc/packets/0000.bin").as_slice(),
-            include_bytes!("../../../fixtures/aiortc/packets/0003.bin").as_slice(),
+            include_bytes!("../../../../fixtures/aiortc/packets/0000.bin").as_slice(),
+            include_bytes!("../../../../fixtures/aiortc/packets/0003.bin").as_slice(),
         ];
         assert_eq!(
             packets.map(read_packet),
@@ -461,8 +244,8 @@ mod tests {
     #[test]
     fn reads_the_elements_aiortc_wrote_in_the_two_byte_header_form() {
         let packets = [
-            include_bytes!("../../../fixtures/aiortc/packets/0001.bin").as_slice(),
-            include_bytes!("../../../fixtures/aiortc/packets/0002.bin").as_slice(),
+            include_bytes!("../../../../fixtures/aiortc/packets/0001.bin").as_slice(),
+            include_bytes!("../../../../fixtures/aiortc/packets/0002.bin").as_slice(),
         ];
         assert_eq!(
             packets.map(read_packet),
@@ -682,19 +465,6 @@ mod tests {
         assert_eq!(
             format!("{elements:?}"),
             "ExtensionElements { header_form: OneByte, position: 4, remaining: 8 }"
-        );
-    }
-
-    #[test]
-    fn error_names_the_position_and_the_numbers_of_octets() {
-        let error = TruncatedExtensionElement {
-            position: 5,
-            requested: 17,
-            available: 3,
-        };
-        assert_eq!(
-            error.to_string(),
-            "truncated extension element at octet 5, requested 17, available 3"
         );
     }
 

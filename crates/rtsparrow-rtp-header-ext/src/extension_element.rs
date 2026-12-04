@@ -77,6 +77,16 @@ impl<'a> ExtensionElementData<'a> {
         self.0
     }
 
+    /// The number of octets.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn length(&self) -> u8 {
+        #[expect(
+            clippy::expect_used,
+            reason = "the data is at most as long as the largest u8"
+        )]
+        u8::try_from(self.0.len()).expect("the length of the data should fit an octet")
+    }
+
     /// The data of the first `length` octets of `octets`, or `None` if there
     /// are fewer octets.
     pub(crate) fn from_prefix(octets: &'a [u8], length: u8) -> Option<Self> {

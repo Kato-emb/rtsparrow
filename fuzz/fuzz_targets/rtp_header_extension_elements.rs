@@ -4,12 +4,16 @@
 //! field that ends past the data, that the elements and their headers fit the
 //! data, that in the one-byte header form every element has a local identifier
 //! of 1 to 14 and 1 to 16 octets of data, and that nothing follows the end.
+//! Then adds the elements, in order, to an owned sequence in the same header
+//! form, and checks that every one fits and that the owned sequence and the
+//! header extension it forms give back the same elements.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp::RtpPacket;
 use rtsparrow_rtp_header_ext::{
-    Appbits, ExtensionElementSequenceRef, HeaderForm, InvalidExtensionElementSequence,
+    Appbits, ExtensionElementSequence, ExtensionElementSequenceRef, HeaderForm,
+    InvalidExtensionElementSequence,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -81,5 +85,27 @@ fuzz_target!(|input: &[u8]| {
             elements.next()
         ),
         (expected_header_form, true, None, None, None)
+    );
+
+    let mut written = ExtensionElementSequence::new(header_form);
+    let pushed: Vec<_> = read.iter().map(|element| written.push(*element)).collect();
+    let read_again =
+        ExtensionElementSequenceRef::try_from(written.as_header_extension()).map(|sequence| {
+            (
+                sequence.header_form(),
+                sequence.extension_elements().collect(),
+            )
+        });
+    assert_eq!(
+        (
+            pushed,
+            written.extension_elements().collect::<Vec<_>>(),
+            read_again
+        ),
+        (
+            vec![Ok(()); read.len()],
+            read.clone(),
+            Ok((header_form, read))
+        )
     );
 });

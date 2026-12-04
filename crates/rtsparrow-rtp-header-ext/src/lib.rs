@@ -1,15 +1,20 @@
 //! Sans-IO RTP header extension elements (RFC 8285).
 #![no_std]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 mod extension_element;
-mod extension_elements;
+mod extension_element_sequence;
 mod header_form;
 
 pub use extension_element::{
     ExtensionElement, ExtensionElementData, ExtensionElementDataLengthOutOfRange, LocalIdentifier,
     LocalIdentifierZero,
 };
-pub use extension_elements::{
+#[cfg(feature = "alloc")]
+pub use extension_element_sequence::{ExtensionElementDoesNotFit, ExtensionElementSequence};
+pub use extension_element_sequence::{
     ExtensionElementSequenceRef, ExtensionElements, InvalidExtensionElementSequence,
     TruncatedExtensionElement,
 };

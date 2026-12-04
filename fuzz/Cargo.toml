@@ -17,7 +17,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 rtsparrow-rtp = { path = "../crates/rtsparrow-rtp" }
-rtsparrow-rtp-header-ext = { path = "../crates/rtsparrow-rtp-header-ext" }
+rtsparrow-rtp-header-ext = { path = "../crates/rtsparrow-rtp-header-ext", features = ["alloc"] }
 
 [[bin]]
 name = "rtp_packet"

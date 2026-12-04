@@ -138,7 +138,8 @@ jobs:
   # The host jobs link std for their test binaries whatever a crate declares, so
   # std creeping into a library crate — a dropped `#![no_std]`, a dependency that
   # needs std — fails only on a target that ships no std. xtask runs on the
-  # host alone, so it uses std.
+  # host alone, so it uses std. The code behind the `alloc` feature is checked
+  # too; `--all-features` would turn on `std`.
   no-std:
     runs-on: ubuntu-latest
     steps:
@@ -153,6 +154,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf
+      - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf --features rtsparrow-rtp-header-ext/alloc
 
   # Doctests run here, once: they are not instrumented in the coverage job
   # (that needs a nightly toolchain), and the code behaves the same on every host.
