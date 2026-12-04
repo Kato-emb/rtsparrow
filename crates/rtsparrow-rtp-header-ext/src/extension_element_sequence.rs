@@ -203,6 +203,7 @@ impl<'a> Cursor<'a> {
 /// The header that an extension element starts with: a one-byte header or a
 /// two-byte header.
 #[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ElementHeader {
     /// one-byte header, RFC 8285 §4.2
     OneByte([u8; 1]),

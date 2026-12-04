@@ -181,6 +181,46 @@ mod tests {
         sequence
     }
 
+    /// The data of 16 octets of the second extension element of `0000.bin`
+    /// (`fixtures/aiortc/README.md`).
+    const DATA_OF_16_OCTETS: [u8; 16] = [
+        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e,
+        0x2f,
+    ];
+
+    /// The data of 17 octets of the third extension element of `0001.bin`
+    /// (`fixtures/aiortc/README.md`).
+    const DATA_OF_17_OCTETS: [u8; 17] = [
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e,
+        0x5f, 0x60,
+    ];
+
+    /// The header form and the extension elements that aiortc wrote into the
+    /// packets `0000.bin` to `0003.bin`, in that order
+    /// (`fixtures/aiortc/README.md`, `elements`).
+    fn elements_aiortc_wrote() -> [(HeaderForm, Vec<ExtensionElement<'static>>); 4] {
+        [
+            (
+                HeaderForm::OneByte,
+                vec![
+                    element(1, &[0x10]),
+                    element(14, &DATA_OF_16_OCTETS),
+                    element(7, &[0x30, 0x31]),
+                ],
+            ),
+            (
+                two_byte_form(),
+                vec![
+                    element(15, &[]),
+                    element(200, &[0x40, 0x41, 0x42, 0x43, 0x44]),
+                    element(1, &DATA_OF_17_OCTETS),
+                ],
+            ),
+            (two_byte_form(), vec![element(3, &[])]),
+            (HeaderForm::OneByte, vec![element(2, &[0x01, 0x02, 0x03])]),
+        ]
+    }
+
     /// aiortc wrote these header extensions from the same extension elements
     /// (`fixtures/aiortc/README.md`, `defined_by_profile` and
     /// `extension_data` of `0000.bin` to `0003.bin`): in the one-byte header
@@ -190,34 +230,7 @@ mod tests {
     /// data of 17 octets, and one element of length 0 with padding after it.
     #[test]
     fn writes_the_octets_aiortc_wrote_from_the_same_elements() {
-        let sixteen = [
-            0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
-            0x2e, 0x2f,
-        ];
-        let seventeen = [
-            0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d,
-            0x5e, 0x5f, 0x60,
-        ];
-        let cases = [
-            (
-                HeaderForm::OneByte,
-                vec![
-                    element(1, &[0x10]),
-                    element(14, &sixteen),
-                    element(7, &[0x30, 0x31]),
-                ],
-            ),
-            (
-                two_byte_form(),
-                vec![
-                    element(15, &[]),
-                    element(200, &[0x40, 0x41, 0x42, 0x43, 0x44]),
-                    element(1, &seventeen),
-                ],
-            ),
-            (two_byte_form(), vec![element(3, &[])]),
-            (HeaderForm::OneByte, vec![element(2, &[0x01, 0x02, 0x03])]),
-        ];
+        let cases = elements_aiortc_wrote();
         let sequences = cases
             .clone()
             .map(|(header_form, elements)| written(header_form, &elements));
@@ -235,7 +248,7 @@ mod tests {
                     ONE_BYTE,
                     [
                         [0x10, 0x10, 0xef].as_slice(),
-                        &sixteen,
+                        &DATA_OF_16_OCTETS,
                         &[0x71, 0x30, 0x31, 0x00, 0x00],
                     ]
                     .concat()
@@ -247,7 +260,7 @@ mod tests {
                             0x0f, 0x00, 0xc8, 0x05, 0x40, 0x41, 0x42, 0x43, 0x44, 0x01, 0x11
                         ]
                         .as_slice(),
-                        &seventeen,
+                        &DATA_OF_17_OCTETS,
                     ]
                     .concat()
                 ),
@@ -271,20 +284,8 @@ mod tests {
     fn rtp_packet_with_the_written_header_extension_encodes_to_the_packet_aiortc_wrote() {
         let octets = include_bytes!("../../../../fixtures/aiortc/packets/0000.bin");
         let decoded = RtpPacket::decode(octets).unwrap();
-        let sequence = written(
-            HeaderForm::OneByte,
-            &[
-                element(1, &[0x10]),
-                element(
-                    14,
-                    &[
-                        0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
-                        0x2c, 0x2d, 0x2e, 0x2f,
-                    ],
-                ),
-                element(7, &[0x30, 0x31]),
-            ],
-        );
+        let [(header_form, elements), ..] = elements_aiortc_wrote();
+        let sequence = written(header_form, &elements);
         let packet = RtpPacket {
             header_extension: Some(sequence.as_header_extension()),
             ..decoded
