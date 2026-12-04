@@ -56,6 +56,19 @@ impl TryFrom<ExtensionProfile> for HeaderForm {
     }
 }
 
+impl From<HeaderForm> for ExtensionProfile {
+    /// The first 16 bits of a header extension in the header form
+    /// `header_form`.
+    fn from(header_form: HeaderForm) -> Self {
+        Self::from(match header_form {
+            HeaderForm::OneByte => ONE_BYTE_HEADER_FORM,
+            HeaderForm::TwoByte { appbits } => {
+                TWO_BYTE_HEADER_FORM << APPBITS_WIDTH | u16::from(appbits.get())
+            }
+        })
+    }
+}
+
 /// The first 16 bits of a header extension that is in neither the one-byte
 /// header form nor the two-byte header form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,6 +185,38 @@ mod tests {
                 Ok(HeaderForm::TwoByte {
                     appbits: Appbits(15)
                 }),
+            ]
+        );
+    }
+
+    /// RFC 8285 §4.2 and §4.3: 0xBEDE, and 0x100 followed by the appbits.
+    #[test]
+    fn header_form_gives_the_first_16_bits_that_indicate_it() {
+        let header_forms = [
+            HeaderForm::OneByte,
+            HeaderForm::TwoByte {
+                appbits: Appbits(0),
+            },
+            HeaderForm::TwoByte {
+                appbits: Appbits(5),
+            },
+            HeaderForm::TwoByte {
+                appbits: Appbits(15),
+            },
+        ];
+        assert_eq!(
+            header_forms.map(|header_form| {
+                let extension_profile = ExtensionProfile::from(header_form);
+                (
+                    extension_profile.get(),
+                    HeaderForm::try_from(extension_profile).unwrap(),
+                )
+            }),
+            [
+                (0xBEDE, header_forms[0]),
+                (0x1000, header_forms[1]),
+                (0x1005, header_forms[2]),
+                (0x100F, header_forms[3]),
             ]
         );
     }

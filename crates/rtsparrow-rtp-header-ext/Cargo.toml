@@ -14,3 +14,6 @@ rtsparrow-rtp = { path = "../rtsparrow-rtp" }
 
 [lints]
 workspace = true
+
+[features]
+alloc = []
