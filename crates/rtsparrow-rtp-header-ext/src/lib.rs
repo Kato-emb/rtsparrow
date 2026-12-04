@@ -9,5 +9,8 @@ pub use extension_element::{
     ExtensionElement, ExtensionElementData, ExtensionElementDataLengthOutOfRange, LocalIdentifier,
     LocalIdentifierZero,
 };
-pub use extension_elements::{ExtensionElements, TruncatedExtensionElement};
+pub use extension_elements::{
+    ExtensionElementSequenceRef, ExtensionElements, InvalidExtensionElementSequence,
+    TruncatedExtensionElement,
+};
 pub use header_form::{Appbits, AppbitsOutOfRange, HeaderForm, UnsupportedHeaderForm};
