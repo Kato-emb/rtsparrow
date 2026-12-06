@@ -7,7 +7,7 @@ use core::num::NonZeroU8;
 use crate::BufferTooSmall;
 use crate::codec::{Reader, Writer};
 
-pub(crate) mod header;
+mod header;
 mod header_extension;
 
 use header::PaddingAndExtensionBits;

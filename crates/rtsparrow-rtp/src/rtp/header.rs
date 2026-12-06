@@ -1,8 +1,8 @@
 use core::fmt;
 use core::ops::RangeInclusive;
 
-use crate::VERSION;
 use crate::codec::{Reader, Writer};
+use crate::{SsrcIdentifier, VERSION};
 
 /// The payload types that RFC 3550 §12 reserves: the octet of the marker and
 /// the payload type must avoid the values 200 and 201, which under the standard
@@ -322,32 +322,6 @@ impl From<u32> for Timestamp {
     }
 }
 
-/// The 32-bit number that identifies a synchronization source within an RTP
-/// session.
-///
-/// SSRC identifier, RFC 3550 §3
-///
-/// A CSRC identifier is the SSRC identifier of a contributing source, and has
-/// this type too.
-#[doc(alias = "SSRC")]
-#[doc(alias = "CSRC identifier")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SsrcIdentifier(u32);
-
-impl SsrcIdentifier {
-    /// The 32 bits.
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl From<u32> for SsrcIdentifier {
-    /// The SSRC identifier whose 32 bits are `bits`.
-    fn from(bits: u32) -> Self {
-        Self(bits)
-    }
-}
-
 /// The SSRC identifiers of the sources that contributed to a packet, at most
 /// 15.
 ///
@@ -369,7 +343,7 @@ impl CsrcList {
     /// identifiers of contributing sources.
     pub const fn new() -> Self {
         Self {
-            identifiers: [SsrcIdentifier(0); MAX_CSRC_COUNT],
+            identifiers: [SsrcIdentifier::new(0); MAX_CSRC_COUNT],
             len: 0,
         }
     }
@@ -470,22 +444,22 @@ mod tests {
     use alloc::vec;
 
     const SIXTEEN_IDENTIFIERS: [SsrcIdentifier; 16] = [
-        SsrcIdentifier(0x1111_1111),
-        SsrcIdentifier(0x2222_2222),
-        SsrcIdentifier(0x3333_3333),
-        SsrcIdentifier(0x4444_4444),
-        SsrcIdentifier(0x5555_5555),
-        SsrcIdentifier(0x6666_6666),
-        SsrcIdentifier(0x7777_7777),
-        SsrcIdentifier(0x8888_8888),
-        SsrcIdentifier(0x9999_9999),
-        SsrcIdentifier(0xaaaa_aaaa),
-        SsrcIdentifier(0xbbbb_bbbb),
-        SsrcIdentifier(0xcccc_cccc),
-        SsrcIdentifier(0xdddd_dddd),
-        SsrcIdentifier(0xeeee_eeee),
-        SsrcIdentifier(0xffff_ffff),
-        SsrcIdentifier(0x0000_0000),
+        SsrcIdentifier::new(0x1111_1111),
+        SsrcIdentifier::new(0x2222_2222),
+        SsrcIdentifier::new(0x3333_3333),
+        SsrcIdentifier::new(0x4444_4444),
+        SsrcIdentifier::new(0x5555_5555),
+        SsrcIdentifier::new(0x6666_6666),
+        SsrcIdentifier::new(0x7777_7777),
+        SsrcIdentifier::new(0x8888_8888),
+        SsrcIdentifier::new(0x9999_9999),
+        SsrcIdentifier::new(0xaaaa_aaaa),
+        SsrcIdentifier::new(0xbbbb_bbbb),
+        SsrcIdentifier::new(0xcccc_cccc),
+        SsrcIdentifier::new(0xdddd_dddd),
+        SsrcIdentifier::new(0xeeee_eeee),
+        SsrcIdentifier::new(0xffff_ffff),
+        SsrcIdentifier::new(0x0000_0000),
     ];
 
     fn identifiers(count: u8) -> &'static [SsrcIdentifier] {
@@ -528,7 +502,7 @@ mod tests {
     #[test]
     fn more_than_255_identifiers_are_refused_with_their_count() {
         for count in [256, 271] {
-            let identifiers = vec![SsrcIdentifier(0x1111_1111); count];
+            let identifiers = vec![SsrcIdentifier::from(0x1111_1111); count];
             assert_eq!(
                 CsrcList::try_from(identifiers.as_slice()),
                 Err(CsrcCountOutOfRange(count)),
@@ -539,8 +513,8 @@ mod tests {
 
     #[test]
     fn csrc_lists_are_equal_when_their_identifiers_are_in_the_same_order() {
-        let ordered = [SsrcIdentifier(1), SsrcIdentifier(2)];
-        let reversed = [SsrcIdentifier(2), SsrcIdentifier(1)];
+        let ordered = [SsrcIdentifier::from(1), SsrcIdentifier::from(2)];
+        let reversed = [SsrcIdentifier::from(2), SsrcIdentifier::from(1)];
         assert_eq!(
             CsrcList::try_from(ordered.as_slice()),
             CsrcList::try_from(ordered.as_slice())

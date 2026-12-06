@@ -12,9 +12,10 @@ use core::fmt;
 mod codec;
 mod ntp_timestamp;
 pub mod rtp;
+mod ssrc_identifier;
 
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
-pub use rtp::header::SsrcIdentifier;
+pub use ssrc_identifier::SsrcIdentifier;
 
 /// The version of RTP that RFC 3550 defines, which the version field of every
 /// RTP and RTCP packet holds.
