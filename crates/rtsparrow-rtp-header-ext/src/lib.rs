@@ -16,6 +16,5 @@ pub use extension_element::{
 pub use extension_element_sequence::{ExtensionElementDoesNotFit, ExtensionElementSequence};
 pub use extension_element_sequence::{
     ExtensionElementSequenceRef, ExtensionElements, InvalidExtensionElementSequence,
-    TruncatedExtensionElement,
 };
 pub use header_form::{Appbits, AppbitsOutOfRange, HeaderForm, UnsupportedHeaderForm};

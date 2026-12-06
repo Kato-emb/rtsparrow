@@ -134,7 +134,7 @@ impl<'a> Cursor<'a> {
     /// form, at a local identifier of 15 or at a local identifier of 0 with a
     /// length field greater than 0, before which the position stays. After an
     /// error, the position is not one to read on from.
-    fn next_element(&mut self) -> Option<Result<ExtensionElement<'a>, TruncatedExtensionElement>> {
+    fn next_element(&mut self) -> Option<Result<ExtensionElement<'a>, Error>> {
         // Every pass takes an octet from what is left, or returns, so the loop
         // ends by the time nothing is left.
         loop {
@@ -174,22 +174,32 @@ impl<'a> Cursor<'a> {
                         continue;
                     };
                     let Some(&length) = self.remaining().first() else {
-                        return Some(Err(TruncatedExtensionElement {
-                            position: self.position,
-                            requested: size_of::<u8>(),
-                            available: self.remaining().len(),
-                        }));
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "the position is at most the number of the octets, which a \
+                                      slice keeps at most isize::MAX, so one more fits a usize"
+                        )]
+                        let needed = self.position.checked_add(size_of::<u8>()).expect(
+                            "the octets up to the end of a two-byte header should fit a usize",
+                        );
+                        return Some(Err(Error::Truncated { needed }));
                     };
                     self.advance(size_of::<u8>());
                     (local_identifier, length)
                 }
             };
             let Some(data) = ExtensionElementData::from_prefix(self.remaining(), length) else {
-                return Some(Err(TruncatedExtensionElement {
-                    position: self.position,
-                    requested: usize::from(length),
-                    available: self.remaining().len(),
-                }));
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the position is at most the number of the octets, which a slice \
+                              keeps at most isize::MAX, and the length is at most u8::MAX, so the \
+                              sum fits a usize"
+                )]
+                let needed = self
+                    .position
+                    .checked_add(usize::from(length))
+                    .expect("the octets up to the end of an extension element should fit a usize");
+                return Some(Err(Error::Truncated { needed }));
             };
             self.advance(data.as_bytes().len());
             return Some(Ok(ExtensionElement {
@@ -297,69 +307,36 @@ impl fmt::Display for ExtensionElementDoesNotFit {
 #[cfg(feature = "alloc")]
 impl core::error::Error for ExtensionElementDoesNotFit {}
 
-/// An extension element that the header extension ends within.
-///
-/// Either, in the two-byte header form, the length field is missing after the
-/// local identifier, or, in either form, the length field gives more octets of
-/// data than are left.
+/// Why octets are not a sequence of extension elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TruncatedExtensionElement {
-    position: usize,
-    requested: usize,
-    available: usize,
+enum Error {
+    /// The octets end within an extension element: `needed` is the number of
+    /// octets up to the end of the element, or of its two-byte header when the
+    /// octets end before its length field.
+    Truncated { needed: usize },
 }
 
-impl TruncatedExtensionElement {
-    /// The number of octets of the header extension data before the field
-    /// that does not fit.
-    pub fn position(&self) -> usize {
-        self.position
-    }
-
-    /// The number of octets that the field takes.
-    pub fn requested(&self) -> usize {
-        self.requested
-    }
-
-    /// The number of octets left at the position.
-    pub fn available(&self) -> usize {
-        self.available
-    }
-}
-
-impl fmt::Display for TruncatedExtensionElement {
+impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "truncated extension element at octet {}, requested {}, available {}",
-            self.position, self.requested, self.available
-        )
+        match self {
+            Self::Truncated { needed } => write!(
+                formatter,
+                "truncated extension element: {needed} octets needed"
+            ),
+        }
     }
 }
 
-impl core::error::Error for TruncatedExtensionElement {}
+impl core::error::Error for Error {}
 
 #[cfg(test)]
+#[cfg(feature = "alloc")]
 mod tests {
     use super::*;
 
     extern crate alloc;
     use alloc::string::ToString;
 
-    #[test]
-    fn error_names_the_position_and_the_numbers_of_octets() {
-        let error = TruncatedExtensionElement {
-            position: 5,
-            requested: 17,
-            available: 3,
-        };
-        assert_eq!(
-            error.to_string(),
-            "truncated extension element at octet 5, requested 17, available 3"
-        );
-    }
-
-    #[cfg(feature = "alloc")]
     #[test]
     fn error_names_what_does_not_fit() {
         assert_eq!(
