@@ -1,10 +1,23 @@
+//! The RTP packet and its parts: the RTP header, the header extension, the
+//! payload and the padding.
+
 use core::fmt;
 use core::num::NonZeroU8;
 
+use crate::BufferTooSmall;
 use crate::codec::{Reader, Writer};
-use crate::header::{self, PaddingAndExtensionBits};
-use crate::header_extension;
-use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
+
+mod header;
+mod header_extension;
+
+use header::PaddingAndExtensionBits;
+pub use header::{
+    CsrcCountOutOfRange, CsrcList, Header, InvalidPayloadType, PayloadType, SequenceNumber,
+    Timestamp,
+};
+pub use header_extension::{
+    ExtensionProfile, HeaderExtension, HeaderExtensionData, InvalidHeaderExtensionDataLength,
+};
 
 /// One packet of the data that RTP transports: a header, the payload, and the
 /// parts that the header says may accompany them.
@@ -12,8 +25,8 @@ use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
 /// RTP packet, RFC 3550 §3
 ///
 /// The version of every RTP packet is [`VERSION`]. The packet gives the other
-/// fields of the RTP header (RFC 3550 §5.1): [`RtpPacket::padding_bit`]
-/// reports whether the packet has padding, and [`RtpPacket::extension_bit`]
+/// fields of the RTP header (RFC 3550 §5.1): [`Packet::padding_bit`]
+/// reports whether the packet has padding, and [`Packet::extension_bit`]
 /// whether it has a header extension. Every
 /// combination of the parts is a valid RTP packet, an empty payload among them.
 ///
@@ -24,19 +37,19 @@ use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
     reason = "the RTP packet gains parts only with a new version of RTP"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpPacket<'a> {
+pub struct Packet<'a> {
     /// The RTP header.
-    pub header: RtpHeader,
+    pub header: Header,
     /// The header extension that follows the RTP header, if the packet has
     /// one.
     pub header_extension: Option<HeaderExtension<'a>>,
     /// The data that the packet transports.
-    pub payload: RtpPayload<'a>,
+    pub payload: Payload<'a>,
     /// The padding octets at the end, if the packet has padding.
     pub padding: Option<Padding>,
 }
 
-impl<'a> RtpPacket<'a> {
+impl<'a> Packet<'a> {
     /// Reads `input` as one RTP packet, from its first octet to its last.
     ///
     /// The payload and the data of the header extension borrow `input`. Of
@@ -45,20 +58,14 @@ impl<'a> RtpPacket<'a> {
     ///
     /// # Errors
     ///
-    /// [`InvalidRtpPacket`] if `input` is not an RTP packet.
-    pub fn decode(input: &'a [u8]) -> Result<Self, InvalidRtpPacket> {
+    /// [`Error`] if `input` is not an RTP packet.
+    pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
         let found = input.len();
         let mut reader = Reader::new(input);
-        let (header, bits) = RtpHeader::read(&mut reader).map_err(|error| match error {
-            header::Error::Truncated { needed } => {
-                InvalidRtpPacket::TruncatedHeader { needed, found }
-            }
-            header::Error::UnsupportedVersion(version) => {
-                InvalidRtpPacket::UnsupportedVersion(version)
-            }
-            header::Error::ReservedPayloadType(error) => {
-                InvalidRtpPacket::ReservedPayloadType(error)
-            }
+        let (header, bits) = Header::read(&mut reader).map_err(|error| match error {
+            header::Error::Truncated { needed } => Error::TruncatedHeader { needed, found },
+            header::Error::UnsupportedVersion(version) => Error::UnsupportedVersion(version),
+            header::Error::ReservedPayloadType(error) => Error::ReservedPayloadType(error),
         })?;
 
         let header_extension = if bits.extension_bit {
@@ -76,7 +83,7 @@ impl<'a> RtpPacket<'a> {
                 let needed = header.encoded_len().checked_add(extension_needed).expect(
                     "the octets of an RTP header and a header extension should fit a usize",
                 );
-                InvalidRtpPacket::TruncatedHeaderExtension { needed, found }
+                Error::TruncatedHeaderExtension { needed, found }
             })?;
             Some(extension)
         } else {
@@ -85,8 +92,8 @@ impl<'a> RtpPacket<'a> {
 
         let rest = reader.rest();
         let (payload, padding) = if bits.padding_bit {
-            let &octet_count = rest.last().ok_or(InvalidRtpPacket::MissingPadding)?;
-            let invalid = InvalidRtpPacket::InvalidPaddingOctetCount(octet_count);
+            let &octet_count = rest.last().ok_or(Error::MissingPadding)?;
+            let invalid = Error::InvalidPaddingOctetCount(octet_count);
             let padding = NonZeroU8::new(octet_count).ok_or(invalid)?;
             let payload = rest
                 .len()
@@ -101,14 +108,14 @@ impl<'a> RtpPacket<'a> {
         Ok(Self {
             header,
             header_extension,
-            payload: RtpPayload(payload),
+            payload: Payload(payload),
             padding,
         })
     }
 }
 
-impl RtpPacket<'_> {
-    /// The number of octets that [`RtpPacket::encode`] writes.
+impl Packet<'_> {
+    /// The number of octets that [`Packet::encode`] writes.
     pub fn encoded_len(&self) -> usize {
         #[expect(
             clippy::expect_used,
@@ -132,18 +139,18 @@ impl RtpPacket<'_> {
         encoded_len
     }
 
-    /// Writes the packet into the first [`RtpPacket::encoded_len`] octets of
+    /// Writes the packet into the first [`Packet::encoded_len`] octets of
     /// `buffer`, and leaves the octets after them as they were.
     ///
     /// The padding is written as zeros, then the octet that holds their
-    /// number. A packet that [`RtpPacket::decode`] read from some octets is
+    /// number. A packet that [`Packet::decode`] read from some octets is
     /// written as those octets, but for the octets of its padding before the
     /// last, which are written as zeros.
     ///
     /// # Errors
     ///
     /// [`BufferTooSmall`] if `buffer` is shorter than
-    /// [`RtpPacket::encoded_len`]. Nothing is then written into `buffer`.
+    /// [`Packet::encoded_len`]. Nothing is then written into `buffer`.
     pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
         if buffer.len() < self.encoded_len() {
             return Err(BufferTooSmall);
@@ -167,14 +174,14 @@ impl RtpPacket<'_> {
     }
 
     /// Whether the packet has padding octets at the end: whether
-    /// [`padding`](RtpPacket::padding) is present.
+    /// [`padding`](Packet::padding) is present.
     #[doc(alias = "P")]
     pub fn padding_bit(&self) -> bool {
         self.padding.is_some()
     }
 
     /// Whether the RTP header is followed by a header extension: whether
-    /// [`header_extension`](RtpPacket::header_extension) is present.
+    /// [`header_extension`](Packet::header_extension) is present.
     #[doc(alias = "X")]
     pub fn extension_bit(&self) -> bool {
         self.header_extension.is_some()
@@ -190,26 +197,26 @@ impl RtpPacket<'_> {
 /// when their octets are.
 #[doc(alias = "payload data")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpPayload<'a>(&'a [u8]);
+pub struct Payload<'a>(&'a [u8]);
 
-impl<'a> RtpPayload<'a> {
+impl<'a> Payload<'a> {
     /// The octets.
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
     }
 }
 
-impl<'a> From<&'a [u8]> for RtpPayload<'a> {
+impl<'a> From<&'a [u8]> for Payload<'a> {
     /// The payload of the octets `octets`.
     fn from(octets: &'a [u8]) -> Self {
         Self(octets)
     }
 }
 
-impl fmt::Debug for RtpPayload<'_> {
+impl fmt::Debug for Payload<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RtpPayload")
+            .debug_struct("Payload")
             .field("len", &self.0.len())
             .finish()
     }
@@ -276,23 +283,10 @@ impl TryFrom<u8> for Padding {
     }
 }
 
-/// A buffer too small for what was to be written into it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct BufferTooSmall;
-
-impl fmt::Display for BufferTooSmall {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("buffer too small")
-    }
-}
-
-impl core::error::Error for BufferTooSmall {}
-
 /// Why a sequence of octets is not an RTP packet.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InvalidRtpPacket {
+pub enum Error {
     /// The octets end before the RTP header does: its first twelve octets,
     /// then the CSRC identifiers that the CSRC count gives.
     TruncatedHeader {
@@ -327,7 +321,7 @@ pub enum InvalidRtpPacket {
     InvalidPaddingOctetCount(u8),
 }
 
-impl fmt::Display for InvalidRtpPacket {
+impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedHeader { needed, found } => write!(
@@ -348,7 +342,7 @@ impl fmt::Display for InvalidRtpPacket {
     }
 }
 
-impl core::error::Error for InvalidRtpPacket {
+impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ReservedPayloadType(error) => Some(error),
@@ -364,10 +358,7 @@ impl core::error::Error for InvalidRtpPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        CsrcList, ExtensionProfile, HeaderExtensionData, PayloadType, RtpTimestamp, SequenceNumber,
-        SsrcIdentifier,
-    };
+    use crate::SsrcIdentifier;
 
     extern crate alloc;
     use alloc::format;
@@ -387,14 +378,14 @@ mod tests {
         header_extension: Option<&'a [u8]>,
         payload: &'a [u8],
         padding_octet_count: Option<u8>,
-    ) -> RtpPacket<'a> {
+    ) -> Packet<'a> {
         let csrc_list: Vec<SsrcIdentifier> = (1..=csrc_count).map(SsrcIdentifier::from).collect();
-        RtpPacket {
-            header: RtpHeader {
+        Packet {
+            header: Header {
                 marker: false,
                 payload_type: PayloadType::try_from(0).unwrap(),
                 sequence_number: SequenceNumber::from(sequence_number),
-                timestamp: RtpTimestamp::from(160 * u32::from(sequence_number)),
+                timestamp: Timestamp::from(160 * u32::from(sequence_number)),
                 ssrc: SsrcIdentifier::from(0x0a0b_0c0d),
                 csrc_list: CsrcList::try_from(csrc_list.as_slice()).unwrap(),
             },
@@ -402,7 +393,7 @@ mod tests {
                 extension_profile: ExtensionProfile::from(0xbede),
                 data: HeaderExtensionData::try_from(data).unwrap(),
             }),
-            payload: RtpPayload::from(payload),
+            payload: Payload::from(payload),
             padding: padding_octet_count.map(|octet_count| Padding::try_from(octet_count).unwrap()),
         }
     }
@@ -490,21 +481,18 @@ mod tests {
         let octets = [0xaa, 0xbb];
         let copy = octets;
         assert_eq!(
-            RtpPayload::from(octets.as_slice()),
-            RtpPayload::from(copy.as_slice())
+            Payload::from(octets.as_slice()),
+            Payload::from(copy.as_slice())
         );
         assert_ne!(
-            RtpPayload::from(octets.as_slice()),
-            RtpPayload::from([0xaa, 0xbc].as_slice())
+            Payload::from(octets.as_slice()),
+            Payload::from([0xaa, 0xbc].as_slice())
         );
         // The payload of `fixtures/aiortc/packets/0002.bin` is empty.
         let empty: [u8; 0] = [];
+        assert_eq!(Payload::from(empty.as_slice()).as_bytes(), empty.as_slice());
         assert_eq!(
-            RtpPayload::from(empty.as_slice()).as_bytes(),
-            empty.as_slice()
-        );
-        assert_eq!(
-            RtpPayload::from(octets.as_slice()).as_bytes(),
+            Payload::from(octets.as_slice()).as_bytes(),
             octets.as_slice()
         );
     }
@@ -512,8 +500,8 @@ mod tests {
     #[test]
     fn debug_of_payload_prints_its_length_and_not_its_octets() {
         assert_eq!(
-            format!("{:?}", RtpPayload::from([0xab; 160].as_slice())),
-            "RtpPayload { len: 160 }"
+            format!("{:?}", Payload::from([0xab; 160].as_slice())),
+            "Payload { len: 160 }"
         );
     }
 
@@ -538,12 +526,12 @@ mod tests {
     /// Checks, for the packet in `input` that `label` names, that `input`
     /// reads as `expected`, and that `expected` has the length of `input` and
     /// writes exactly `input` into a buffer of that length.
-    fn assert_reads_and_writes(label: &str, input: &[u8], expected: RtpPacket<'_>) {
+    fn assert_reads_and_writes(label: &str, input: &[u8], expected: Packet<'_>) {
         let mut output = vec![0xee; input.len()];
         let result = expected.encode(&mut output);
         assert_eq!(
             (
-                RtpPacket::decode(input),
+                Packet::decode(input),
                 expected.encoded_len(),
                 result,
                 output.as_slice()
@@ -581,18 +569,18 @@ mod tests {
         extension_data: &'a [u8],
         payload: &'a [u8],
         padding: Option<Padding>,
-    ) -> RtpPacket<'a> {
+    ) -> Packet<'a> {
         let csrc_list: Vec<SsrcIdentifier> = csrc_list
             .iter()
             .copied()
             .map(SsrcIdentifier::from)
             .collect();
-        RtpPacket {
-            header: RtpHeader {
+        Packet {
+            header: Header {
                 marker: false,
                 payload_type: PayloadType::try_from(96).unwrap(),
                 sequence_number: SequenceNumber::from(sequence_number),
-                timestamp: RtpTimestamp::from(0x0102_0304),
+                timestamp: Timestamp::from(0x0102_0304),
                 ssrc: SsrcIdentifier::from(0x0a0b_0c0d),
                 csrc_list: CsrcList::try_from(csrc_list.as_slice()).unwrap(),
             },
@@ -600,7 +588,7 @@ mod tests {
                 extension_profile: ExtensionProfile::from(extension_profile),
                 data: HeaderExtensionData::try_from(extension_data).unwrap(),
             }),
-            payload: RtpPayload::from(payload),
+            payload: Payload::from(payload),
             padding,
         }
     }
@@ -666,7 +654,7 @@ mod tests {
         let mut output = vec![0xee; input.len()];
         let result = expected.encode(&mut output);
         assert_eq!(
-            (RtpPacket::decode(input), padding, result, output.as_slice()),
+            (Packet::decode(input), padding, result, output.as_slice()),
             (
                 Ok(expected),
                 [0xd8, 0x7d, 0x03].as_slice(),
@@ -718,18 +706,18 @@ mod tests {
         sequence_number: u16,
         timestamp: u32,
         ssrc: u32,
-    ) -> RtpPacket<'_> {
-        RtpPacket {
-            header: RtpHeader {
+    ) -> Packet<'_> {
+        Packet {
+            header: Header {
                 marker,
                 payload_type: PayloadType::try_from(payload_type).unwrap(),
                 sequence_number: SequenceNumber::from(sequence_number),
-                timestamp: RtpTimestamp::from(timestamp),
+                timestamp: Timestamp::from(timestamp),
                 ssrc: SsrcIdentifier::from(ssrc),
                 csrc_list: CsrcList::new(),
             },
             header_extension: None,
-            payload: RtpPayload::from(
+            payload: Payload::from(
                 input
                     .get(12..)
                     .and_then(|after_header| after_header.get(..payload_length))
@@ -873,8 +861,8 @@ mod tests {
     fn rtcp_sender_and_receiver_reports_are_refused_as_reserved_payload_types() {
         for (file, input, payload_type) in RTCP_SENDER_AND_RECEIVER_REPORTS {
             assert_eq!(
-                RtpPacket::decode(input),
-                Err(InvalidRtpPacket::ReservedPayloadType(
+                Packet::decode(input),
+                Err(Error::ReservedPayloadType(
                     PayloadType::try_from(payload_type).unwrap_err()
                 )),
                 "{file}"
@@ -888,8 +876,8 @@ mod tests {
         for length in 0..12 {
             for packet in [RTPDEC_0000, version_0.as_slice()] {
                 assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeader {
+                    Packet::decode(truncated(packet, length)),
+                    Err(Error::TruncatedHeader {
                         needed: 12,
                         found: length
                     }),
@@ -905,8 +893,8 @@ mod tests {
             let packet = changed(RTPDEC_0001, 0, |octet| octet & 0x3f | version << 6);
             for length in [12, packet.len()] {
                 assert_eq!(
-                    RtpPacket::decode(truncated(&packet, length)),
-                    Err(InvalidRtpPacket::UnsupportedVersion(version)),
+                    Packet::decode(truncated(&packet, length)),
+                    Err(Error::UnsupportedVersion(version)),
                     "{version} {length}"
                 );
             }
@@ -921,8 +909,8 @@ mod tests {
         for length in 12..72 {
             for packet in [RTPDEC_0001, reserved.as_slice()] {
                 assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeader {
+                    Packet::decode(truncated(packet, length)),
+                    Err(Error::TruncatedHeader {
                         needed: 72,
                         found: length
                     }),
@@ -931,7 +919,7 @@ mod tests {
             }
         }
         assert_eq!(
-            RtpPacket::decode(truncated(RTPDEC_0001, 72)),
+            Packet::decode(truncated(RTPDEC_0001, 72)),
             Ok(rtpdec_packet(2, 15, None, &[], None))
         );
     }
@@ -943,8 +931,8 @@ mod tests {
         for (second_octet, payload_type) in [(72, 72), (73, 73), (200, 72), (201, 73)] {
             for packet in [RTPDEC_0000, with_extension_bit.as_slice()] {
                 assert_eq!(
-                    RtpPacket::decode(&changed(packet, 1, |_| second_octet)),
-                    Err(InvalidRtpPacket::ReservedPayloadType(
+                    Packet::decode(&changed(packet, 1, |_| second_octet)),
+                    Err(Error::ReservedPayloadType(
                         PayloadType::try_from(payload_type).unwrap_err()
                     )),
                     "{second_octet}"
@@ -964,8 +952,8 @@ mod tests {
             let needed = if length < 16 { 16 } else { 24 };
             for packet in [RTPDEC_0002, with_padding_bit.as_slice()] {
                 assert_eq!(
-                    RtpPacket::decode(truncated(packet, length)),
-                    Err(InvalidRtpPacket::TruncatedHeaderExtension {
+                    Packet::decode(truncated(packet, length)),
+                    Err(Error::TruncatedHeaderExtension {
                         needed,
                         found: length
                     }),
@@ -974,7 +962,7 @@ mod tests {
             }
         }
         assert_eq!(
-            RtpPacket::decode(truncated(RTPDEC_0002, 24)),
+            Packet::decode(truncated(RTPDEC_0002, 24)),
             Ok(rtpdec_packet(
                 3,
                 0,
@@ -990,8 +978,8 @@ mod tests {
     fn the_padding_bit_with_no_octet_after_the_header_is_missing_padding() {
         for packet in [truncated(RTPDEC_0000, 20), truncated(RTPDEC_0002, 24)] {
             assert_eq!(
-                RtpPacket::decode(&changed(packet, 0, |octet| octet | 0x20)),
-                Err(InvalidRtpPacket::MissingPadding)
+                Packet::decode(&changed(packet, 0, |octet| octet | 0x20)),
+                Err(Error::MissingPadding)
             );
         }
     }
@@ -1008,8 +996,8 @@ mod tests {
             (RTPDEC_0005, 11),
         ] {
             assert_eq!(
-                RtpPacket::decode(&with_last_octet(packet, octet_count)),
-                Err(InvalidRtpPacket::InvalidPaddingOctetCount(octet_count)),
+                Packet::decode(&with_last_octet(packet, octet_count)),
+                Err(Error::InvalidPaddingOctetCount(octet_count)),
                 "{octet_count}"
             );
         }
@@ -1021,7 +1009,7 @@ mod tests {
     fn padding_may_take_every_octet_after_the_header_and_leave_the_payload_empty() {
         let only_padding = with_last_octet(RTPDEC_0005, 10);
         let expected = rtpdec_packet(6, 2, Some(&[9, 9, 9, 9]), &[], Some(10));
-        assert_eq!(RtpPacket::decode(&only_padding), Ok(expected));
+        assert_eq!(Packet::decode(&only_padding), Ok(expected));
     }
 
     /// 0001 cut within its first CSRC identifier, and 0002 within the data
@@ -1030,21 +1018,17 @@ mod tests {
     fn each_reason_names_what_is_wrong_and_a_reserved_payload_type_is_its_source() {
         use core::error::Error as _;
         let reserved = PayloadType::try_from(72).unwrap_err();
-        let within_header = RtpPacket::decode(truncated(RTPDEC_0001, 14)).unwrap_err();
-        let within_header_extension = RtpPacket::decode(truncated(RTPDEC_0002, 20)).unwrap_err();
+        let within_header = Packet::decode(truncated(RTPDEC_0001, 14)).unwrap_err();
+        let within_header_extension = Packet::decode(truncated(RTPDEC_0002, 20)).unwrap_err();
         let cases = [
             (
                 within_header,
                 "truncated RTP header: 72 octets needed, 14 found",
                 None,
             ),
+            (Error::UnsupportedVersion(1), "unsupported version 1", None),
             (
-                InvalidRtpPacket::UnsupportedVersion(1),
-                "unsupported version 1",
-                None,
-            ),
-            (
-                InvalidRtpPacket::ReservedPayloadType(reserved),
+                Error::ReservedPayloadType(reserved),
                 "invalid payload type",
                 Some("reserved payload type 72"),
             ),
@@ -1054,12 +1038,12 @@ mod tests {
                 None,
             ),
             (
-                InvalidRtpPacket::MissingPadding,
+                Error::MissingPadding,
                 "padding bit set with no padding octet",
                 None,
             ),
             (
-                InvalidRtpPacket::InvalidPaddingOctetCount(9),
+                Error::InvalidPaddingOctetCount(9),
                 "invalid padding octet count 9",
                 None,
             ),
@@ -1070,11 +1054,6 @@ mod tests {
                 (text.to_string(), source.map(ToString::to_string))
             );
         }
-    }
-
-    #[test]
-    fn a_buffer_too_small_says_so() {
-        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
     }
 
     /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header

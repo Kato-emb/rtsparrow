@@ -5,7 +5,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_main};
-use rtsparrow_rtp::RtpPacket;
+use rtsparrow_rtp::rtp;
 
 /// The packets, by the name of their case.
 const PACKETS: [(&str, &[u8]); 2] = [
@@ -23,7 +23,7 @@ fn decode(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("decode");
     for (case, input) in PACKETS {
         group.bench_function(case, |bencher| {
-            bencher.iter(|| RtpPacket::decode(black_box(input)));
+            bencher.iter(|| rtp::Packet::decode(black_box(input)));
         });
     }
     group.finish();
@@ -36,7 +36,7 @@ fn encode(criterion: &mut Criterion) {
             clippy::unwrap_used,
             reason = "the unit tests read every packet here, and a benchmark has no error to return"
         )]
-        let packet = RtpPacket::decode(input).unwrap();
+        let packet = rtp::Packet::decode(input).unwrap();
         let mut output = vec![0; input.len()];
         group.bench_function(case, |bencher| {
             bencher.iter(|| {

@@ -1,8 +1,8 @@
 use core::fmt;
 use core::ops::RangeInclusive;
 
-use crate::VERSION;
 use crate::codec::{Reader, Writer};
+use crate::{SsrcIdentifier, VERSION};
 
 /// The payload types that RFC 3550 §12 reserves: the octet of the marker and
 /// the payload type must avoid the values 200 and 201, which under the standard
@@ -53,20 +53,20 @@ const OCTETS_PER_IDENTIFIER: usize = 4;
 /// It holds the fields of RFC 3550 §5.1 but four. The version is [`VERSION`].
 /// The CSRC count is the [`CsrcList::len`] of `csrc_list`. The padding bit and
 /// the extension bit tell whether the packet has padding and a header
-/// extension, which lie outside the header: [`RtpPacket::padding_bit`] and
-/// [`RtpPacket::extension_bit`] report them. Every combination of the fields
+/// extension, which lie outside the header: [`Packet::padding_bit`] and
+/// [`Packet::extension_bit`] report them. Every combination of the fields
 /// is a valid RTP header.
 ///
 /// [`VERSION`]: crate::VERSION
-/// [`RtpPacket::padding_bit`]: crate::RtpPacket::padding_bit
-/// [`RtpPacket::extension_bit`]: crate::RtpPacket::extension_bit
+/// [`Packet::padding_bit`]: crate::rtp::Packet::padding_bit
+/// [`Packet::extension_bit`]: crate::rtp::Packet::extension_bit
 #[doc(alias = "RTP data header")]
 #[expect(
     clippy::exhaustive_structs,
     reason = "the RTP header gains fields only with a new version of RTP (RFC 3550 §5.3)"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpHeader {
+pub struct Header {
     /// The marker; a profile defines what it marks.
     #[doc(alias = "M")]
     pub marker: bool,
@@ -76,14 +76,14 @@ pub struct RtpHeader {
     /// The position of the packet in the order its source sent it.
     pub sequence_number: SequenceNumber,
     /// The sampling instant of the first octet of the payload.
-    pub timestamp: RtpTimestamp,
+    pub timestamp: Timestamp,
     /// The synchronization source of the packet.
     pub ssrc: SsrcIdentifier,
     /// The contributing sources of the payload.
     pub csrc_list: CsrcList,
 }
 
-impl RtpHeader {
+impl Header {
     /// Reads an RTP header, with the padding bit and the extension bit that
     /// its first octet holds.
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, PaddingAndExtensionBits), Error> {
@@ -127,7 +127,7 @@ impl RtpHeader {
             marker: second_octet & MARKER_BIT != 0,
             payload_type,
             sequence_number: SequenceNumber::from(sequence_number),
-            timestamp: RtpTimestamp::from(timestamp),
+            timestamp: Timestamp::from(timestamp),
             ssrc: SsrcIdentifier::from(ssrc),
             csrc_list,
         };
@@ -306,43 +306,17 @@ impl From<u16> for SequenceNumber {
 /// It wraps around to zero after 2^32 - 1, so RTP timestamps have no order.
 #[doc(alias = "timestamp")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpTimestamp(u32);
+pub struct Timestamp(u32);
 
-impl RtpTimestamp {
+impl Timestamp {
     /// The 32 bits.
     pub fn get(self) -> u32 {
         self.0
     }
 }
 
-impl From<u32> for RtpTimestamp {
+impl From<u32> for Timestamp {
     /// The RTP timestamp whose 32 bits are `bits`.
-    fn from(bits: u32) -> Self {
-        Self(bits)
-    }
-}
-
-/// The 32-bit number that identifies a synchronization source within an RTP
-/// session.
-///
-/// SSRC identifier, RFC 3550 §3
-///
-/// A CSRC identifier is the SSRC identifier of a contributing source, and has
-/// this type too.
-#[doc(alias = "SSRC")]
-#[doc(alias = "CSRC identifier")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SsrcIdentifier(u32);
-
-impl SsrcIdentifier {
-    /// The 32 bits.
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl From<u32> for SsrcIdentifier {
-    /// The SSRC identifier whose 32 bits are `bits`.
     fn from(bits: u32) -> Self {
         Self(bits)
     }
@@ -369,7 +343,7 @@ impl CsrcList {
     /// identifiers of contributing sources.
     pub const fn new() -> Self {
         Self {
-            identifiers: [SsrcIdentifier(0); MAX_CSRC_COUNT],
+            identifiers: [SsrcIdentifier::new(0); MAX_CSRC_COUNT],
             len: 0,
         }
     }
@@ -470,22 +444,22 @@ mod tests {
     use alloc::vec;
 
     const SIXTEEN_IDENTIFIERS: [SsrcIdentifier; 16] = [
-        SsrcIdentifier(0x1111_1111),
-        SsrcIdentifier(0x2222_2222),
-        SsrcIdentifier(0x3333_3333),
-        SsrcIdentifier(0x4444_4444),
-        SsrcIdentifier(0x5555_5555),
-        SsrcIdentifier(0x6666_6666),
-        SsrcIdentifier(0x7777_7777),
-        SsrcIdentifier(0x8888_8888),
-        SsrcIdentifier(0x9999_9999),
-        SsrcIdentifier(0xaaaa_aaaa),
-        SsrcIdentifier(0xbbbb_bbbb),
-        SsrcIdentifier(0xcccc_cccc),
-        SsrcIdentifier(0xdddd_dddd),
-        SsrcIdentifier(0xeeee_eeee),
-        SsrcIdentifier(0xffff_ffff),
-        SsrcIdentifier(0x0000_0000),
+        SsrcIdentifier::new(0x1111_1111),
+        SsrcIdentifier::new(0x2222_2222),
+        SsrcIdentifier::new(0x3333_3333),
+        SsrcIdentifier::new(0x4444_4444),
+        SsrcIdentifier::new(0x5555_5555),
+        SsrcIdentifier::new(0x6666_6666),
+        SsrcIdentifier::new(0x7777_7777),
+        SsrcIdentifier::new(0x8888_8888),
+        SsrcIdentifier::new(0x9999_9999),
+        SsrcIdentifier::new(0xaaaa_aaaa),
+        SsrcIdentifier::new(0xbbbb_bbbb),
+        SsrcIdentifier::new(0xcccc_cccc),
+        SsrcIdentifier::new(0xdddd_dddd),
+        SsrcIdentifier::new(0xeeee_eeee),
+        SsrcIdentifier::new(0xffff_ffff),
+        SsrcIdentifier::new(0x0000_0000),
     ];
 
     fn identifiers(count: u8) -> &'static [SsrcIdentifier] {
@@ -528,7 +502,7 @@ mod tests {
     #[test]
     fn more_than_255_identifiers_are_refused_with_their_count() {
         for count in [256, 271] {
-            let identifiers = vec![SsrcIdentifier(0x1111_1111); count];
+            let identifiers = vec![SsrcIdentifier::from(0x1111_1111); count];
             assert_eq!(
                 CsrcList::try_from(identifiers.as_slice()),
                 Err(CsrcCountOutOfRange(count)),
@@ -539,8 +513,8 @@ mod tests {
 
     #[test]
     fn csrc_lists_are_equal_when_their_identifiers_are_in_the_same_order() {
-        let ordered = [SsrcIdentifier(1), SsrcIdentifier(2)];
-        let reversed = [SsrcIdentifier(2), SsrcIdentifier(1)];
+        let ordered = [SsrcIdentifier::from(1), SsrcIdentifier::from(2)];
+        let reversed = [SsrcIdentifier::from(2), SsrcIdentifier::from(1)];
         assert_eq!(
             CsrcList::try_from(ordered.as_slice()),
             CsrcList::try_from(ordered.as_slice())
@@ -572,7 +546,7 @@ mod tests {
             ),
         ];
         for (octets, text, source) in cases {
-            let error = RtpHeader::read(&mut Reader::new(octets)).unwrap_err();
+            let error = Header::read(&mut Reader::new(octets)).unwrap_err();
             assert_eq!(
                 (error.to_string(), error.source().map(ToString::to_string)),
                 (text.to_string(), source.map(ToString::to_string))

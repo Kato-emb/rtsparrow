@@ -1,6 +1,6 @@
 use core::fmt;
 
-use rtsparrow_rtp::ExtensionProfile;
+use rtsparrow_rtp::rtp::ExtensionProfile;
 
 /// The number of bits in the appbits field.
 const APPBITS_WIDTH: u32 = 4;

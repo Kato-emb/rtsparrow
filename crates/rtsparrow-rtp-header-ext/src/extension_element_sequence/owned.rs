@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use rtsparrow_rtp::{ExtensionProfile, HeaderExtension, HeaderExtensionData};
+use rtsparrow_rtp::rtp::{ExtensionProfile, HeaderExtension, HeaderExtensionData};
 
 use super::{Cursor, ElementHeader, ExtensionElementDoesNotFit, ExtensionElements};
 use crate::extension_element::ExtensionElement;
@@ -152,7 +152,7 @@ mod tests {
     use alloc::format;
     use alloc::vec;
 
-    use rtsparrow_rtp::RtpPacket;
+    use rtsparrow_rtp::rtp;
 
     use crate::extension_element::{ExtensionElementData, LocalIdentifier};
     use crate::header_form::Appbits;
@@ -288,10 +288,10 @@ mod tests {
     #[test]
     fn rtp_packet_with_the_written_header_extension_encodes_to_the_packet_aiortc_wrote() {
         let octets = include_bytes!("../../../../fixtures/aiortc/packets/0000.bin");
-        let decoded = RtpPacket::decode(octets).unwrap();
+        let decoded = rtp::Packet::decode(octets).unwrap();
         let [(header_form, elements), ..] = elements_aiortc_wrote();
         let sequence = written(header_form, &elements);
-        let packet = RtpPacket {
+        let packet = rtp::Packet {
             header_extension: Some(sequence.as_header_extension()),
             ..decoded
         };

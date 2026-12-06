@@ -1,6 +1,6 @@
 use core::fmt;
 
-use rtsparrow_rtp::HeaderExtension;
+use rtsparrow_rtp::rtp::HeaderExtension;
 
 use super::{Cursor, Error, ExtensionElements};
 use crate::extension_element::ExtensionElement;
@@ -18,11 +18,11 @@ use crate::header_form::{HeaderForm, UnsupportedHeaderForm};
 /// equal when their header forms and those octets are.
 ///
 /// ```
-/// use rtsparrow_rtp::RtpPacket;
+/// use rtsparrow_rtp::rtp;
 /// use rtsparrow_rtp_header_ext::ExtensionElementSequenceRef;
 ///
 /// # fn read(octets: &[u8]) -> Result<(), Box<dyn core::error::Error>> {
-/// let packet = RtpPacket::decode(octets)?;
+/// let packet = rtp::Packet::decode(octets)?;
 /// if let Some(header_extension) = packet.header_extension {
 ///     let sequence = ExtensionElementSequenceRef::try_from(header_extension)?;
 ///     println!("{:?}", sequence.header_form());
@@ -153,7 +153,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::error::Error;
 
-    use rtsparrow_rtp::{ExtensionProfile, HeaderExtensionData, RtpPacket};
+    use rtsparrow_rtp::rtp::{self, ExtensionProfile, HeaderExtensionData};
 
     use crate::extension_element::{ExtensionElementData, LocalIdentifier};
     use crate::header_form::Appbits;
@@ -175,7 +175,10 @@ mod tests {
     /// The header form and every extension element of the header extension of
     /// `packet`.
     fn read_packet(packet: &[u8]) -> (HeaderForm, Vec<ExtensionElement<'_>>) {
-        let header_extension = RtpPacket::decode(packet).unwrap().header_extension.unwrap();
+        let header_extension = rtp::Packet::decode(packet)
+            .unwrap()
+            .header_extension
+            .unwrap();
         let sequence = ExtensionElementSequenceRef::try_from(header_extension).unwrap();
         (
             sequence.header_form(),

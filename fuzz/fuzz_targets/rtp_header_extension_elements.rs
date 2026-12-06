@@ -11,14 +11,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::RtpPacket;
+use rtsparrow_rtp::rtp;
 use rtsparrow_rtp_header_ext::{
     Appbits, ExtensionElementSequence, ExtensionElementSequenceRef, HeaderForm,
     InvalidExtensionElementSequence,
 };
 
 fuzz_target!(|input: &[u8]| {
-    let Some(header_extension) = RtpPacket::decode(input)
+    let Some(header_extension) = rtp::Packet::decode(input)
         .ok()
         .and_then(|packet| packet.header_extension)
     else {

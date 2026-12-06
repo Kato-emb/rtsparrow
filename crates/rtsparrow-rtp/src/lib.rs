@@ -7,23 +7,15 @@
 #[cfg(feature = "std")]
 extern crate std;
 
-mod codec;
-mod header;
-mod header_extension;
-mod ntp_timestamp;
-mod packet;
+use core::fmt;
 
-pub use header::{
-    CsrcCountOutOfRange, CsrcList, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
-    SequenceNumber, SsrcIdentifier,
-};
-pub use header_extension::{
-    ExtensionProfile, HeaderExtension, HeaderExtensionData, InvalidHeaderExtensionDataLength,
-};
+mod codec;
+mod ntp_timestamp;
+pub mod rtp;
+mod ssrc_identifier;
+
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
-pub use packet::{
-    BufferTooSmall, InvalidRtpPacket, Padding, PaddingOctetCountZero, RtpPacket, RtpPayload,
-};
+pub use ssrc_identifier::SsrcIdentifier;
 
 /// The version of RTP that RFC 3550 defines, which the version field of every
 /// RTP and RTCP packet holds.
@@ -31,3 +23,29 @@ pub use packet::{
 /// version, RFC 3550 §5.1
 #[doc(alias = "V")]
 pub const VERSION: u8 = 2;
+
+/// A buffer too small for what was to be written into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct BufferTooSmall;
+
+impl fmt::Display for BufferTooSmall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("buffer too small")
+    }
+}
+
+impl core::error::Error for BufferTooSmall {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern crate alloc;
+    use alloc::string::ToString;
+
+    #[test]
+    fn a_buffer_too_small_says_so() {
+        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
+    }
+}
