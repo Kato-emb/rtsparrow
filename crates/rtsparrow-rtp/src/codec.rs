@@ -44,28 +44,45 @@ impl<'a> Reader<'a> {
     /// or `None` if fewer are left.
     fn read_aligned<const N: usize>(&mut self) -> Option<[u8; N]> {
         assert_aligned::<N>(self.position);
-        let end = self.position.checked_add(N)?;
-        let array = *self.octets.get(self.position..end)?.first_chunk::<N>()?;
-        self.position = end;
+        let octets = self.read_slice(N)?;
+        #[expect(
+            clippy::expect_used,
+            reason = "read_slice returns exactly the octets requested"
+        )]
+        let array = *octets
+            .first_chunk::<N>()
+            .expect("the octets read should be as many as requested");
         Some(array)
     }
 
     /// The next 16-bit integer field, or `None` if fewer than two octets are
     /// left.
+    ///
+    /// The field lies at a multiple of two octets from the first octet of the
+    /// packet; elsewhere, this panics.
     pub(crate) fn read_u16(&mut self) -> Option<u16> {
         self.read_aligned().map(u16::from_be_bytes)
     }
 
     /// The next 32-bit integer field, or `None` if fewer than four octets are
     /// left.
+    ///
+    /// The field lies at a multiple of four octets from the first octet of the
+    /// packet; elsewhere, this panics.
     pub(crate) fn read_u32(&mut self) -> Option<u32> {
         self.read_aligned().map(u32::from_be_bytes)
     }
 
     /// The next octet, or `None` if none is left.
     pub(crate) fn read_u8(&mut self) -> Option<u8> {
-        let &octet = self.octets.get(self.position)?;
-        self.position = self.position.checked_add(1)?;
+        let octets = self.read_slice(1)?;
+        #[expect(
+            clippy::expect_used,
+            reason = "read_slice returns exactly the octets requested"
+        )]
+        let &octet = octets
+            .first()
+            .expect("the octets read should be as many as requested");
         Some(octet)
     }
 
@@ -131,11 +148,17 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes a 16-bit integer field.
+    ///
+    /// The field lies at a multiple of two octets from the first octet of the
+    /// packet; elsewhere, this panics.
     pub(crate) fn write_u16(&mut self, value: u16) {
         self.write_aligned(value.to_be_bytes());
     }
 
     /// Writes a 32-bit integer field.
+    ///
+    /// The field lies at a multiple of four octets from the first octet of the
+    /// packet; elsewhere, this panics.
     pub(crate) fn write_u32(&mut self, value: u32) {
         self.write_aligned(value.to_be_bytes());
     }

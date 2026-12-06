@@ -33,14 +33,14 @@ pub struct HeaderExtension<'a> {
 impl<'a> HeaderExtension<'a> {
     /// Reads the header extension that `reader` is at: its first 16 bits, its
     /// length field, then the 32-bit words that the length field gives.
-    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, Truncated> {
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, Error> {
         let mut fields = || Some((reader.read_u16()?, reader.read_u16()?));
-        let (extension_profile, length) = fields().ok_or(Truncated {
+        let (extension_profile, length) = fields().ok_or(Error::Truncated {
             needed: OCTETS_PER_WORD,
         })?;
         let data = reader
             .read_slice(usize::from(length) * OCTETS_PER_WORD)
-            .ok_or(Truncated {
+            .ok_or(Error::Truncated {
                 needed: octets_with_words(length),
             })?;
         Ok(Self {
@@ -92,25 +92,29 @@ fn octets_with_words(length: u16) -> usize {
     octets
 }
 
-/// The octets end within the header extension, which takes `needed` octets:
-/// its first 16 bits and its length field, or those and the 32-bit words that
-/// the length field gives.
+/// Why octets are not a header extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Truncated {
-    pub(crate) needed: usize,
+pub(crate) enum Error {
+    /// The octets end within the header extension, which takes `needed`
+    /// octets: its first 16 bits and its length field, or those and the
+    /// 32-bit words that the length field gives.
+    Truncated { needed: usize },
 }
 
-impl fmt::Display for Truncated {
+impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "truncated header extension: {} octets needed",
-            self.needed
-        )
+        match self {
+            Self::Truncated { needed } => {
+                write!(
+                    formatter,
+                    "truncated header extension: {needed} octets needed"
+                )
+            }
+        }
     }
 }
 
-impl core::error::Error for Truncated {}
+impl core::error::Error for Error {}
 
 /// The first 16 bits of a header extension, whose format the profile under
 /// which the implementations are operating defines.

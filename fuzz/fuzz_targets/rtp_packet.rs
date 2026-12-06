@@ -51,7 +51,7 @@ fuzz_target!(|input: &[u8]| {
         .map_or(0, |extension| 4 + 4 * usize::from(extension.length()));
     let padding_length = packet
         .padding
-        .map_or(0, |padding| usize::from(padding.octet_count()));
+        .map_or(0, |padding| usize::from(padding.get()));
     assert_eq!(
         12 + 4 * csrc_count
             + header_extension_length
@@ -62,7 +62,7 @@ fuzz_target!(|input: &[u8]| {
 
     let mut expected = input.to_vec();
     if let Some(padding) = packet.padding {
-        assert_eq!(input.last(), Some(&padding.octet_count()));
+        assert_eq!(input.last(), Some(&padding.get()));
         let before_padding = input.len() - padding_length;
         expected[before_padding..input.len() - 1].fill(0);
     }

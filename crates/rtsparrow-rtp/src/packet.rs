@@ -3,6 +3,7 @@ use core::num::NonZeroU8;
 
 use crate::codec::{Reader, Writer};
 use crate::header::{self, PaddingAndExtensionBits};
+use crate::header_extension;
 use crate::{HeaderExtension, InvalidPayloadType, RtpHeader};
 
 /// One packet of the data that RTP transports: a header, the payload, and the
@@ -61,7 +62,10 @@ impl<'a> RtpPacket<'a> {
         })?;
 
         let header_extension = if bits.extension_bit {
-            let extension = HeaderExtension::read(&mut reader).map_err(|truncated| {
+            let extension = HeaderExtension::read(&mut reader).map_err(|error| {
+                let header_extension::Error::Truncated {
+                    needed: extension_needed,
+                } = error;
                 #[expect(
                     clippy::expect_used,
                     clippy::missing_panics_doc,
@@ -69,7 +73,7 @@ impl<'a> RtpPacket<'a> {
                               most 16 bits, and usize has at least 32 bits, so their octets fit a \
                               usize"
                 )]
-                let needed = header.encoded_len().checked_add(truncated.needed).expect(
+                let needed = header.encoded_len().checked_add(extension_needed).expect(
                     "the octets of an RTP header and a header extension should fit a usize",
                 );
                 InvalidRtpPacket::TruncatedHeaderExtension { needed, found }
@@ -122,10 +126,7 @@ impl RtpPacket<'_> {
             )
             .and_then(|sum| sum.checked_add(self.payload.0.len()))
             .and_then(|sum| {
-                sum.checked_add(
-                    self.padding
-                        .map_or(0, |padding| usize::from(padding.octet_count())),
-                )
+                sum.checked_add(self.padding.map_or(0, |padding| usize::from(padding.get())))
             })
             .expect("the octets of an RTP packet should fit a usize");
         encoded_len
@@ -220,26 +221,16 @@ impl fmt::Debug for RtpPayload<'_> {
 /// padding, RFC 3550 §5.1
 ///
 /// A receiver ignores the padding octets, and RFC 3550 §4 has those before the
-/// last zero, so a padding holds only their number,
-/// [`Padding::octet_count`]. Two paddings are equal when their numbers are.
+/// last zero, so a padding holds only their number, [`Padding::get`]. Two
+/// paddings are equal when their numbers are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Padding(NonZeroU8);
 
 impl Padding {
-    /// The padding of `octet_count` octets, counting the last.
-    ///
-    /// # Errors
-    ///
-    /// [`PaddingOctetCountZero`] if `octet_count` is zero.
-    pub fn new(octet_count: u8) -> Result<Self, PaddingOctetCountZero> {
-        NonZeroU8::new(octet_count)
-            .map(Self)
-            .ok_or(PaddingOctetCountZero)
-    }
-
     /// The number of padding octets, from 1 to 255, counting the last octet,
     /// which holds this number.
-    pub fn octet_count(&self) -> u8 {
+    #[doc(alias = "octet count")]
+    pub fn get(self) -> u8 {
         self.0.get()
     }
 
@@ -272,6 +263,18 @@ impl fmt::Display for PaddingOctetCountZero {
 }
 
 impl core::error::Error for PaddingOctetCountZero {}
+
+impl TryFrom<u8> for Padding {
+    type Error = PaddingOctetCountZero;
+
+    /// The padding of `octet_count` octets, counting the last, or an error if
+    /// `octet_count` is zero.
+    fn try_from(octet_count: u8) -> Result<Self, Self::Error> {
+        NonZeroU8::new(octet_count)
+            .map(Self)
+            .ok_or(PaddingOctetCountZero)
+    }
+}
 
 /// A buffer too small for what was to be written into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -400,7 +403,7 @@ mod tests {
                 data: HeaderExtensionData::try_from(data).unwrap(),
             }),
             payload: RtpPayload::from(payload),
-            padding: padding_octet_count.map(|octet_count| Padding::new(octet_count).unwrap()),
+            padding: padding_octet_count.map(|octet_count| Padding::try_from(octet_count).unwrap()),
         }
     }
 
@@ -463,16 +466,13 @@ mod tests {
     #[test]
     fn padding_counts_its_octets_including_the_last() {
         for octet_count in [1, 3, 255] {
-            assert_eq!(
-                Padding::new(octet_count).unwrap().octet_count(),
-                octet_count
-            );
+            assert_eq!(Padding::try_from(octet_count).unwrap().get(), octet_count);
         }
     }
 
     #[test]
     fn padding_of_zero_octets_is_refused() {
-        assert_eq!(Padding::new(0), Err(PaddingOctetCountZero));
+        assert_eq!(Padding::try_from(0), Err(PaddingOctetCountZero));
         assert_eq!(
             PaddingOctetCountZero.to_string(),
             "padding octet count 0 does not count its own octet"
@@ -481,8 +481,8 @@ mod tests {
 
     #[test]
     fn paddings_are_equal_when_their_octet_counts_are() {
-        assert_eq!(Padding::new(3), Padding::new(3));
-        assert_ne!(Padding::new(3), Padding::new(2));
+        assert_eq!(Padding::try_from(3), Padding::try_from(3));
+        assert_ne!(Padding::try_from(3), Padding::try_from(2));
     }
 
     #[test]
@@ -660,7 +660,7 @@ mod tests {
             0x1000,
             &data,
             &payload,
-            Some(Padding::new(3).unwrap()),
+            Some(Padding::try_from(3).unwrap()),
         );
         let (before_padding, padding) = input.split_at(input.len().checked_sub(3).unwrap());
         let mut output = vec![0xee; input.len()];
@@ -676,7 +676,7 @@ mod tests {
         );
     }
 
-    /// 0004 and 0005 have padding that `Padding::new` builds: zeros, then the
+    /// 0004 and 0005 have padding that `Padding::try_from` builds: zeros, then the
     /// number of padding octets.
     #[test]
     fn packets_whose_payloads_ffmpeg_read_give_the_same_payloads_and_are_written_with_zero_padding()
