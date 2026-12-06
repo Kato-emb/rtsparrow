@@ -13,7 +13,6 @@ mod header_extension;
 mod ntp_timestamp;
 mod packet;
 
-pub use codec::{BufferTooSmall, UnexpectedEnd};
 pub use header::{
     CsrcCountOutOfRange, CsrcList, InvalidPayloadType, PayloadType, RtpHeader, RtpTimestamp,
     SequenceNumber, SsrcIdentifier,
@@ -22,7 +21,9 @@ pub use header_extension::{
     ExtensionProfile, HeaderExtension, HeaderExtensionData, InvalidHeaderExtensionDataLength,
 };
 pub use ntp_timestamp::{CompactNtpTimestamp, NtpTimestamp};
-pub use packet::{InvalidRtpPacket, Padding, PaddingOctetCountZero, RtpPacket, RtpPayload};
+pub use packet::{
+    BufferTooSmall, InvalidRtpPacket, Padding, PaddingOctetCountZero, RtpPacket, RtpPayload,
+};
 
 /// The version of RTP that RFC 3550 defines, which the version field of every
 /// RTP and RTCP packet holds.
