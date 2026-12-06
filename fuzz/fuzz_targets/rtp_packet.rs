@@ -8,14 +8,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::{InvalidRtpPacket, RtpPacket, VERSION};
+use rtsparrow_rtp::{VERSION, rtp};
 
 fuzz_target!(|input: &[u8]| {
-    let packet = match RtpPacket::decode(input) {
+    let packet = match rtp::Packet::decode(input) {
         Ok(packet) => packet,
         Err(
-            InvalidRtpPacket::TruncatedHeader { needed, found }
-            | InvalidRtpPacket::TruncatedHeaderExtension { needed, found },
+            rtp::Error::TruncatedHeader { needed, found }
+            | rtp::Error::TruncatedHeaderExtension { needed, found },
         ) => {
             assert_eq!((found, found < needed), (input.len(), true));
             return;

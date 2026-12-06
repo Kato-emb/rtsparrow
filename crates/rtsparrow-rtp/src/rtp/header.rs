@@ -53,20 +53,20 @@ const OCTETS_PER_IDENTIFIER: usize = 4;
 /// It holds the fields of RFC 3550 §5.1 but four. The version is [`VERSION`].
 /// The CSRC count is the [`CsrcList::len`] of `csrc_list`. The padding bit and
 /// the extension bit tell whether the packet has padding and a header
-/// extension, which lie outside the header: [`RtpPacket::padding_bit`] and
-/// [`RtpPacket::extension_bit`] report them. Every combination of the fields
+/// extension, which lie outside the header: [`Packet::padding_bit`] and
+/// [`Packet::extension_bit`] report them. Every combination of the fields
 /// is a valid RTP header.
 ///
 /// [`VERSION`]: crate::VERSION
-/// [`RtpPacket::padding_bit`]: crate::RtpPacket::padding_bit
-/// [`RtpPacket::extension_bit`]: crate::RtpPacket::extension_bit
+/// [`Packet::padding_bit`]: crate::rtp::Packet::padding_bit
+/// [`Packet::extension_bit`]: crate::rtp::Packet::extension_bit
 #[doc(alias = "RTP data header")]
 #[expect(
     clippy::exhaustive_structs,
     reason = "the RTP header gains fields only with a new version of RTP (RFC 3550 §5.3)"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpHeader {
+pub struct Header {
     /// The marker; a profile defines what it marks.
     #[doc(alias = "M")]
     pub marker: bool,
@@ -76,14 +76,14 @@ pub struct RtpHeader {
     /// The position of the packet in the order its source sent it.
     pub sequence_number: SequenceNumber,
     /// The sampling instant of the first octet of the payload.
-    pub timestamp: RtpTimestamp,
+    pub timestamp: Timestamp,
     /// The synchronization source of the packet.
     pub ssrc: SsrcIdentifier,
     /// The contributing sources of the payload.
     pub csrc_list: CsrcList,
 }
 
-impl RtpHeader {
+impl Header {
     /// Reads an RTP header, with the padding bit and the extension bit that
     /// its first octet holds.
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, PaddingAndExtensionBits), Error> {
@@ -127,7 +127,7 @@ impl RtpHeader {
             marker: second_octet & MARKER_BIT != 0,
             payload_type,
             sequence_number: SequenceNumber::from(sequence_number),
-            timestamp: RtpTimestamp::from(timestamp),
+            timestamp: Timestamp::from(timestamp),
             ssrc: SsrcIdentifier::from(ssrc),
             csrc_list,
         };
@@ -306,16 +306,16 @@ impl From<u16> for SequenceNumber {
 /// It wraps around to zero after 2^32 - 1, so RTP timestamps have no order.
 #[doc(alias = "timestamp")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RtpTimestamp(u32);
+pub struct Timestamp(u32);
 
-impl RtpTimestamp {
+impl Timestamp {
     /// The 32 bits.
     pub fn get(self) -> u32 {
         self.0
     }
 }
 
-impl From<u32> for RtpTimestamp {
+impl From<u32> for Timestamp {
     /// The RTP timestamp whose 32 bits are `bits`.
     fn from(bits: u32) -> Self {
         Self(bits)
@@ -572,7 +572,7 @@ mod tests {
             ),
         ];
         for (octets, text, source) in cases {
-            let error = RtpHeader::read(&mut Reader::new(octets)).unwrap_err();
+            let error = Header::read(&mut Reader::new(octets)).unwrap_err();
             assert_eq!(
                 (error.to_string(), error.source().map(ToString::to_string)),
                 (text.to_string(), source.map(ToString::to_string))

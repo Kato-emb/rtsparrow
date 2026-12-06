@@ -97,9 +97,9 @@ let text = \"swap_bytes\";
     #[test]
     fn only_the_codec_rs_at_the_root_of_a_crate_source_is_left_out() {
         let checked = [
-            "crates/rtsparrow-rtp/src/packet.rs",
+            "crates/rtsparrow-rtp/src/rtp.rs",
             "crates/rtsparrow-rtp/src/lib.rs",
-            "crates/rtsparrow-rtp/src/packet/codec.rs",
+            "crates/rtsparrow-rtp/src/rtp/codec.rs",
             "crates/rtsparrow-rtcp/src/codec/reader.rs",
         ];
         let left_out = [
