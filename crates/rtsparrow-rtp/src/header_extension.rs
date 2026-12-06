@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
+use crate::codec::{Reader, Writer};
 
 /// The number of octets in a 32-bit word, the unit of the length field.
 const OCTETS_PER_WORD: usize = 4;
@@ -33,12 +33,18 @@ pub struct HeaderExtension<'a> {
 impl<'a> HeaderExtension<'a> {
     /// Reads the header extension that `reader` is at: its first 16 bits, its
     /// length field, then the 32-bit words that the length field gives.
-    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, UnexpectedEnd> {
-        let extension_profile = ExtensionProfile::from(reader.read_u16()?);
-        let length = reader.read_u16()?;
-        let data = reader.read_slice(usize::from(length) * OCTETS_PER_WORD)?;
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<Self, Truncated> {
+        let mut fields = || Some((reader.read_u16()?, reader.read_u16()?));
+        let (extension_profile, length) = fields().ok_or(Truncated {
+            needed: OCTETS_PER_WORD,
+        })?;
+        let data = reader
+            .read_slice(usize::from(length) * OCTETS_PER_WORD)
+            .ok_or(Truncated {
+                needed: octets_with_words(length),
+            })?;
         Ok(Self {
-            extension_profile,
+            extension_profile: ExtensionProfile::from(extension_profile),
             // The data is as many whole 32-bit words as the 16-bit length
             // field counts, which are the octets that HeaderExtensionData
             // holds, so it is built without the check of its TryFrom.
@@ -60,24 +66,38 @@ impl<'a> HeaderExtension<'a> {
 
     /// Writes the header extension: the 16 bits a profile defines, the
     /// length, and the data.
-    pub(crate) fn write(&self, writer: &mut Writer<'_>) -> Result<(), BufferTooSmall> {
-        writer.write_u16(self.extension_profile.get())?;
-        writer.write_u16(self.length())?;
-        writer.write_slice(self.data.as_bytes())
+    pub(crate) fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_u16(self.extension_profile.get());
+        writer.write_u16(self.length());
+        writer.write_slice(self.data.as_bytes());
     }
 
     /// The number of octets that `write` writes.
     pub(crate) fn encoded_len(&self) -> usize {
-        #[expect(
-            clippy::expect_used,
-            reason = "the words that the 16-bit length field counts, and one word more, take \
-                      fewer octets than a usize counts, since usize has at least 32 bits"
-        )]
-        let encoded_len = OCTETS_PER_WORD
-            .checked_add(usize::from(self.length()) * OCTETS_PER_WORD)
-            .expect("the octets of a header extension should fit a usize");
-        encoded_len
+        octets_with_words(self.length())
     }
+}
+
+/// The number of octets of a header extension whose length field holds
+/// `length`.
+fn octets_with_words(length: u16) -> usize {
+    #[expect(
+        clippy::expect_used,
+        reason = "the words that the 16-bit length field counts, and one word more, take \
+                  fewer octets than a usize counts, since usize has at least 32 bits"
+    )]
+    let octets = OCTETS_PER_WORD
+        .checked_add(usize::from(length) * OCTETS_PER_WORD)
+        .expect("the octets of a header extension should fit a usize");
+    octets
+}
+
+/// The octets end within the header extension, which takes `needed` octets:
+/// its first 16 bits and its length field, or those and the 32-bit words that
+/// the length field gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Truncated {
+    pub(crate) needed: usize,
 }
 
 /// The first 16 bits of a header extension, whose format the profile under

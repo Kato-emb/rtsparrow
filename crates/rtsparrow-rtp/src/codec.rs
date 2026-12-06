@@ -1,16 +1,37 @@
-//! Reading and writing the fields of a packet. Integer fields are carried in
-//! network byte order, most significant octet first (RFC 3550 §4).
+//! The rules of RFC 3550 §4 for the octets of an RTP or RTCP packet:
+//! integer fields carried most significant octet first, aligned to their
+//! natural length, and padding octets of value zero.
+//!
+//! The 16-bit and 32-bit integer fields that pass through this module lie at
+//! a multiple of their length from the first octet that the reader or the
+//! writer was made with, the first octet of the packet. The other operations
+//! move octets that no rule of RFC 3550 §4 governs: an 8-bit field, and
+//! octets that another part interprets.
 
-use core::fmt;
+/// Panics unless an integer field of `N` octets at `position` is aligned to
+/// its natural length.
+fn assert_aligned<const N: usize>(position: usize) {
+    #[expect(
+        clippy::expect_used,
+        reason = "the format of each part reads and writes its fields in the order RFC 3550 \
+                  gives them from the first octet of the packet, where every 16-bit and 32-bit \
+                  field lies at a multiple of its length"
+    )]
+    position
+        .checked_rem(N)
+        .filter(|remainder| *remainder == 0)
+        .expect("an integer field should lie at a multiple of its length from the first octet");
+}
 
-/// The octets of a packet, and how many of them were read.
+/// The octets of a packet, read from the first.
 pub(crate) struct Reader<'a> {
     octets: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    /// The reader of `octets`, from the first.
+    /// The reader of `octets`, the first of which is the first octet of the
+    /// packet.
     pub(crate) fn new(octets: &'a [u8]) -> Self {
         Self {
             octets,
@@ -18,78 +39,57 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The next `N` octets, or an error if fewer are left.
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], UnexpectedEnd> {
-        let end = self
-            .position
-            .checked_add(N)
-            .ok_or_else(|| self.unexpected_end(N))?;
-        let array = *self
-            .octets
-            .get(self.position..end)
-            .and_then(<[u8]>::first_chunk::<N>)
-            .ok_or_else(|| self.unexpected_end(N))?;
+    /// The next `N` octets, an integer field aligned to its natural length,
+    /// or `None` if fewer are left.
+    fn read_aligned<const N: usize>(&mut self) -> Option<[u8; N]> {
+        assert_aligned::<N>(self.position);
+        let end = self.position.checked_add(N)?;
+        let array = *self.octets.get(self.position..end)?.first_chunk::<N>()?;
         self.position = end;
-        Ok(array)
+        Some(array)
     }
 
-    /// The next octet, or an error if none is left.
-    pub(crate) fn read_u8(&mut self) -> Result<u8, UnexpectedEnd> {
-        self.read_array().map(u8::from_be_bytes)
+    /// The next 16-bit integer field, or `None` if fewer than two octets are
+    /// left.
+    pub(crate) fn read_u16(&mut self) -> Option<u16> {
+        self.read_aligned().map(u16::from_be_bytes)
     }
 
-    /// The next 16-bit integer field, or an error if fewer than two octets
-    /// are left.
-    pub(crate) fn read_u16(&mut self) -> Result<u16, UnexpectedEnd> {
-        self.read_array().map(u16::from_be_bytes)
+    /// The next 32-bit integer field, or `None` if fewer than four octets are
+    /// left.
+    pub(crate) fn read_u32(&mut self) -> Option<u32> {
+        self.read_aligned().map(u32::from_be_bytes)
     }
 
-    /// The next 32-bit integer field, or an error if fewer than four octets
-    /// are left.
-    pub(crate) fn read_u32(&mut self) -> Result<u32, UnexpectedEnd> {
-        self.read_array().map(u32::from_be_bytes)
+    /// The next octet, or `None` if none is left.
+    pub(crate) fn read_u8(&mut self) -> Option<u8> {
+        let &octet = self.octets.get(self.position)?;
+        self.position = self.position.checked_add(1)?;
+        Some(octet)
     }
 
-    /// The next `count` octets, or an error if fewer are left.
-    pub(crate) fn read_slice(&mut self, count: usize) -> Result<&'a [u8], UnexpectedEnd> {
-        let end = self
-            .position
-            .checked_add(count)
-            .ok_or_else(|| self.unexpected_end(count))?;
-        let slice = self
-            .octets
-            .get(self.position..end)
-            .ok_or_else(|| self.unexpected_end(count))?;
+    /// The next `count` octets, or `None` if fewer are left.
+    pub(crate) fn read_slice(&mut self, count: usize) -> Option<&'a [u8]> {
+        let end = self.position.checked_add(count)?;
+        let slice = self.octets.get(self.position..end)?;
         self.position = end;
-        Ok(slice)
+        Some(slice)
     }
 
     /// The octets not yet read.
     pub(crate) fn rest(self) -> &'a [u8] {
-        self.unread()
-    }
-
-    /// The octets after the position.
-    fn unread(&self) -> &'a [u8] {
         #[expect(
             clippy::indexing_slicing,
             reason = "the position only moves to the end of octets that were read, so it never passes the end"
         )]
         &self.octets[self.position..]
     }
-
-    /// The end of the octets, reached before a field of `requested` octets at
-    /// the position.
-    fn unexpected_end(&self, requested: usize) -> UnexpectedEnd {
-        UnexpectedEnd {
-            position: self.position,
-            requested,
-            available: self.unread().len(),
-        }
-    }
 }
 
-/// A buffer, and how many of its octets were written.
+/// A buffer, written from its first octet, the first octet of the packet.
+///
+/// The buffer holds every octet written: the caller checks its length first,
+/// and a write past its end panics.
 pub(crate) struct Writer<'a> {
     buffer: &'a mut [u8],
     position: usize,
@@ -104,153 +104,159 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Writes `N` octets, or returns an error if fewer are left.
-    fn write_array<const N: usize>(&mut self, octets: [u8; N]) -> Result<(), BufferTooSmall> {
-        self.write_slice(&octets)
-    }
-
-    /// Writes an octet, or returns an error if none is left.
-    pub(crate) fn write_u8(&mut self, value: u8) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
-    }
-
-    /// Writes a 16-bit integer field, or returns an error if fewer than two
-    /// octets are left.
-    pub(crate) fn write_u16(&mut self, value: u16) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
-    }
-
-    /// Writes a 32-bit integer field, or returns an error if fewer than four
-    /// octets are left.
-    pub(crate) fn write_u32(&mut self, value: u32) -> Result<(), BufferTooSmall> {
-        self.write_array(value.to_be_bytes())
-    }
-
-    /// Writes `octets`, or returns an error if fewer are left.
-    pub(crate) fn write_slice(&mut self, octets: &[u8]) -> Result<(), BufferTooSmall> {
+    /// The next `count` octets of the buffer, which are then written.
+    #[expect(
+        clippy::expect_used,
+        reason = "the caller checks that the buffer holds every octet written, which the doc of \
+                  Writer requires"
+    )]
+    fn next(&mut self, count: usize) -> &mut [u8] {
         let end = self
             .position
-            .checked_add(octets.len())
-            .ok_or(BufferTooSmall)?;
-        self.buffer
+            .checked_add(count)
+            .expect("the buffer should hold every octet written");
+        let octets = self
+            .buffer
             .get_mut(self.position..end)
-            .ok_or(BufferTooSmall)?
-            .copy_from_slice(octets);
+            .expect("the buffer should hold every octet written");
         self.position = end;
-        Ok(())
+        octets
+    }
+
+    /// Writes `octets`, an integer field aligned to its natural length.
+    fn write_aligned<const N: usize>(&mut self, octets: [u8; N]) {
+        assert_aligned::<N>(self.position);
+        self.next(N).copy_from_slice(&octets);
+    }
+
+    /// Writes a 16-bit integer field.
+    pub(crate) fn write_u16(&mut self, value: u16) {
+        self.write_aligned(value.to_be_bytes());
+    }
+
+    /// Writes a 32-bit integer field.
+    pub(crate) fn write_u32(&mut self, value: u32) {
+        self.write_aligned(value.to_be_bytes());
+    }
+
+    /// Writes `count` padding octets, each zero.
+    pub(crate) fn write_zeros(&mut self, count: usize) {
+        self.next(count).fill(0);
+    }
+
+    /// Writes an octet.
+    pub(crate) fn write_u8(&mut self, value: u8) {
+        self.write_slice(&[value]);
+    }
+
+    /// Writes `octets`.
+    pub(crate) fn write_slice(&mut self, octets: &[u8]) {
+        self.next(octets.len()).copy_from_slice(octets);
     }
 }
-
-/// The end of the octets, reached before a field that was to be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UnexpectedEnd {
-    position: usize,
-    requested: usize,
-    available: usize,
-}
-
-impl UnexpectedEnd {
-    /// The number of octets before the field, from the first octet.
-    pub fn position(&self) -> usize {
-        self.position
-    }
-
-    /// The number of octets that the field takes.
-    pub fn requested(&self) -> usize {
-        self.requested
-    }
-
-    /// The number of octets that were left for the field, fewer than
-    /// [`UnexpectedEnd::requested`].
-    pub fn available(&self) -> usize {
-        self.available
-    }
-}
-
-impl fmt::Display for UnexpectedEnd {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "unexpected end at octet {}, requested {}, available {}",
-            self.position, self.requested, self.available
-        )
-    }
-}
-
-impl core::error::Error for UnexpectedEnd {}
-
-/// A buffer too small for what was to be written into it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct BufferTooSmall;
-
-impl fmt::Display for BufferTooSmall {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("buffer too small")
-    }
-}
-
-impl core::error::Error for BufferTooSmall {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    extern crate alloc;
-    use alloc::string::ToString;
-
     #[test]
-    fn an_unexpected_end_names_the_octets_requested_where_and_those_available() {
-        let error = UnexpectedEnd {
-            position: 12,
-            requested: 4,
-            available: 2,
-        };
-        assert_eq!(
-            error.to_string(),
-            "unexpected end at octet 12, requested 4, available 2"
-        );
-    }
-
-    #[test]
-    fn a_buffer_too_small_says_so() {
-        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
-    }
-
-    #[test]
-    fn the_rest_is_the_octets_after_those_read_and_empty_once_all_are_read() {
-        let octets = [1, 2, 3, 4, 5, 6, 7, 8];
+    fn integer_fields_are_read_most_significant_octet_first_and_the_rest_is_the_octets_after_those_read()
+     {
+        let octets = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let mut reader = Reader::new(&octets);
-        let fields = (reader.read_u8(), reader.read_u16(), reader.read_slice(1));
+        let fields = (
+            reader.read_u16(),
+            reader.read_u8(),
+            reader.read_u8(),
+            reader.read_u32(),
+            reader.read_slice(1),
+        );
         assert_eq!(
             (fields, reader.rest()),
             (
-                (Ok(1), Ok(0x0203), Ok([4].as_slice())),
-                [5, 6, 7, 8].as_slice()
+                (
+                    Some(0x0102),
+                    Some(3),
+                    Some(4),
+                    Some(0x0506_0708),
+                    Some([9].as_slice())
+                ),
+                [10].as_slice()
             )
         );
+    }
 
+    #[test]
+    fn a_field_past_the_last_octet_is_none() {
+        let octets = [1, 2, 3, 4, 5];
         let mut reader = Reader::new(&octets);
-        let fields = (reader.read_u32(), reader.read_u32());
         assert_eq!(
-            (fields, reader.rest()),
-            ((Ok(0x0102_0304), Ok(0x0506_0708)), [].as_slice())
+            (reader.read_u32(), reader.read_u32(), reader.read_slice(2)),
+            (Some(0x0102_0304), None, None)
         );
+        let mut reader = Reader::new(&octets);
+        assert_eq!(
+            (reader.read_slice(4), reader.read_u16()),
+            (Some([1, 2, 3, 4].as_slice()), None)
+        );
+        let mut reader = Reader::new(&[]);
+        assert_eq!(reader.read_u8(), None);
+        assert_eq!(Reader::new(&[]).rest(), [].as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "an integer field should lie at a multiple of its length")]
+    fn reading_a_16_bit_field_at_an_odd_octet_panics() {
+        let mut reader = Reader::new(&[0; 4]);
+        reader.read_u8();
+        reader.read_u16();
+    }
+
+    #[test]
+    #[should_panic(expected = "an integer field should lie at a multiple of its length")]
+    fn reading_a_32_bit_field_two_octets_past_a_multiple_of_four_panics() {
+        let mut reader = Reader::new(&[0; 8]);
+        reader.read_u16();
+        reader.read_u32();
     }
 
     #[test]
     fn a_writer_writes_the_fields_in_order_from_the_first_octet_and_leaves_the_octets_after_them() {
-        let mut buffer = [0xee; 12];
+        let mut buffer = [0xee; 14];
         let mut writer = Writer::new(&mut buffer);
-        let results = [
-            writer.write_u8(1),
-            writer.write_u16(0x0203),
-            writer.write_u32(0x0405_0607),
-            writer.write_slice(&[8, 9]),
-        ];
-        assert_eq!(
-            (results, buffer),
-            ([Ok(()); 4], [1, 2, 3, 4, 5, 6, 7, 8, 9, 0xee, 0xee, 0xee])
-        );
+        writer.write_u16(0x0102);
+        writer.write_u8(3);
+        writer.write_zeros(1);
+        writer.write_u32(0x0405_0607);
+        writer.write_slice(&[8, 9]);
+        writer.write_zeros(2);
+        assert_eq!(buffer, [1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 0, 0, 0xee, 0xee]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an integer field should lie at a multiple of its length")]
+    fn writing_a_16_bit_field_at_an_odd_octet_panics() {
+        let mut buffer = [0; 4];
+        let mut writer = Writer::new(&mut buffer);
+        writer.write_u8(0);
+        writer.write_u16(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "an integer field should lie at a multiple of its length")]
+    fn writing_a_32_bit_field_two_octets_past_a_multiple_of_four_panics() {
+        let mut buffer = [0; 8];
+        let mut writer = Writer::new(&mut buffer);
+        writer.write_u16(0);
+        writer.write_u32(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "the buffer should hold every octet written")]
+    fn writing_past_the_end_of_the_buffer_panics() {
+        let mut buffer = [0; 3];
+        let mut writer = Writer::new(&mut buffer);
+        writer.write_u16(0);
+        writer.write_zeros(2);
     }
 }

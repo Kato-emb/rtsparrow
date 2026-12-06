@@ -1,8 +1,10 @@
 //! Reads any octets as one RTP packet, checks that a packet read agrees with
 //! the format of the RTP header (RFC 3550 §5.1) and of the header extension
-//! (RFC 3550 §5.3.1), and that writing it gives back the octets read. Checks
-//! that octets that end within a field are reported at a field that ends past
-//! them, and that writing into a buffer too small for the packet fails.
+//! (RFC 3550 §5.3.1), and that writing it gives back the octets read, with
+//! the padding octets before the last zero (RFC 3550 §4). Checks that octets
+//! that end within a part are reported as fewer than the part needs, and that
+//! writing into a buffer too small for the packet fails and leaves it as it
+//! was.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -12,16 +14,10 @@ fuzz_target!(|input: &[u8]| {
     let packet = match RtpPacket::decode(input) {
         Ok(packet) => packet,
         Err(
-            InvalidRtpPacket::TruncatedHeader(end)
-            | InvalidRtpPacket::TruncatedHeaderExtension(end),
+            InvalidRtpPacket::TruncatedHeader { needed, found }
+            | InvalidRtpPacket::TruncatedHeaderExtension { needed, found },
         ) => {
-            assert_eq!(
-                (
-                    end.position() + end.available(),
-                    end.available() < end.requested()
-                ),
-                (input.len(), true)
-            );
+            assert_eq!((found, found < needed), (input.len(), true));
             return;
         }
         Err(_) => return,
@@ -64,21 +60,24 @@ fuzz_target!(|input: &[u8]| {
         input.len()
     );
 
+    let mut expected = input.to_vec();
     if let Some(padding) = packet.padding {
         assert_eq!(input.last(), Some(&padding.octet_count()));
+        let before_padding = input.len() - padding_length;
+        expected[before_padding..input.len() - 1].fill(0);
     }
 
     let mut output = vec![0; input.len()];
     let result = packet.encode(&mut output);
     assert_eq!(
-        (packet.encoded_len(), result, output.as_slice()),
-        (input.len(), Ok(()), input)
+        (packet.encoded_len(), result, output),
+        (input.len(), Ok(()), expected)
     );
 
     let short_length = input.len() * usize::from(last_octet) / 256;
-    let mut short = vec![0; short_length];
+    let mut short = vec![0xee; short_length];
     assert!(
-        packet.encode(&mut short).is_err(),
+        packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
         "a packet of {} octets written into {short_length}",
         input.len()
     );

@@ -2,7 +2,7 @@ use core::fmt;
 use core::ops::RangeInclusive;
 
 use crate::VERSION;
-use crate::codec::{BufferTooSmall, Reader, UnexpectedEnd, Writer};
+use crate::codec::{Reader, Writer};
 
 /// The payload types that RFC 3550 §12 reserves: the octet of the marker and
 /// the payload type must avoid the values 200 and 201, which under the standard
@@ -88,7 +88,7 @@ impl RtpHeader {
     /// its first octet holds.
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<(Self, PaddingAndExtensionBits), Error> {
         let mut fixed = || {
-            Ok((
+            Some((
                 reader.read_u8()?,
                 reader.read_u8()?,
                 reader.read_u16()?,
@@ -97,7 +97,9 @@ impl RtpHeader {
             ))
         };
         let (first_octet, second_octet, sequence_number, timestamp, ssrc) =
-            fixed().map_err(Error::Truncated)?;
+            fixed().ok_or(Error::Truncated {
+                needed: OCTETS_IN_EVERY_PACKET,
+            })?;
         let version = first_octet >> VERSION_SHIFT;
         if version != VERSION {
             return Err(Error::UnsupportedVersion(version));
@@ -110,7 +112,9 @@ impl RtpHeader {
             .iter_mut()
             .take(usize::from(csrc_count))
         {
-            *identifier = SsrcIdentifier::from(reader.read_u32().map_err(Error::Truncated)?);
+            *identifier = SsrcIdentifier::from(reader.read_u32().ok_or(Error::Truncated {
+                needed: octets_with_identifiers(csrc_count),
+            })?);
         }
         // The bits of CSRC_COUNT_MASK count no more than MAX_CSRC_COUNT, the
         // bound that len keeps.
@@ -136,11 +140,7 @@ impl RtpHeader {
 
     /// Writes the RTP header, with the padding bit and the extension bit that
     /// the packet gives.
-    pub(crate) fn write(
-        &self,
-        writer: &mut Writer<'_>,
-        bits: PaddingAndExtensionBits,
-    ) -> Result<(), BufferTooSmall> {
+    pub(crate) fn write(&self, writer: &mut Writer<'_>, bits: PaddingAndExtensionBits) {
         let first_octet = VERSION << VERSION_SHIFT
             | if bits.padding_bit { PADDING_BIT } else { 0 }
             | if bits.extension_bit { EXTENSION_BIT } else { 0 }
@@ -148,29 +148,34 @@ impl RtpHeader {
             | self.csrc_list.len;
         let second_octet = if self.marker { MARKER_BIT } else { 0 } | self.payload_type.get();
 
-        writer.write_u8(first_octet)?;
-        writer.write_u8(second_octet)?;
-        writer.write_u16(self.sequence_number.get())?;
-        writer.write_u32(self.timestamp.get())?;
-        writer.write_u32(self.ssrc.get())?;
+        writer.write_u8(first_octet);
+        writer.write_u8(second_octet);
+        writer.write_u16(self.sequence_number.get());
+        writer.write_u32(self.timestamp.get());
+        writer.write_u32(self.ssrc.get());
         for identifier in &self.csrc_list {
-            writer.write_u32(identifier.get())?;
+            writer.write_u32(identifier.get());
         }
-        Ok(())
     }
 
     /// The number of octets that `write` writes.
     pub(crate) fn encoded_len(&self) -> usize {
-        #[expect(
-            clippy::expect_used,
-            reason = "the identifiers that a u8 counts take far fewer octets than a usize counts, \
-                      so the octets in every packet more still fit a usize"
-        )]
-        let encoded_len = OCTETS_IN_EVERY_PACKET
-            .checked_add(usize::from(self.csrc_list.len) * OCTETS_PER_IDENTIFIER)
-            .expect("the octets of an RTP header should fit a usize");
-        encoded_len
+        octets_with_identifiers(self.csrc_list.len)
     }
+}
+
+/// The number of octets of an RTP header whose CSRC list holds
+/// `csrc_count` identifiers.
+fn octets_with_identifiers(csrc_count: u8) -> usize {
+    #[expect(
+        clippy::expect_used,
+        reason = "the identifiers that a u8 counts take far fewer octets than a usize counts, \
+                  so the octets in every packet more still fit a usize"
+    )]
+    let octets = OCTETS_IN_EVERY_PACKET
+        .checked_add(usize::from(csrc_count) * OCTETS_PER_IDENTIFIER)
+        .expect("the octets of an RTP header should fit a usize");
+    octets
 }
 
 /// The bits of the first octet of the RTP header that say which parts
@@ -184,8 +189,10 @@ pub(crate) struct PaddingAndExtensionBits {
 /// Why octets are not an RTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Error {
-    /// The octets end within the header.
-    Truncated(UnexpectedEnd),
+    /// The octets end within the header, which takes `needed` octets: the
+    /// first twelve, or those and the CSRC identifiers that the CSRC count
+    /// gives.
+    Truncated { needed: usize },
     /// The version is not [`VERSION`].
     UnsupportedVersion(u8),
     /// The payload type is one that `PayloadType` refuses.
@@ -195,7 +202,9 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated(_) => formatter.write_str("truncated RTP header"),
+            Self::Truncated { needed } => {
+                write!(formatter, "truncated RTP header of {needed} octets")
+            }
             Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
             Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
         }
@@ -205,9 +214,8 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Truncated(error) => Some(error),
             Self::ReservedPayloadType(error) => Some(error),
-            Self::UnsupportedVersion(_) => None,
+            Self::Truncated { .. } | Self::UnsupportedVersion(_) => None,
         }
     }
 }
@@ -544,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn each_reason_a_header_is_refused_names_what_is_wrong_and_a_reserved_payload_type_or_an_unexpected_end_is_its_source()
+    fn each_reason_a_header_is_refused_names_what_is_wrong_and_a_reserved_payload_type_is_its_source()
      {
         use core::error::Error as _;
         let within_csrc_list = [0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -553,8 +561,8 @@ mod tests {
         let cases = [
             (
                 within_csrc_list.as_slice(),
-                "truncated RTP header",
-                Some("unexpected end at octet 12, requested 4, available 2"),
+                "truncated RTP header of 16 octets",
+                None,
             ),
             (version_1.as_slice(), "unsupported version 1", None),
             (
