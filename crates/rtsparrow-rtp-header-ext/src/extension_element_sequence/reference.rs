@@ -2,7 +2,7 @@ use core::fmt;
 
 use rtsparrow_rtp::HeaderExtension;
 
-use super::{Cursor, ExtensionElements, TruncatedExtensionElement};
+use super::{Cursor, Error, ExtensionElements};
 use crate::extension_element::ExtensionElement;
 use crate::header_form::{HeaderForm, UnsupportedHeaderForm};
 
@@ -59,9 +59,13 @@ impl<'a> TryFrom<HeaderExtension<'a>> for ExtensionElementSequenceRef<'a> {
     /// if it ends within an extension element.
     fn try_from(header_extension: HeaderExtension<'a>) -> Result<Self, Self::Error> {
         let header_form = HeaderForm::try_from(header_extension.extension_profile)?;
-        let mut cursor = Cursor::new(header_form, header_extension.data.as_bytes());
+        let data = header_extension.data.as_bytes();
+        let found = data.len();
+        let mut cursor = Cursor::new(header_form, data);
         while let Some(element) = cursor.next_element() {
-            element?;
+            element.map_err(|Error::Truncated { needed }| {
+                InvalidExtensionElementSequence::TruncatedExtensionElement { needed, found }
+            })?;
         }
         Ok(Self {
             header_form,
@@ -96,18 +100,30 @@ pub enum InvalidExtensionElementSequence {
     /// The first 16 bits of the header extension indicate neither the
     /// one-byte header form nor the two-byte header form.
     UnsupportedHeaderForm(UnsupportedHeaderForm),
-    /// The header extension ends within an extension element.
-    TruncatedExtensionElement(TruncatedExtensionElement),
+    /// The data of the header extension ends within an extension element:
+    /// in the two-byte header form, before its length field, or, in either
+    /// form, before the end of the data that its length field gives.
+    TruncatedExtensionElement {
+        /// The number of octets of the data of the header extension up to
+        /// the end of the extension element, or of its length field when
+        /// the octets end before it.
+        needed: usize,
+        /// The number of octets of the data of the header extension.
+        found: usize,
+    },
 }
 
 impl fmt::Display for InvalidExtensionElementSequence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::UnsupportedHeaderForm(_) => "header extension in neither header form",
-            Self::TruncatedExtensionElement(_) => {
-                "header extension ends within an extension element"
+        match self {
+            Self::UnsupportedHeaderForm(_) => {
+                formatter.write_str("header extension in neither header form")
             }
-        })
+            Self::TruncatedExtensionElement { needed, found } => write!(
+                formatter,
+                "truncated extension element: {needed} octets needed, {found} found"
+            ),
+        }
     }
 }
 
@@ -115,7 +131,7 @@ impl core::error::Error for InvalidExtensionElementSequence {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::UnsupportedHeaderForm(error) => Some(error),
-            Self::TruncatedExtensionElement(error) => Some(error),
+            Self::TruncatedExtensionElement { .. } => None,
         }
     }
 }
@@ -123,12 +139,6 @@ impl core::error::Error for InvalidExtensionElementSequence {
 impl From<UnsupportedHeaderForm> for InvalidExtensionElementSequence {
     fn from(error: UnsupportedHeaderForm) -> Self {
         Self::UnsupportedHeaderForm(error)
-    }
-}
-
-impl From<TruncatedExtensionElement> for InvalidExtensionElementSequence {
-    fn from(error: TruncatedExtensionElement) -> Self {
-        Self::TruncatedExtensionElement(error)
     }
 }
 
@@ -359,20 +369,17 @@ mod tests {
         );
     }
 
-    /// A length field of 3 gives 4 octets of data, and 1 is left after the
-    /// header at octet 2.
+    /// The element at octet 2 has a length field of 3, so its header and 4
+    /// octets of data end 7 octets from the first; the data has 4.
     #[test]
     fn one_byte_header_form_with_data_longer_than_what_is_left_is_an_error() {
         let data = [0x10, 0xaa, 0x23, 0xbb];
         assert_eq!(
             read(ONE_BYTE, &data),
-            Err(InvalidExtensionElementSequence::TruncatedExtensionElement(
-                TruncatedExtensionElement {
-                    position: 3,
-                    requested: 4,
-                    available: 1,
-                }
-            ))
+            Err(InvalidExtensionElementSequence::TruncatedExtensionElement {
+                needed: 7,
+                found: 4,
+            })
         );
     }
 
@@ -388,36 +395,32 @@ mod tests {
         );
     }
 
-    /// The local identifier is the last octet, so its length field is
-    /// missing.
+    /// The local identifier is the last octet, at octet 3, so its length
+    /// field is missing, and its two-byte header ends 5 octets from the first;
+    /// the data has 4.
     #[test]
     fn two_byte_header_form_with_a_missing_length_field_is_an_error() {
         let data = [0x00, 0x00, 0x00, 0x07];
         assert_eq!(
             read(TWO_BYTE, &data),
-            Err(InvalidExtensionElementSequence::TruncatedExtensionElement(
-                TruncatedExtensionElement {
-                    position: 4,
-                    requested: 1,
-                    available: 0,
-                }
-            ))
+            Err(InvalidExtensionElementSequence::TruncatedExtensionElement {
+                needed: 5,
+                found: 4,
+            })
         );
     }
 
-    /// A length of 7, and 6 octets left after the header.
+    /// The element at octet 0 has a length of 7, so its header and data end 9
+    /// octets from the first; the data has 8.
     #[test]
     fn two_byte_header_form_with_data_longer_than_what_is_left_is_an_error() {
         let data = [0x01, 0x07, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
         assert_eq!(
             read(TWO_BYTE, &data),
-            Err(InvalidExtensionElementSequence::TruncatedExtensionElement(
-                TruncatedExtensionElement {
-                    position: 2,
-                    requested: 7,
-                    available: 6,
-                }
-            ))
+            Err(InvalidExtensionElementSequence::TruncatedExtensionElement {
+                needed: 9,
+                found: 8,
+            })
         );
     }
 
@@ -471,19 +474,18 @@ mod tests {
     #[test]
     fn error_names_why_the_header_extension_is_not_a_sequence() {
         let unsupported = HeaderForm::try_from(ExtensionProfile::from(0xC0DE)).unwrap_err();
-        let truncated = TruncatedExtensionElement {
-            position: 5,
-            requested: 17,
-            available: 3,
-        };
         assert_eq!(
             [
                 InvalidExtensionElementSequence::from(unsupported).to_string(),
-                InvalidExtensionElementSequence::from(truncated).to_string(),
+                InvalidExtensionElementSequence::TruncatedExtensionElement {
+                    needed: 7,
+                    found: 4,
+                }
+                .to_string(),
             ],
             [
                 "header extension in neither header form",
-                "header extension ends within an extension element",
+                "truncated extension element: 7 octets needed, 4 found",
             ]
         );
     }
@@ -491,25 +493,11 @@ mod tests {
     #[test]
     fn error_has_the_reason_as_its_source() {
         let unsupported = HeaderForm::try_from(ExtensionProfile::from(0xC0DE)).unwrap_err();
-        let truncated = TruncatedExtensionElement {
-            position: 5,
-            requested: 17,
-            available: 3,
-        };
-        let (unsupported_error, truncated_error) = (
-            InvalidExtensionElementSequence::from(unsupported),
-            InvalidExtensionElementSequence::from(truncated),
-        );
         assert_eq!(
-            (
-                unsupported_error
-                    .source()
-                    .and_then(|source| source.downcast_ref::<UnsupportedHeaderForm>()),
-                truncated_error
-                    .source()
-                    .and_then(|source| source.downcast_ref::<TruncatedExtensionElement>()),
-            ),
-            (Some(&unsupported), Some(&truncated))
+            InvalidExtensionElementSequence::from(unsupported)
+                .source()
+                .and_then(|source| source.downcast_ref::<UnsupportedHeaderForm>()),
+            Some(&unsupported)
         );
     }
 }

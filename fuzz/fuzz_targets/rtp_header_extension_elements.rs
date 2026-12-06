@@ -1,9 +1,10 @@
 //! Reads any octets as one RTP packet and the sequence of extension elements
 //! of its header extension (RFC 8285 §4). Checks that the header form agrees
-//! with the first 16 bits, that an element that does not fit is reported at a
-//! field that ends past the data, that the elements and their headers fit the
-//! data, that in the one-byte header form every element has a local identifier
-//! of 1 to 14 and 1 to 16 octets of data, and that nothing follows the end.
+//! with the first 16 bits, that an element the data ends within is reported
+//! with the number of octets of the data found, fewer than needed, that the
+//! elements and their headers fit the data, that in the one-byte header form
+//! every element has a local identifier of 1 to 14 and 1 to 16 octets of data,
+//! and that nothing follows the end.
 //! Then adds the elements, in order, to an owned sequence in the same header
 //! form, and checks that every one fits and that the owned sequence and the
 //! header extension it forms give back the same elements.
@@ -43,13 +44,9 @@ fuzz_target!(|input: &[u8]| {
             );
             return;
         }
-        Err(InvalidExtensionElementSequence::TruncatedExtensionElement(error)) => {
+        Err(InvalidExtensionElementSequence::TruncatedExtensionElement { needed, found }) => {
             assert_eq!(
-                (
-                    expected_header_form.is_some(),
-                    error.position() + error.available(),
-                    error.available() < error.requested()
-                ),
+                (expected_header_form.is_some(), found, found < needed),
                 (true, data_length, true)
             );
             return;
