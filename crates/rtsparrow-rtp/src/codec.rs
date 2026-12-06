@@ -4,9 +4,10 @@
 //!
 //! The 16-bit and 32-bit integer fields that pass through this module lie at
 //! a multiple of their length from the first octet that the reader or the
-//! writer was made with, the first octet of the packet. The other operations
-//! move octets that no rule of RFC 3550 §4 governs: an 8-bit field, and
-//! octets that another part interprets.
+//! writer was made with, the first octet of the packet. The padding octets
+//! that pass through it are zero. The other operations move octets that no
+//! rule of RFC 3550 §4 governs: an 8-bit field, and octets that another part
+//! interprets.
 
 /// Panics unless an integer field of `N` octets at `position` is aligned to
 /// its natural length.
@@ -110,7 +111,7 @@ impl<'a> Writer<'a> {
         reason = "the caller checks that the buffer holds every octet written, which the doc of \
                   Writer requires"
     )]
-    fn next(&mut self, count: usize) -> &mut [u8] {
+    fn next_octets(&mut self, count: usize) -> &mut [u8] {
         let end = self
             .position
             .checked_add(count)
@@ -126,7 +127,7 @@ impl<'a> Writer<'a> {
     /// Writes `octets`, an integer field aligned to its natural length.
     fn write_aligned<const N: usize>(&mut self, octets: [u8; N]) {
         assert_aligned::<N>(self.position);
-        self.next(N).copy_from_slice(&octets);
+        self.next_octets(N).copy_from_slice(&octets);
     }
 
     /// Writes a 16-bit integer field.
@@ -141,7 +142,7 @@ impl<'a> Writer<'a> {
 
     /// Writes `count` padding octets, each zero.
     pub(crate) fn write_zeros(&mut self, count: usize) {
-        self.next(count).fill(0);
+        self.next_octets(count).fill(0);
     }
 
     /// Writes an octet.
@@ -151,7 +152,7 @@ impl<'a> Writer<'a> {
 
     /// Writes `octets`.
     pub(crate) fn write_slice(&mut self, octets: &[u8]) {
-        self.next(octets.len()).copy_from_slice(octets);
+        self.next_octets(octets.len()).copy_from_slice(octets);
     }
 }
 

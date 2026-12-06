@@ -203,7 +203,7 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated { needed } => {
-                write!(formatter, "truncated RTP header of {needed} octets")
+                write!(formatter, "truncated RTP header: {needed} octets needed")
             }
             Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
             Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
@@ -561,7 +561,7 @@ mod tests {
         let cases = [
             (
                 within_csrc_list.as_slice(),
-                "truncated RTP header of 16 octets",
+                "truncated RTP header: 16 octets needed",
                 None,
             ),
             (version_1.as_slice(), "unsupported version 1", None),

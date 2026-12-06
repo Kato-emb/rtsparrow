@@ -1064,13 +1064,17 @@ mod tests {
                 None,
             ),
         ];
-        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
         for (error, text, source) in cases {
             assert_eq!(
                 (error.to_string(), error.source().map(ToString::to_string)),
                 (text.to_string(), source.map(ToString::to_string))
             );
         }
+    }
+
+    #[test]
+    fn a_buffer_too_small_says_so() {
+        assert_eq!(BufferTooSmall.to_string(), "buffer too small");
     }
 
     /// 0005 of `fixtures/rtpdec` has every part: CSRC identifiers, a header

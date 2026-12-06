@@ -100,6 +100,18 @@ pub(crate) struct Truncated {
     pub(crate) needed: usize,
 }
 
+impl fmt::Display for Truncated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "truncated header extension: {} octets needed",
+            self.needed
+        )
+    }
+}
+
+impl core::error::Error for Truncated {}
+
 /// The first 16 bits of a header extension, whose format the profile under
 /// which the implementations are operating defines.
 ///
