@@ -31,7 +31,7 @@ const OCTETS_PER_WORD: usize = 4;
 /// meaning.
 ///
 /// A packet that [`Packet::new`] builds has a body of whole 32-bit words and
-/// no padding. A packet that [`Packet::decode_prefix`] read may have padding
+/// no padding; `new` refuses other octets as a body. A packet that [`Packet::decode_prefix`] read may have padding
 /// whose number of octets is not a multiple of four; its body and its padding
 /// then make whole 32-bit words together.
 ///
@@ -46,15 +46,34 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// The RTCP packet of `packet_type` with `count` and `body`, and no
-    /// padding.
-    pub fn new(packet_type: PacketType, count: Count, body: Body<'a>) -> Self {
-        Self {
+    /// The RTCP packet of `packet_type` with `count` and the body `body`, and
+    /// no padding, or an error if `body` is not a body such a packet can have.
+    ///
+    /// The body borrows `body`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidBodyLength`] if the number of octets of `body` is not a
+    /// multiple of four, or is more than 65535 32-bit words.
+    pub fn new(
+        packet_type: PacketType,
+        count: Count,
+        body: &'a [u8],
+    ) -> Result<Self, InvalidBodyLength> {
+        let length = body.len();
+        // The first word, the body and the padding of a Packet make whole
+        // 32-bit words, one more than the 16-bit length field counts: with no
+        // padding, the body fits when its octets are whole words, and their
+        // number fits 16 bits.
+        if !is_whole_words(length) || u16::try_from(length / OCTETS_PER_WORD).is_err() {
+            return Err(InvalidBodyLength(length));
+        }
+        Ok(Self {
             packet_type,
             count,
-            body,
+            body: Body(body),
             padding: None,
-        }
+        })
     }
 
     /// Reads the RTCP packet at the start of `input`, and returns it with the
@@ -119,10 +138,10 @@ impl<'a> Packet<'a> {
             // COUNT_MASK keeps the five bits that Count holds, so the value is
             // built without the check of its TryFrom.
             count: Count(first_octet & COUNT_MASK),
-            // The body is built without the check of its TryFrom: with padding
-            // whose number of octets is not a multiple of four, it is not whole
-            // words, and its words are as many as the 16-bit length field
-            // counts at most.
+            // Why not the check of Packet::new: with padding whose number of
+            // octets is not a multiple of four, the body is not whole words;
+            // with the padding, it makes the words that the 16-bit length field
+            // counts.
             body: Body(body),
             padding,
         };
@@ -237,7 +256,9 @@ impl core::error::Error for CountOutOfRange {}
 /// RFC 3550 §6.1
 ///
 /// It borrows the octets without interpreting them, and two values are equal
-/// when their octets are.
+/// when their octets are. [`Packet::body`] gives it. Its octets are whole
+/// 32-bit words, but in a packet read whose padding is a number of octets that
+/// is not a multiple of four.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Body<'a>(&'a [u8]);
 
@@ -245,23 +266,6 @@ impl<'a> Body<'a> {
     /// The octets.
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0
-    }
-}
-
-impl<'a> TryFrom<&'a [u8]> for Body<'a> {
-    type Error = InvalidBodyLength;
-
-    /// The body `octets`, or an error if their number is not a multiple of
-    /// four or is more than 65535 words.
-    fn try_from(octets: &'a [u8]) -> Result<Self, Self::Error> {
-        let length = octets.len();
-        // The length field counts the words of the packet minus one, which
-        // are the words of the body: a body fits it when its octets are whole
-        // words, and their number fits 16 bits.
-        if !is_whole_words(length) || u16::try_from(length / OCTETS_PER_WORD).is_err() {
-            return Err(InvalidBodyLength(length));
-        }
-        Ok(Self(octets))
     }
 }
 
@@ -279,8 +283,9 @@ fn is_whole_words(octets: usize) -> bool {
     octets % OCTETS_PER_WORD == 0
 }
 
-/// A number of octets that the body of an RTCP packet cannot have: it is not
-/// a multiple of four, or it is more than 65535 32-bit words.
+/// A number of octets that the body of an RTCP packet that [`Packet::new`]
+/// builds cannot have: it is not a multiple of four, or it is more than 65535
+/// 32-bit words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InvalidBodyLength(usize);
 
@@ -369,7 +374,7 @@ mod tests {
                 .unwrap();
             let count = Count::try_from(self.count).unwrap();
             match self.padding {
-                None => Packet::new(self.packet_type, count, Body::try_from(body).unwrap()),
+                None => Packet::new(self.packet_type, count, body).unwrap(),
                 Some(octet_count) => Packet {
                     packet_type: self.packet_type,
                     count,
@@ -686,8 +691,9 @@ mod tests {
         let unknown = Packet::new(
             PacketType::from(210),
             Count::try_from(7).unwrap(),
-            Body::try_from(octets.as_slice()).unwrap(),
-        );
+            octets.as_slice(),
+        )
+        .unwrap();
         assert_eq!(
             read_all(PION_0007),
             Ok(vec![
@@ -728,6 +734,19 @@ mod tests {
                 padding: Some(3),
                 length: 4,
             }],
+        );
+    }
+
+    /// The table of the README of `fixtures/pion` gives the data of 0000,
+    /// `hi`, after the SSRC and the name: a body of 10 octets, which Pion
+    /// follows with 2 octets of padding.
+    #[test]
+    fn deviation_body_that_pion_follows_with_padding_of_2_octets_cannot_build_a_packet_without_padding()
+     {
+        let (read, _) = Packet::decode_prefix(PION_0000).unwrap();
+        assert_eq!(
+            Packet::new(read.packet_type(), read.count(), read.body().as_bytes()),
+            Err(InvalidBodyLength(10))
         );
     }
 
@@ -833,8 +852,9 @@ mod tests {
                 Packet::new(
                     PacketType::APPLICATION_DEFINED,
                     Count::try_from(0).unwrap(),
-                    Body::try_from(PION_0001.get(4..).unwrap()).unwrap()
-                ),
+                    PION_0001.get(4..).unwrap()
+                )
+                .unwrap(),
                 [0xff, 0xff].as_slice()
             ))
         );
@@ -889,8 +909,9 @@ mod tests {
             let packet = Packet::new(
                 PacketType::APPLICATION_DEFINED,
                 Count::try_from(0).unwrap(),
-                Body::try_from(body).unwrap(),
-            );
+                body,
+            )
+            .unwrap();
             (packet.length(), packet.padding(), packet.padding_bit())
         };
         assert_eq!(
@@ -918,11 +939,19 @@ mod tests {
     }
 
     #[test]
-    fn a_body_is_whole_32_bit_words_as_many_as_the_length_field_counts() {
+    fn a_packet_is_built_only_with_a_body_of_whole_32_bit_words_as_many_as_the_length_field_counts_after_the_first_word()
+     {
         let octets = vec![0; 262_144];
+        let build = |length: usize| {
+            Packet::new(
+                PacketType::APPLICATION_DEFINED,
+                Count::try_from(0).unwrap(),
+                truncated(&octets, length),
+            )
+        };
         for length in [0, 4, 262_140] {
             assert_eq!(
-                Body::try_from(truncated(&octets, length)).map(|body| body.as_bytes().len()),
+                build(length).map(|packet| packet.body().as_bytes().len()),
                 Ok(length)
             );
         }
@@ -931,26 +960,26 @@ mod tests {
             (262_142, "body length 262142 is not a multiple of 4"),
             (262_144, "out-of-range body length 262144"),
         ] {
-            let error = Body::try_from(truncated(&octets, length)).unwrap_err();
+            let error = build(length).unwrap_err();
             assert_eq!((error.get(), error.to_string()), (length, text.to_string()));
         }
     }
 
     #[test]
     fn bodies_are_equal_when_their_octets_are_and_debug_prints_their_length() {
+        fn body(octets: &[u8]) -> Body<'_> {
+            Packet::new(
+                PacketType::APPLICATION_DEFINED,
+                Count::try_from(0).unwrap(),
+                octets,
+            )
+            .unwrap()
+            .body()
+        }
         let octets = [0xaa; 8];
         let copy = octets;
-        assert_eq!(
-            Body::try_from(octets.as_slice()),
-            Body::try_from(copy.as_slice())
-        );
-        assert_ne!(
-            Body::try_from(octets.as_slice()),
-            Body::try_from([0xab; 8].as_slice())
-        );
-        assert_eq!(
-            format!("{:?}", Body::try_from(octets.as_slice()).unwrap()),
-            "Body { len: 8 }"
-        );
+        assert_eq!(body(&octets), body(&copy));
+        assert_ne!(body(&octets), body(&[0xab; 8]));
+        assert_eq!(format!("{:?}", body(&octets)), "Body { len: 8 }");
     }
 }
