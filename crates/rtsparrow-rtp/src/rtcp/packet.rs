@@ -83,18 +83,21 @@ impl<'a> Packet<'a> {
             return Err(Error::UnsupportedVersion(version));
         }
 
-        let after_first_word_length = usize::from(length) * OCTETS_PER_WORD;
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "the words that the 16-bit length field counts, and one word more, take \
+                      fewer octets than a usize counts, since usize has at least 32 bits"
+        )]
+        let (after_first_word_length, packet_length) = usize::from(length)
+            .checked_mul(OCTETS_PER_WORD)
+            .and_then(|octets| Some((octets, OCTETS_PER_WORD.checked_add(octets)?)))
+            .expect("the octets of an RTCP packet should fit a usize");
         let Some(after_first_word) = reader.read_slice(after_first_word_length) else {
-            #[expect(
-                clippy::expect_used,
-                clippy::missing_panics_doc,
-                reason = "the words that the 16-bit length field counts, and one word more, take \
-                          fewer octets than a usize counts, since usize has at least 32 bits"
-            )]
-            let needed = OCTETS_PER_WORD
-                .checked_add(after_first_word_length)
-                .expect("the octets of an RTCP packet should fit a usize");
-            return Err(Error::TruncatedPacket { needed, found });
+            return Err(Error::TruncatedPacket {
+                needed: packet_length,
+                found,
+            });
         };
 
         let (body, padding) = if first_octet & PADDING_BIT != 0 {
@@ -341,78 +344,78 @@ mod tests {
     const PION_0007: &[u8] = include_bytes!("../../../../fixtures/pion/rtcp/0007.bin");
     const WEBRTC_RS_0001: &[u8] = include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0001.bin");
 
-    /// The octets of `input` from `start`, `length` of them.
-    fn octets(input: &[u8], start: usize, length: usize) -> &[u8] {
-        input
-            .get(start..start.checked_add(length).unwrap())
-            .unwrap()
-    }
-
-    /// The packet of `packet_type` and `count` whose body is the
-    /// `body_length` octets of `input` from `body_start`, with no padding.
-    fn packet(
-        input: &[u8],
-        packet_type: u8,
+    /// A packet that the octets of a file are expected to read as, with its
+    /// length field.
+    #[derive(Debug, Clone, Copy)]
+    struct Expected {
+        packet_type: PacketType,
         count: u8,
+        /// Where the body starts in the octets read.
         body_start: usize,
         body_length: usize,
-    ) -> Packet<'_> {
-        Packet::new(
-            PacketType::from(packet_type),
-            Count::try_from(count).unwrap(),
-            Body::try_from(octets(input, body_start, body_length)).unwrap(),
-        )
+        /// The number of padding octets, if the packet has padding.
+        padding: Option<u8>,
+        length: u16,
     }
 
-    /// The packet of `packet_type` and `count` whose body is the
-    /// `body_length` octets of `input` from `body_start`, which need not be
-    /// whole 32-bit words, with `padding_octet_count` octets of padding.
-    fn padded_packet(
-        input: &[u8],
-        packet_type: u8,
-        count: u8,
-        body_start: usize,
-        body_length: usize,
-        padding_octet_count: u8,
-    ) -> Packet<'_> {
-        Packet {
-            packet_type: PacketType::from(packet_type),
-            count: Count::try_from(count).unwrap(),
-            body: Body(octets(input, body_start, body_length)),
-            padding: Some(Padding(NonZeroU8::new(padding_octet_count).unwrap())),
+    impl Expected {
+        /// The packet, whose body is the octets of `input` that `body_start`
+        /// and `body_length` give. A packet with no padding is built with
+        /// `Packet::new`; a padded one, which `new` cannot build, from its
+        /// fields.
+        fn packet(self, input: &[u8]) -> Packet<'_> {
+            let body = input
+                .get(self.body_start..self.body_start.checked_add(self.body_length).unwrap())
+                .unwrap();
+            let count = Count::try_from(self.count).unwrap();
+            match self.padding {
+                None => Packet::new(self.packet_type, count, Body::try_from(body).unwrap()),
+                Some(octet_count) => Packet {
+                    packet_type: self.packet_type,
+                    count,
+                    body: Body(body),
+                    padding: Some(Padding(NonZeroU8::new(octet_count).unwrap())),
+                },
+            }
         }
     }
 
+    /// An empty receiver report at the start of the octets read, as the
+    /// READMEs of `fixtures/` describe the first packet of many files (aiortc
+    /// and webrtc-rs read no report block): its first word and the SSRC of
+    /// its sender.
+    const EMPTY_RECEIVER_REPORT: Expected = Expected {
+        packet_type: PacketType::RECEIVER_REPORT,
+        count: 0,
+        body_start: 4,
+        body_length: 4,
+        padding: None,
+        length: 1,
+    };
+
     /// The packets that `decode_prefix` reads one after another from `input`
-    /// up to its end, each with its length field.
-    fn read_all(input: &[u8]) -> Result<Vec<(Packet<'_>, u16)>, Error> {
+    /// up to its end, each with its length field and its padding bit.
+    fn read_all(input: &[u8]) -> Result<Vec<(Packet<'_>, u16, bool)>, Error> {
         let mut packets = Vec::new();
         let mut rest = input;
         while !rest.is_empty() {
             let (packet, after) = Packet::decode_prefix(rest)?;
-            packets.push((packet, packet.length()));
+            packets.push((packet, packet.length(), packet.padding_bit()));
             rest = after;
         }
         Ok(packets)
     }
 
-    /// A packet with no padding, as its packet type, its count, the start and
-    /// the length of its body in the octets read, and its length field.
-    type ReadPacket = (u8, u8, usize, usize, u16);
-
-    /// The packet type of a packet, and the number of octets of its body.
-    type TypeAndBodyLength = (PacketType, usize);
-
-    /// Checks that `input`, which `label` names, reads as `packets`, each
-    /// its packet type, its count, the start and the length of its body in
-    /// `input`, and its length field, with no padding.
-    fn assert_reads(label: &str, input: &[u8], packets: &[ReadPacket]) {
-        let expected: Vec<(Packet<'_>, u16)> = packets
+    /// Checks that `input`, which `label` names, reads as `expected`, one
+    /// after another to its end.
+    fn assert_reads(label: &str, input: &[u8], expected: &[Expected]) {
+        let expected: Vec<(Packet<'_>, u16, bool)> = expected
             .iter()
-            .map(|&(packet_type, count, body_start, body_length, length)| {
+            .map(|packet| {
                 (
-                    packet(input, packet_type, count, body_start, body_length),
-                    length,
+                    packet.packet(input),
+                    packet.length,
+                    packet.padding.is_some(),
                 )
             })
             .collect();
@@ -433,30 +436,103 @@ mod tests {
             "0000",
             AIORTC_0000,
             &[
-                (200, 2, 4, 72, 18),
-                (202, 1, 80, 24, 6),
-                (203, 1, 108, 4, 1),
+                Expected {
+                    packet_type: PacketType::SENDER_REPORT,
+                    count: 2,
+                    body_start: 4,
+                    body_length: 72,
+                    padding: None,
+                    length: 18,
+                },
+                Expected {
+                    packet_type: PacketType::SOURCE_DESCRIPTION,
+                    count: 1,
+                    body_start: 80,
+                    body_length: 24,
+                    padding: None,
+                    length: 6,
+                },
+                Expected {
+                    packet_type: PacketType::GOODBYE,
+                    count: 1,
+                    body_start: 108,
+                    body_length: 4,
+                    padding: None,
+                    length: 1,
+                },
             ],
         );
         assert_reads(
             "0001",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0001.bin"),
-            &[(201, 1, 4, 28, 7), (202, 1, 36, 16, 4)],
+            &[
+                Expected {
+                    packet_type: PacketType::RECEIVER_REPORT,
+                    count: 1,
+                    body_start: 4,
+                    body_length: 28,
+                    padding: None,
+                    length: 7,
+                },
+                Expected {
+                    packet_type: PacketType::SOURCE_DESCRIPTION,
+                    count: 1,
+                    body_start: 36,
+                    body_length: 16,
+                    padding: None,
+                    length: 4,
+                },
+            ],
         );
         assert_reads(
             "0002",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0002.bin"),
-            &[(201, 0, 4, 4, 1), (203, 1, 12, 4, 1)],
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::GOODBYE,
+                    count: 1,
+                    body_start: 12,
+                    body_length: 4,
+                    padding: None,
+                    length: 1,
+                },
+            ],
         );
         assert_reads(
             "0003",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0003.bin"),
-            &[(201, 31, 4, 748, 187)],
+            &[Expected {
+                packet_type: PacketType::RECEIVER_REPORT,
+                count: 31,
+                body_start: 4,
+                body_length: 748,
+                padding: None,
+                length: 187,
+            }],
         );
         assert_reads(
             "0004",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0004.bin"),
-            &[(201, 0, 4, 4, 1), (202, 3, 12, 64, 16), (203, 3, 80, 12, 3)],
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::SOURCE_DESCRIPTION,
+                    count: 3,
+                    body_start: 12,
+                    body_length: 64,
+                    padding: None,
+                    length: 16,
+                },
+                Expected {
+                    packet_type: PacketType::GOODBYE,
+                    count: 3,
+                    body_start: 80,
+                    body_length: 12,
+                    padding: None,
+                    length: 3,
+                },
+            ],
         );
     }
 
@@ -466,8 +542,30 @@ mod tests {
     /// name and the data.
     #[test]
     fn application_defined_packets_that_pion_wrote_read_as_pion_and_tcpdump_read_them() {
-        assert_reads("0001", PION_0001, &[(204, 0, 4, 12, 3)]);
-        assert_reads("0002", PION_0002, &[(204, 31, 4, 8, 2)]);
+        assert_reads(
+            "0001",
+            PION_0001,
+            &[Expected {
+                packet_type: PacketType::APPLICATION_DEFINED,
+                count: 0,
+                body_start: 4,
+                body_length: 12,
+                padding: None,
+                length: 3,
+            }],
+        );
+        assert_reads(
+            "0002",
+            PION_0002,
+            &[Expected {
+                packet_type: PacketType::APPLICATION_DEFINED,
+                count: 31,
+                body_start: 4,
+                body_length: 8,
+                padding: None,
+                length: 2,
+            }],
+        );
     }
 
     /// The README of `fixtures/webrtc-rs` gives the report blocks, the chunks
@@ -480,13 +578,40 @@ mod tests {
         assert_reads(
             "0000",
             include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0000.bin"),
-            &[(201, 0, 4, 4, 1), (202, 3, 12, 328, 82)],
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::SOURCE_DESCRIPTION,
+                    count: 3,
+                    body_start: 12,
+                    body_length: 328,
+                    padding: None,
+                    length: 82,
+                },
+            ],
         );
         assert_reads(
             "0002",
             include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0002.bin"),
-            &[(201, 0, 4, 4, 1), (203, 1, 12, 8, 2)],
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::GOODBYE,
+                    count: 1,
+                    body_start: 12,
+                    body_length: 8,
+                    padding: None,
+                    length: 2,
+                },
+            ],
         );
+    }
+
+    /// The packet type of a packet, and the number of octets of its body.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct PacketTypeAndBodyLength {
+        packet_type: PacketType,
+        body_length: usize,
     }
 
     /// The README of `fixtures/ffmpeg` gives the reports (none) that aiortc
@@ -497,36 +622,56 @@ mod tests {
     /// packet type and the length of the body of those packets are compared.
     #[test]
     fn packets_that_ffmpeg_sent_read_as_aiortc_and_tcpdump_read_them_to_the_end_of_each_file() {
-        let sdes = (PacketType::SOURCE_DESCRIPTION, 24);
-        let bye = (PacketType::GOODBYE, 4);
-        let cases: [(&[u8], &[TypeAndBodyLength]); 4] = [
+        let sender_report = Expected {
+            packet_type: PacketType::SENDER_REPORT,
+            count: 0,
+            body_start: 4,
+            body_length: 24,
+            padding: None,
+            length: 6,
+        };
+        let source_description = PacketTypeAndBodyLength {
+            packet_type: PacketType::SOURCE_DESCRIPTION,
+            body_length: 24,
+        };
+        let goodbye = PacketTypeAndBodyLength {
+            packet_type: PacketType::GOODBYE,
+            body_length: 4,
+        };
+        let cases: [(&[u8], &[PacketTypeAndBodyLength]); 4] = [
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0000.bin"),
-                &[sdes],
+                &[source_description],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0001.bin"),
-                &[sdes],
+                &[source_description],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0002.bin"),
-                &[sdes],
+                &[source_description],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0003.bin"),
-                &[sdes, bye],
+                &[source_description, goodbye],
             ),
         ];
         for (index, (input, after_sender_report)) in cases.into_iter().enumerate() {
             let packets = read_all(input).unwrap();
             let (first, rest) = packets.split_first().unwrap();
-            let rest: Vec<TypeAndBodyLength> = rest
+            let rest: Vec<PacketTypeAndBodyLength> = rest
                 .iter()
-                .map(|(packet, _)| (packet.packet_type(), packet.body().as_bytes().len()))
+                .map(|(packet, _, _)| PacketTypeAndBodyLength {
+                    packet_type: packet.packet_type(),
+                    body_length: packet.body().as_bytes().len(),
+                })
                 .collect();
             assert_eq!(
                 (*first, rest.as_slice()),
-                ((packet(input, 200, 0, 4, 24), 6), after_sender_report),
+                (
+                    (sender_report.packet(input), sender_report.length, false),
+                    after_sender_report
+                ),
                 "{index:04}"
             );
         }
@@ -545,7 +690,10 @@ mod tests {
         );
         assert_eq!(
             read_all(PION_0007),
-            Ok(vec![(packet(PION_0007, 201, 0, 4, 4), 1), (unknown, 2)])
+            Ok(vec![
+                (EMPTY_RECEIVER_REPORT.packet(PION_0007), 1, false),
+                (unknown, 2, false)
+            ])
         );
     }
 
@@ -557,13 +705,29 @@ mod tests {
     #[test]
     fn deviation_padding_that_pion_writes_after_application_dependent_data_is_kept_as_its_number_of_octets()
      {
-        assert_eq!(
-            read_all(PION_0000),
-            Ok(vec![(padded_packet(PION_0000, 204, 5, 4, 10, 2), 3)])
+        assert_reads(
+            "0000",
+            PION_0000,
+            &[Expected {
+                packet_type: PacketType::APPLICATION_DEFINED,
+                count: 5,
+                body_start: 4,
+                body_length: 10,
+                padding: Some(2),
+                length: 3,
+            }],
         );
-        assert_eq!(
-            read_all(PION_0003),
-            Ok(vec![(padded_packet(PION_0003, 204, 1, 4, 13, 3), 4)])
+        assert_reads(
+            "0003",
+            PION_0003,
+            &[Expected {
+                packet_type: PacketType::APPLICATION_DEFINED,
+                count: 1,
+                body_start: 4,
+                body_length: 13,
+                padding: Some(3),
+                length: 4,
+            }],
         );
     }
 
@@ -577,17 +741,20 @@ mod tests {
     #[test]
     fn deviation_padding_that_webrtc_rs_writes_after_a_reason_for_leaving_is_kept_as_its_number_of_octets()
      {
-        let packets = read_all(WEBRTC_RS_0001).unwrap();
-        let read: Vec<(Packet<'_>, u16, bool)> = packets
-            .iter()
-            .map(|&(packet, length)| (packet, length, packet.padding_bit()))
-            .collect();
-        assert_eq!(
-            read,
-            vec![
-                (packet(WEBRTC_RS_0001, 201, 0, 4, 4), 1, false),
-                (padded_packet(WEBRTC_RS_0001, 203, 2, 12, 27, 1), 7, true),
-            ]
+        assert_reads(
+            "0001",
+            WEBRTC_RS_0001,
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::GOODBYE,
+                    count: 2,
+                    body_start: 12,
+                    body_length: 27,
+                    padding: Some(1),
+                    length: 7,
+                },
+            ],
         );
     }
 
@@ -662,7 +829,14 @@ mod tests {
         let followed = [PION_0001, &[0xff, 0xff]].concat();
         assert_eq!(
             Packet::decode_prefix(&followed),
-            Ok((packet(PION_0001, 204, 0, 4, 12), [0xff, 0xff].as_slice()))
+            Ok((
+                Packet::new(
+                    PacketType::APPLICATION_DEFINED,
+                    Count::try_from(0).unwrap(),
+                    Body::try_from(PION_0001.get(4..).unwrap()).unwrap()
+                ),
+                [0xff, 0xff].as_slice()
+            ))
         );
     }
 
@@ -692,17 +866,17 @@ mod tests {
     #[test]
     fn padding_may_take_every_octet_after_the_first_word_and_leave_the_body_empty() {
         let only_padding = changed(PION_0000, 15, |_| 12);
-        assert_eq!(
-            Packet::decode_prefix(&only_padding).map(|(packet, rest)| (
-                packet,
-                packet.length(),
-                rest
-            )),
-            Ok((
-                padded_packet(&only_padding, 204, 5, 4, 0, 12),
-                3,
-                [].as_slice()
-            ))
+        assert_reads(
+            "0000 of fixtures/pion with the last octet 12",
+            &only_padding,
+            &[Expected {
+                packet_type: PacketType::APPLICATION_DEFINED,
+                count: 5,
+                body_start: 4,
+                body_length: 0,
+                padding: Some(12),
+                length: 3,
+            }],
         );
     }
 

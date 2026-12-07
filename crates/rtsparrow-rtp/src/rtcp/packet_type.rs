@@ -11,14 +11,13 @@
 pub struct PacketType(u8);
 
 impl PacketType {
-    /// The packet type of a report from a participant that is an active sender.
+    /// The packet type of a reception report with sender information.
     ///
     /// sender report (SR), RFC 3550 §12.1
     #[doc(alias = "SR")]
     pub const SENDER_REPORT: Self = Self(200);
 
-    /// The packet type of a report from a participant that is not an active
-    /// sender.
+    /// The packet type of a reception report without sender information.
     ///
     /// receiver report (RR), RFC 3550 §12.1
     #[doc(alias = "RR")]
