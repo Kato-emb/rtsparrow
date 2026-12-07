@@ -32,3 +32,10 @@ path = "fuzz_targets/rtp_header_extension_elements.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rtcp_packet"
+path = "fuzz_targets/rtcp_packet.rs"
+test = false
+doc = false
+bench = false

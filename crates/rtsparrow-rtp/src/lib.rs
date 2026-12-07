@@ -11,6 +11,7 @@ use core::fmt;
 
 mod codec;
 mod ntp_timestamp;
+pub mod rtcp;
 pub mod rtp;
 mod ssrc_identifier;
 
