@@ -31,9 +31,10 @@ const OCTETS_PER_WORD: usize = 4;
 /// meaning.
 ///
 /// A packet that [`Packet::new`] builds has a body of whole 32-bit words and
-/// no padding; `new` refuses other octets as a body. A packet that [`Packet::decode_prefix`] read may have padding
-/// whose number of octets is not a multiple of four; its body and its padding
-/// then make whole 32-bit words together.
+/// no padding; `new` refuses other octets as a body. A packet that
+/// [`Packet::decode_prefix`] read may have padding whose number of octets is
+/// not a multiple of four; its body and its padding then make whole 32-bit
+/// words together.
 ///
 /// [`VERSION`]: crate::VERSION
 #[doc(alias = "individual RTCP packet")]
@@ -192,7 +193,10 @@ impl<'a> Packet<'a> {
             .filter(|&octets| is_whole_words(octets))
             .and_then(|octets| (octets / OCTETS_PER_WORD).checked_sub(1))
             .and_then(|words| u16::try_from(words).ok())
-            .expect("an RTCP packet should be whole 32-bit words, one more than the length field counts");
+            .expect(
+                "an RTCP packet should be whole 32-bit words, one more than the length field \
+                 counts",
+            );
         length
     }
 }
