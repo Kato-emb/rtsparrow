@@ -14,8 +14,18 @@ use rtsparrow_rtp::rtcp;
 fuzz_target!(|input: &[u8]| {
     match rtcp::Packet::decode_prefix(input) {
         Ok((packet, rest)) => {
-            let packet_length = 4 * (usize::from(packet.length()) + 1);
-            assert_eq!(packet_length + rest.len(), input.len());
+            let packet_length = usize::from(packet.length())
+                .checked_add(1)
+                .and_then(|words| words.checked_mul(4))
+                .expect(
+                    "the octets of the words that the 16-bit length field counts, \
+                     and one word more, should fit a usize",
+                );
+            assert_eq!(
+                packet_length.checked_add(rest.len()),
+                Some(input.len()),
+                "a packet read and the octets after it should be the whole input"
+            );
 
             let mut expected = input
                 .get(..packet_length)
