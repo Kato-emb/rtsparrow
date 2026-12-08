@@ -39,7 +39,7 @@ impl<'a> HeaderExtension<'a> {
             needed: OCTETS_PER_WORD,
         })?;
         let data = reader
-            .read_slice(usize::from(length) * OCTETS_PER_WORD)
+            .read_slice(octets_of_data(length))
             .ok_or(Error::Truncated {
                 needed: octets_with_words(length),
             })?;
@@ -87,8 +87,22 @@ fn octets_with_words(length: u16) -> usize {
                   fewer octets than a usize counts, since usize has at least 32 bits"
     )]
     let octets = OCTETS_PER_WORD
-        .checked_add(usize::from(length) * OCTETS_PER_WORD)
+        .checked_add(octets_of_data(length))
         .expect("the octets of a header extension should fit a usize");
+    octets
+}
+
+/// The number of octets of the data of a header extension whose length field
+/// holds `length`: that many 32-bit words.
+fn octets_of_data(length: u16) -> usize {
+    #[expect(
+        clippy::expect_used,
+        reason = "the words that the 16-bit length field counts take fewer octets than a usize \
+                  counts, since usize has at least 32 bits"
+    )]
+    let octets = usize::from(length)
+        .checked_mul(OCTETS_PER_WORD)
+        .expect("the octets of header extension data should fit a usize");
     octets
 }
 
