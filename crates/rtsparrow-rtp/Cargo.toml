@@ -21,3 +21,7 @@ criterion = { version = "0.7.0", default-features = false, features = ["cargo_be
 [[bench]]
 name = "rtp_packet"
 harness = false
+
+[[bench]]
+name = "rtcp_packet"
+harness = false
