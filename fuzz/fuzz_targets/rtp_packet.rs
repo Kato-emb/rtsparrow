@@ -46,25 +46,45 @@ fuzz_target!(|input: &[u8]| {
         )
     );
 
-    let header_extension_length = packet
-        .header_extension
-        .map_or(0, |extension| 4 + 4 * usize::from(extension.length()));
+    let header_extension_length = packet.header_extension.map_or(0, |extension| {
+        usize::from(extension.length())
+            .checked_mul(4)
+            .and_then(|octets| octets.checked_add(4))
+            .expect(
+                "the first word of a header extension and the words that its 16-bit length \
+                 field counts should fit a usize",
+            )
+    });
     let padding_length = packet
         .padding
         .map_or(0, |padding| usize::from(padding.get()));
     assert_eq!(
-        12 + 4 * csrc_count
-            + header_extension_length
-            + packet.payload.as_bytes().len()
-            + padding_length,
-        input.len()
+        csrc_count
+            .checked_mul(4)
+            .and_then(|octets| octets.checked_add(12))
+            .and_then(|octets| octets.checked_add(header_extension_length))
+            .and_then(|octets| octets.checked_add(packet.payload.as_bytes().len()))
+            .and_then(|octets| octets.checked_add(padding_length)),
+        Some(input.len()),
+        "the RTP header, the header extension, the payload and the padding of a packet read \
+         should be the whole input"
     );
 
     let mut expected = input.to_vec();
     if let Some(padding) = packet.padding {
         assert_eq!(input.last(), Some(&padding.get()));
-        let before_padding = input.len() - padding_length;
-        expected[before_padding..input.len() - 1].fill(0);
+        let last = input
+            .len()
+            .checked_sub(1)
+            .expect("a packet read should have its last octet");
+        let before_padding = input
+            .len()
+            .checked_sub(padding_length)
+            .expect("the padding of a packet read should fit the input");
+        expected
+            .get_mut(before_padding..last)
+            .expect("the padding of a packet read should fit the input")
+            .fill(0);
     }
 
     let mut output = vec![0; input.len()];
@@ -74,7 +94,11 @@ fuzz_target!(|input: &[u8]| {
         (input.len(), Ok(()), expected)
     );
 
-    let short_length = input.len() * usize::from(last_octet) / 256;
+    let short_length = input
+        .len()
+        .checked_mul(usize::from(last_octet))
+        .expect("the octets of a packet read, times the value of an octet, should fit a usize")
+        / 256;
     let mut short = vec![0xee; short_length];
     assert!(
         packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),

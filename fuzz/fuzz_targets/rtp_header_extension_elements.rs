@@ -29,7 +29,10 @@ fuzz_target!(|input: &[u8]| {
         Some(HeaderForm::OneByte)
     } else if bits >> 4 == 0x100 {
         Some(HeaderForm::TwoByte {
-            appbits: Appbits::try_from(u8::try_from(bits & 0xF).unwrap()).unwrap(),
+            appbits: Appbits::try_from(
+                u8::try_from(bits & 0xF).expect("the four least significant bits should fit a u8"),
+            )
+            .expect("the four least significant bits should be appbits"),
         })
     } else {
         None
@@ -61,10 +64,14 @@ fuzz_target!(|input: &[u8]| {
     };
     let mut elements = sequence.extension_elements();
     let read: Vec<_> = elements.by_ref().collect();
-    let octets_read: usize = read
+    let octets_read = read
         .iter()
-        .map(|element| header_length + element.data.as_bytes().len())
-        .sum();
+        .try_fold(0_usize, |octets, element| {
+            octets
+                .checked_add(header_length)?
+                .checked_add(element.data.as_bytes().len())
+        })
+        .expect("the octets of the elements read and their headers should fit a usize");
     let out_of_one_byte_form = (header_form == HeaderForm::OneByte)
         .then(|| {
             read.iter().find(|element| {
