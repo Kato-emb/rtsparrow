@@ -172,8 +172,9 @@ fn octets_with_identifiers(csrc_count: u8) -> usize {
         reason = "the identifiers that a u8 counts take far fewer octets than a usize counts, \
                   so the octets in every packet more still fit a usize"
     )]
-    let octets = OCTETS_IN_EVERY_PACKET
-        .checked_add(usize::from(csrc_count) * OCTETS_PER_IDENTIFIER)
+    let octets = usize::from(csrc_count)
+        .checked_mul(OCTETS_PER_IDENTIFIER)
+        .and_then(|identifiers| OCTETS_IN_EVERY_PACKET.checked_add(identifiers))
         .expect("the octets of an RTP header should fit a usize");
     octets
 }
