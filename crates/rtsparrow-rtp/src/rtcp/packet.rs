@@ -2,8 +2,8 @@ use core::fmt;
 use core::num::NonZeroU8;
 
 use super::{Error, PacketType};
-use crate::VERSION;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
+use crate::{BufferTooSmall, VERSION};
 
 /// The position of the version in the first octet of an RTCP packet: its two
 /// most significant bits, shifted down by this many bits.
@@ -185,11 +185,7 @@ impl<'a> Packet<'a> {
             reason = "a Packet holds a first word, a body and padding that make whole 32-bit \
                       words, at most one more than the 16-bit length field counts"
         )]
-        let length = OCTETS_PER_WORD
-            .checked_add(self.body.0.len())
-            .and_then(|octets| {
-                octets.checked_add(self.padding.map_or(0, |padding| usize::from(padding.get())))
-            })
+        let length = Some(self.encoded_len())
             .filter(|&octets| is_whole_words(octets))
             .and_then(|octets| (octets / OCTETS_PER_WORD).checked_sub(1))
             .and_then(|words| u16::try_from(words).ok())
@@ -198,6 +194,56 @@ impl<'a> Packet<'a> {
                  counts",
             );
         length
+    }
+
+    /// The number of octets that [`Packet::encode`] writes.
+    pub fn encoded_len(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "a Packet holds a first word, a body and padding of at most as many 32-bit \
+                      words as the 16-bit length field counts, plus one, and usize has at least \
+                      32 bits"
+        )]
+        let encoded_len = OCTETS_PER_WORD
+            .checked_add(self.body.0.len())
+            .and_then(|octets| {
+                octets.checked_add(self.padding.map_or(0, |padding| usize::from(padding.get())))
+            })
+            .expect("the octets of an RTCP packet should fit a usize");
+        encoded_len
+    }
+
+    /// Writes the packet into the first [`Packet::encoded_len`] octets of
+    /// `buffer`, and leaves the octets after them as they were.
+    ///
+    /// The padding is written as zeros, then the octet that holds their
+    /// number. A packet that [`Packet::decode_prefix`] read from some octets
+    /// is written as those octets, but for the octets of its padding before
+    /// the last, which are written as zeros.
+    ///
+    /// # Errors
+    ///
+    /// [`BufferTooSmall`] if `buffer` is shorter than
+    /// [`Packet::encoded_len`]. Nothing is then written into `buffer`.
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
+        // Writer needs room for the whole packet up front to avoid a partial write before a panic.
+        if buffer.len() < self.encoded_len() {
+            return Err(BufferTooSmall);
+        }
+        let first_octet = VERSION << VERSION_SHIFT
+            | if self.padding_bit() { PADDING_BIT } else { 0 }
+            // A Count never exceeds COUNT_MASK, so it holds no bit beside the bits of COUNT_MASK.
+            | self.count.0;
+        let mut writer = Writer::new(buffer);
+        writer.write_u8(first_octet);
+        writer.write_u8(self.packet_type.get());
+        writer.write_u16(self.length());
+        writer.write_slice(self.body.0);
+        if let Some(padding) = self.padding {
+            padding.write(&mut writer);
+        }
+        Ok(())
     }
 }
 
@@ -333,6 +379,18 @@ impl Padding {
     pub fn get(self) -> u8 {
         self.0.get()
     }
+
+    /// Writes the padding: zeros, then the octet that holds their number.
+    fn write(self, writer: &mut Writer<'_>) {
+        #[expect(clippy::expect_used, reason = "a NonZeroU8 holds at least 1")]
+        let before_last = self
+            .0
+            .get()
+            .checked_sub(1)
+            .expect("a padding should have at least its last octet");
+        writer.write_zeros(usize::from(before_last));
+        writer.write_u8(self.0.get());
+    }
 }
 
 #[cfg(test)]
@@ -439,9 +497,8 @@ mod tests {
     /// of 0000 to 0002: the program in that README writes one chunk with
     /// `RtcpSdesPacket.cname`, and the sources of each goodbye as
     /// `sources=[...]`. A length field is the octets over four, minus one.
-    #[test]
-    fn packets_that_aiortc_wrote_read_as_aiortc_and_tcpdump_read_them() {
-        assert_reads(
+    const AIORTC: [(&str, &[u8], &[Expected]); 5] = [
+        (
             "0000",
             AIORTC_0000,
             &[
@@ -470,8 +527,8 @@ mod tests {
                     length: 1,
                 },
             ],
-        );
-        assert_reads(
+        ),
+        (
             "0001",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0001.bin"),
             &[
@@ -492,8 +549,8 @@ mod tests {
                     length: 4,
                 },
             ],
-        );
-        assert_reads(
+        ),
+        (
             "0002",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0002.bin"),
             &[
@@ -507,8 +564,8 @@ mod tests {
                     length: 1,
                 },
             ],
-        );
-        assert_reads(
+        ),
+        (
             "0003",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0003.bin"),
             &[Expected {
@@ -519,8 +576,8 @@ mod tests {
                 padding: None,
                 length: 187,
             }],
-        );
-        assert_reads(
+        ),
+        (
             "0004",
             include_bytes!("../../../../fixtures/aiortc/rtcp/0004.bin"),
             &[
@@ -542,16 +599,22 @@ mod tests {
                     length: 3,
                 },
             ],
-        );
+        ),
+    ];
+
+    #[test]
+    fn packets_that_aiortc_wrote_read_as_aiortc_and_tcpdump_read_them() {
+        for (label, input, expected) in AIORTC {
+            assert_reads(label, input, expected);
+        }
     }
 
     /// The table of the README of `fixtures/pion` gives the subtype and the
     /// data of each application-defined packet, and tcpdump its length in
     /// octets (`type-0xcc 16`, `type-0xcc 12`): the body is the SSRC, the
     /// name and the data.
-    #[test]
-    fn application_defined_packets_that_pion_wrote_read_as_pion_and_tcpdump_read_them() {
-        assert_reads(
+    const PION_APPLICATION_DEFINED: [(&str, &[u8], &[Expected]); 2] = [
+        (
             "0001",
             PION_0001,
             &[Expected {
@@ -562,8 +625,8 @@ mod tests {
                 padding: None,
                 length: 3,
             }],
-        );
-        assert_reads(
+        ),
+        (
             "0002",
             PION_0002,
             &[Expected {
@@ -574,7 +637,14 @@ mod tests {
                 padding: None,
                 length: 2,
             }],
-        );
+        ),
+    ];
+
+    #[test]
+    fn application_defined_packets_that_pion_wrote_read_as_pion_and_tcpdump_read_them() {
+        for (label, input, expected) in PION_APPLICATION_DEFINED {
+            assert_reads(label, input, expected);
+        }
     }
 
     /// The README of `fixtures/webrtc-rs` gives the report blocks, the chunks
@@ -582,9 +652,8 @@ mod tests {
     /// tcpdump read of the source description and the goodbye (`sdes 332`,
     /// `bye 12`); the receiver report is the octets of the file that they
     /// leave.
-    #[test]
-    fn packets_that_webrtc_rs_wrote_read_as_webrtc_rs_and_tcpdump_read_them() {
-        assert_reads(
+    const WEBRTC_RS: [(&str, &[u8], &[Expected]); 2] = [
+        (
             "0000",
             include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0000.bin"),
             &[
@@ -598,8 +667,8 @@ mod tests {
                     length: 82,
                 },
             ],
-        );
-        assert_reads(
+        ),
+        (
             "0002",
             include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0002.bin"),
             &[
@@ -613,7 +682,14 @@ mod tests {
                     length: 2,
                 },
             ],
-        );
+        ),
+    ];
+
+    #[test]
+    fn packets_that_webrtc_rs_wrote_read_as_webrtc_rs_and_tcpdump_read_them() {
+        for (label, input, expected) in WEBRTC_RS {
+            assert_reads(label, input, expected);
+        }
     }
 
     /// The packet type of a packet, and the number of octets of its body.
@@ -629,43 +705,50 @@ mod tests {
     /// sender report is the octets of the file that they leave. The README
     /// has no independent count of the chunks and the sources, so only the
     /// packet type and the length of the body of those packets are compared.
-    #[test]
-    fn packets_that_ffmpeg_sent_read_as_aiortc_and_tcpdump_read_them_to_the_end_of_each_file() {
-        let sender_report = Expected {
-            packet_type: PacketType::SENDER_REPORT,
-            count: 0,
-            body_start: 4,
-            body_length: 24,
-            padding: None,
-            length: 6,
-        };
-        let source_description = PacketTypeAndBodyLength {
+    const FFMPEG_SENDER_REPORT: Expected = Expected {
+        packet_type: PacketType::SENDER_REPORT,
+        count: 0,
+        body_start: 4,
+        body_length: 24,
+        padding: None,
+        length: 6,
+    };
+
+    /// The source description and the goodbye that follow the sender report
+    /// in each file of `fixtures/ffmpeg/rtcp`, as the doc of
+    /// [`FFMPEG_SENDER_REPORT`] says.
+    const FFMPEG: [(&[u8], &[PacketTypeAndBodyLength]); 4] = {
+        const SOURCE_DESCRIPTION: PacketTypeAndBodyLength = PacketTypeAndBodyLength {
             packet_type: PacketType::SOURCE_DESCRIPTION,
             body_length: 24,
         };
-        let goodbye = PacketTypeAndBodyLength {
+        const GOODBYE: PacketTypeAndBodyLength = PacketTypeAndBodyLength {
             packet_type: PacketType::GOODBYE,
             body_length: 4,
         };
-        let cases: [(&[u8], &[PacketTypeAndBodyLength]); 4] = [
+        [
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0000.bin"),
-                &[source_description],
+                &[SOURCE_DESCRIPTION],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0001.bin"),
-                &[source_description],
+                &[SOURCE_DESCRIPTION],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0002.bin"),
-                &[source_description],
+                &[SOURCE_DESCRIPTION],
             ),
             (
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0003.bin"),
-                &[source_description, goodbye],
+                &[SOURCE_DESCRIPTION, GOODBYE],
             ),
-        ];
-        for (index, (input, after_sender_report)) in cases.into_iter().enumerate() {
+        ]
+    };
+
+    #[test]
+    fn packets_that_ffmpeg_sent_read_as_aiortc_and_tcpdump_read_them_to_the_end_of_each_file() {
+        for (index, (input, after_sender_report)) in FFMPEG.into_iter().enumerate() {
             let packets = read_all(input).unwrap();
             let (first, rest) = packets.split_first().unwrap();
             let rest: Vec<PacketTypeAndBodyLength> = rest
@@ -678,7 +761,11 @@ mod tests {
             assert_eq!(
                 (*first, rest.as_slice()),
                 (
-                    (sender_report.packet(input), sender_report.length, false),
+                    (
+                        FFMPEG_SENDER_REPORT.packet(input),
+                        FFMPEG_SENDER_REPORT.length,
+                        false
+                    ),
                     after_sender_report
                 ),
                 "{index:04}"
@@ -779,6 +866,180 @@ mod tests {
                 },
             ],
         );
+    }
+
+    /// The octets that `packet` writes into a buffer of its encoded length.
+    fn written(packet: Packet<'_>) -> Vec<u8> {
+        let mut buffer = vec![0; packet.encoded_len()];
+        packet.encode(&mut buffer).unwrap();
+        buffer
+    }
+
+    /// The octets that the packets of `input`, read one after another with
+    /// `decode_prefix` to its end, write one after another.
+    fn written_back(input: &[u8]) -> Vec<u8> {
+        read_all(input)
+            .unwrap()
+            .into_iter()
+            .flat_map(|(packet, _, _)| written(packet))
+            .collect()
+    }
+
+    /// Checks that the packets of `input`, which `label` names, are written
+    /// back as `input`, and that each of `expected`, built with
+    /// `Packet::new`, is written as its octets of `input`.
+    fn assert_writes(label: &str, input: &[u8], expected: &[Expected]) {
+        let built: Vec<Vec<u8>> = expected
+            .iter()
+            .map(|packet| written(packet.packet(input)))
+            .collect();
+        let octets: Vec<Vec<u8>> = expected
+            .iter()
+            .map(|packet| {
+                let start = packet.body_start.checked_sub(4).unwrap();
+                let end = packet.body_start.checked_add(packet.body_length).unwrap();
+                input.get(start..end).unwrap().to_vec()
+            })
+            .collect();
+        assert_eq!(
+            (written_back(input), built),
+            (input.to_vec(), octets),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn packets_that_aiortc_wrote_are_written_back_as_their_octets_and_built_as_aiortc_and_tcpdump_read_them()
+     {
+        for (label, input, expected) in AIORTC {
+            assert_writes(label, input, expected);
+        }
+    }
+
+    #[test]
+    fn application_defined_packets_that_pion_wrote_are_written_back_as_their_octets_and_built_as_pion_and_tcpdump_read_them()
+     {
+        for (label, input, expected) in PION_APPLICATION_DEFINED {
+            assert_writes(label, input, expected);
+        }
+    }
+
+    #[test]
+    fn packets_that_webrtc_rs_wrote_are_written_back_as_their_octets_and_built_as_webrtc_rs_and_tcpdump_read_them()
+     {
+        for (label, input, expected) in WEBRTC_RS {
+            assert_writes(label, input, expected);
+        }
+    }
+
+    #[test]
+    fn packets_that_ffmpeg_sent_are_written_back_as_their_octets_and_a_sender_report_built_as_aiortc_and_tcpdump_read_it()
+     {
+        for (index, (input, _)) in FFMPEG.into_iter().enumerate() {
+            assert_writes(&format!("{index:04}"), input, &[FFMPEG_SENDER_REPORT]);
+        }
+    }
+
+    /// The README of `fixtures/pion` prints the packet of type 210 that
+    /// follows the receiver report as the octets Pion wrote:
+    /// `[135 210 0 2 1 2 3 4 5 6 7 8]`.
+    #[test]
+    fn a_packet_of_a_type_rfc_3550_does_not_define_is_written_back_as_its_octets() {
+        assert_writes(
+            "0007",
+            PION_0007,
+            &[
+                EMPTY_RECEIVER_REPORT,
+                Expected {
+                    packet_type: PacketType::from(210),
+                    count: 7,
+                    body_start: 12,
+                    body_length: 8,
+                    padding: None,
+                    length: 2,
+                },
+            ],
+        );
+    }
+
+    /// 0000 of `fixtures/pion`, whose padding of 2 octets Pion fills with
+    /// the number 2, with the octet of its padding before the last zero.
+    const PION_0000_WITH_ZEROS_BEFORE_THE_LAST_PADDING_OCTET: [u8; 16] = [
+        0xa5, 0xcc, 0x00, 0x03, 0x12, 0x34, 0x56, 0x78, 0x54, 0x45, 0x53, 0x54, 0x68, 0x69, 0x00,
+        0x02,
+    ];
+
+    /// The table of the README of `fixtures/pion` gives the data, `hi` and
+    /// `three`, which Pion follows with 2 and 3 octets of padding, each
+    /// octet holding their number.
+    #[test]
+    fn deviation_padding_that_pion_writes_after_application_dependent_data_is_written_back_with_its_number_of_octets_and_zeros_before_the_last()
+     {
+        assert_eq!(
+            (written_back(PION_0000), written_back(PION_0003)),
+            (
+                PION_0000_WITH_ZEROS_BEFORE_THE_LAST_PADDING_OCTET.to_vec(),
+                vec![
+                    0xa1, 0xcc, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04, 0x70, 0x69, 0x6f, 0x6e, 0x74,
+                    0x68, 0x72, 0x65, 0x65, 0x00, 0x00, 0x03
+                ]
+            )
+        );
+    }
+
+    /// The README of `fixtures/pion` (Source descriptions and goodbyes) says
+    /// that webrtc-rs pads the reason for leaving of this goodbye with one
+    /// octet of padding, which is the octet that holds the number.
+    #[test]
+    fn deviation_padding_that_webrtc_rs_writes_after_a_reason_for_leaving_is_written_back_with_its_number_of_octets()
+     {
+        assert_eq!(
+            written_back(WEBRTC_RS_0001),
+            vec![
+                0x80, 0xc9, 0x00, 0x01, 0x0a, 0x0b, 0x0c, 0x0d, 0xa2, 0xcb, 0x00, 0x07, 0x0a, 0x0b,
+                0x0c, 0x0d, 0x12, 0x34, 0x56, 0x78, 0x12, 0x63, 0x61, 0x6d, 0x65, 0x72, 0x61, 0x20,
+                0x6d, 0x61, 0x6c, 0x66, 0x75, 0x6e, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x01
+            ]
+        );
+    }
+
+    /// 0000 of `fixtures/pion` has padding, so every part is written.
+    #[test]
+    fn a_buffer_shorter_than_the_packet_is_too_small_and_left_as_it_was() {
+        let (packet, _) = Packet::decode_prefix(PION_0000).unwrap();
+        for buffer_length in 0..PION_0000_WITH_ZEROS_BEFORE_THE_LAST_PADDING_OCTET.len() {
+            let mut buffer = vec![0xee; buffer_length];
+            assert_eq!(
+                (packet.encode(&mut buffer), buffer),
+                (Err(BufferTooSmall), vec![0xee; buffer_length]),
+                "{buffer_length}"
+            );
+        }
+    }
+
+    /// 0000 of `fixtures/pion` has padding, so every part is written.
+    #[test]
+    fn a_buffer_as_long_as_the_packet_or_longer_gets_the_packet_at_its_start_and_the_rest_as_it_was()
+     {
+        let (packet, _) = Packet::decode_prefix(PION_0000).unwrap();
+        let length = PION_0000_WITH_ZEROS_BEFORE_THE_LAST_PADDING_OCTET.len();
+        for buffer_length in [length, length.checked_add(1).unwrap(), 1500] {
+            let mut buffer = vec![0xee; buffer_length];
+            let result = packet.encode(&mut buffer);
+            let after = vec![0xee; buffer_length.checked_sub(length).unwrap()];
+            assert_eq!(
+                (result, buffer),
+                (
+                    Ok(()),
+                    [
+                        PION_0000_WITH_ZEROS_BEFORE_THE_LAST_PADDING_OCTET.as_slice(),
+                        &after
+                    ]
+                    .concat()
+                ),
+                "{buffer_length}"
+            );
+        }
     }
 
     /// `packet` with its first `length` octets only.
