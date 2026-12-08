@@ -227,6 +227,7 @@ impl<'a> Packet<'a> {
     /// [`BufferTooSmall`] if `buffer` is shorter than
     /// [`Packet::encoded_len`]. Nothing is then written into `buffer`.
     pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
+        // Writer needs room for the whole packet up front to avoid a partial write before a panic.
         if buffer.len() < self.encoded_len() {
             return Err(BufferTooSmall);
         }

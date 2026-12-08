@@ -17,10 +17,27 @@ fuzz_target!(|input: &[u8]| {
             let packet_length = 4 * (usize::from(packet.length()) + 1);
             assert_eq!(packet_length + rest.len(), input.len());
 
-            let mut expected = input[..packet_length].to_vec();
-            if input[0] & 0x20 != 0 {
-                let octet_count = usize::from(expected[packet_length - 1]);
-                expected[packet_length - octet_count..packet_length - 1].fill(0);
+            let mut expected = input
+                .get(..packet_length)
+                .expect("a packet read should fit the input")
+                .to_vec();
+            let first_octet = *input.first().expect("a packet read should start the input");
+            if first_octet & 0x20 != 0 {
+                let last = packet_length
+                    .checked_sub(1)
+                    .expect("a packet read should have at least its first word");
+                let octet_count = usize::from(
+                    *expected
+                        .get(last)
+                        .expect("a packet read should have its last octet"),
+                );
+                let padding_start = packet_length
+                    .checked_sub(octet_count)
+                    .expect("the padding of a packet read should fit the packet");
+                expected
+                    .get_mut(padding_start..last)
+                    .expect("the padding of a packet read should fit the packet")
+                    .fill(0);
             }
             let mut written = vec![0; packet.encoded_len()];
             let result = packet.encode(&mut written);
@@ -29,7 +46,9 @@ fuzz_target!(|input: &[u8]| {
                 (Ok(()), expected, packet_length)
             );
 
-            let short_length = packet_length - 1;
+            let short_length = packet_length
+                .checked_sub(1)
+                .expect("a packet read should have at least its first word");
             let mut short = vec![0xee; short_length];
             assert!(
                 packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
