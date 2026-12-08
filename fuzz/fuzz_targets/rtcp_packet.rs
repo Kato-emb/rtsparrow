@@ -4,7 +4,8 @@
 //! that octets that end within the packet are reported as fewer than it needs.
 //! Checks that a packet read is written back as the octets it was read from,
 //! but for the octets of its padding before the last, which are written as
-//! zeros (RFC 3550 §4).
+//! zeros (RFC 3550 §4), and that writing it into a buffer one octet too
+//! small fails and leaves the buffer as it was.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -26,6 +27,13 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(
                 (result, written, packet.encoded_len()),
                 (Ok(()), expected, packet_length)
+            );
+
+            let short_length = packet_length - 1;
+            let mut short = vec![0xee; short_length];
+            assert!(
+                packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
+                "a packet of {packet_length} octets written into {short_length}"
             );
         }
         Err(rtcp::Error::TruncatedPacket { needed, found }) => {
