@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use super::packet::OCTETS_PER_WORD;
+use super::packet::{OCTETS_PER_WORD, is_whole_words};
 
 /// The octets that a profile adds after the reception report blocks of a
 /// sender report or a receiver report: a whole number of 32-bit words.
@@ -35,7 +35,7 @@ impl<'a> TryFrom<&'a [u8]> for ProfileSpecificExtensions<'a> {
     /// is not a multiple of four.
     fn try_from(octets: &'a [u8]) -> Result<Self, Self::Error> {
         let length = octets.len();
-        if length % OCTETS_PER_WORD != 0 {
+        if !is_whole_words(length) {
             return Err(InvalidProfileSpecificExtensionsLength(length));
         }
         Ok(Self(octets))

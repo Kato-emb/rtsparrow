@@ -5,11 +5,7 @@
 //! Checks that a packet read is written back as the octets it was read from,
 //! but for the octets of its padding before the last, which are written as
 //! zeros (RFC 3550 §4), and that writing it into a buffer one octet too
-//! small fails and leaves the buffer as it was. Checks that a packet read as a
-//! receiver report is one exactly when its packet type is 201, its body holds
-//! the SSRC identifier and the reception report blocks that its count gives,
-//! and the octets after them are whole 32-bit words, which are its
-//! profile-specific extensions (RFC 3550 §6.4.2, §6.4.3).
+//! small fails and leaves the buffer as it was.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -68,48 +64,6 @@ fuzz_target!(|input: &[u8]| {
                 packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
                 "a packet of {packet_length} octets written into {short_length}"
             );
-
-            let count = usize::from(packet.count().get());
-            let body_length = packet.body().as_bytes().len();
-            let blocks_end = count
-                .checked_mul(24)
-                .and_then(|octets| octets.checked_add(4))
-                .expect("the SSRC identifier and 31 blocks at most should fit a usize");
-            let expected = if packet.packet_type() != rtcp::PacketType::RECEIVER_REPORT {
-                Err(Ok(rtcp::Error::UnexpectedPacketType(packet.packet_type())))
-            } else if body_length < blocks_end {
-                Err(Ok(rtcp::Error::TruncatedReceiverReport {
-                    needed: blocks_end.checked_add(4).expect(
-                        "the first word, the SSRC identifier and the blocks should fit a usize",
-                    ),
-                    found: body_length
-                        .checked_add(4)
-                        .expect("the first word and the body of a packet read should fit a usize"),
-                }))
-            } else {
-                let extensions_length = body_length
-                    .checked_sub(blocks_end)
-                    .expect("the blocks should end within the body");
-                if extensions_length % 4 == 0 {
-                    Ok((count, extensions_length))
-                } else {
-                    Err(Err(extensions_length))
-                }
-            };
-            let read = rtcp::ReceiverReport::try_from(packet)
-                .map(|report| {
-                    (
-                        report.reception_report_blocks().len(),
-                        report.profile_specific_extensions().as_bytes().len(),
-                    )
-                })
-                .map_err(|error| match error {
-                    rtcp::Error::InvalidProfileSpecificExtensionsLength(length) => {
-                        Err(length.get())
-                    }
-                    other => Ok(other),
-                });
-            assert_eq!(read, expected);
         }
         Err(rtcp::Error::TruncatedPacket { needed, found }) => {
             assert_eq!((found, found < needed), (input.len(), true));

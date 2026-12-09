@@ -135,10 +135,12 @@ impl From<u8> for FractionLost {
 }
 
 /// The number of RTP data packets from a source lost since the beginning of
-/// reception: the packets expected less the packets received, which is
-/// negative when duplicates arrived.
+/// reception.
 ///
 /// cumulative number of packets lost, RFC 3550 §6.4.1
+///
+/// It is the expected count less the received count, including late and
+/// duplicate packets. The result can be negative.
 ///
 /// It is a signed integer of 24 bits, from -8388608 to 8388607.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -11,8 +11,7 @@ use crate::codec::Reader;
 /// The number of octets of the SSRC identifier of the sender of a report.
 const SSRC_OCTETS: usize = 4;
 
-/// The reception quality of the sources that a participant that sends no data
-/// has heard.
+/// The reception quality of the sources heard by the reporting participant.
 ///
 /// receiver report, RFC 3550 §6.4.2
 ///

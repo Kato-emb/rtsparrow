@@ -82,9 +82,11 @@ impl fmt::Display for Error {
                 formatter,
                 "truncated receiver report: {needed} octets needed, {found} found"
             ),
-            Self::InvalidProfileSpecificExtensionsLength(_) => {
-                formatter.write_str("invalid profile-specific extensions length")
-            }
+            Self::InvalidProfileSpecificExtensionsLength(length) => write!(
+                formatter,
+                "invalid profile-specific extensions length {}",
+                length.get()
+            ),
         }
     }
 }
@@ -157,7 +159,7 @@ mod tests {
         assert_eq!(
             (error.to_string(), error.source().map(ToString::to_string)),
             (
-                "invalid profile-specific extensions length".to_string(),
+                "invalid profile-specific extensions length 23".to_string(),
                 Some("profile-specific extensions length 23 is not a multiple of 4".to_string())
             )
         );

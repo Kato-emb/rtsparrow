@@ -327,7 +327,7 @@ impl fmt::Debug for Body<'_> {
 }
 
 /// Whether `octets` octets make a whole number of 32-bit words.
-fn is_whole_words(octets: usize) -> bool {
+pub(super) fn is_whole_words(octets: usize) -> bool {
     octets % OCTETS_PER_WORD == 0
 }
 

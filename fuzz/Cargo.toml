@@ -39,3 +39,10 @@ path = "fuzz_targets/rtcp_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rtcp_receiver_report"
+path = "fuzz_targets/rtcp_receiver_report.rs"
+test = false
+doc = false
+bench = false
