@@ -1,15 +1,31 @@
 //! The RTCP packet and its parts: the packet type, the five bits whose meaning
 //! the packet type gives, the octets after the first word, and the padding.
+//!
+//! The receiver report, read from an RTCP packet, and its parts: the reception
+//! report blocks and the profile-specific extensions.
 
 use core::fmt;
 
 mod packet;
 mod packet_type;
+mod profile_specific_extensions;
+mod receiver_report;
+mod reception_report_block;
 
 pub use packet::{Body, Count, CountOutOfRange, InvalidBodyLength, Packet, Padding};
 pub use packet_type::PacketType;
+pub use profile_specific_extensions::{
+    InvalidProfileSpecificExtensionsLength, ProfileSpecificExtensions,
+};
+pub use receiver_report::ReceiverReport;
+pub use reception_report_block::{
+    CumulativeNumberOfPacketsLost, CumulativeNumberOfPacketsLostOutOfRange, DelaySinceLastSr,
+    ExtendedHighestSequenceNumberReceived, FractionLost, InterarrivalJitter, ReceptionReportBlock,
+    ReceptionReportBlocks, ReceptionReportCountOutOfRange,
+};
 
-/// Why a sequence of octets is not an RTCP packet.
+/// Why a sequence of octets is not an RTCP packet, or an RTCP packet is not
+/// the report it was read as.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Error {
@@ -31,6 +47,20 @@ pub enum Error {
     /// The last octet of the padded RTCP packet gives a number of padding
     /// octets that is zero, or greater than the octets after the first word.
     InvalidPaddingOctetCount(u8),
+    /// The packet type is not that of the report the packet was read as.
+    UnexpectedPacketType(PacketType),
+    /// The body of the RTCP packet ends before the SSRC identifier of the
+    /// sender and the reception report blocks that the count gives.
+    TruncatedReceiverReport {
+        /// The number of octets of the first word, the SSRC identifier and
+        /// the reception report blocks.
+        needed: usize,
+        /// The number of octets of the first word and the body.
+        found: usize,
+    },
+    /// The octets after the reception report blocks are not whole 32-bit
+    /// words, as profile-specific extensions are.
+    InvalidProfileSpecificExtensionsLength(InvalidProfileSpecificExtensionsLength),
 }
 
 impl fmt::Display for Error {
@@ -45,11 +75,33 @@ impl fmt::Display for Error {
             Self::InvalidPaddingOctetCount(octet_count) => {
                 write!(formatter, "invalid padding octet count {octet_count}")
             }
+            Self::UnexpectedPacketType(packet_type) => {
+                write!(formatter, "unexpected packet type {}", packet_type.get())
+            }
+            Self::TruncatedReceiverReport { needed, found } => write!(
+                formatter,
+                "truncated receiver report: {needed} octets needed, {found} found"
+            ),
+            Self::InvalidProfileSpecificExtensionsLength(_) => {
+                formatter.write_str("invalid profile-specific extensions length")
+            }
         }
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidProfileSpecificExtensionsLength(error) => Some(error),
+            Self::TruncatedPacket { .. }
+            | Self::UnsupportedVersion(_)
+            | Self::MissingPadding
+            | Self::InvalidPaddingOctetCount(_)
+            | Self::UnexpectedPacketType(_)
+            | Self::TruncatedReceiverReport { .. } => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -78,6 +130,17 @@ mod tests {
                 Error::InvalidPaddingOctetCount(9),
                 "invalid padding octet count 9",
             ),
+            (
+                Error::UnexpectedPacketType(PacketType::SENDER_REPORT),
+                "unexpected packet type 200",
+            ),
+            (
+                Error::TruncatedReceiverReport {
+                    needed: 56,
+                    found: 32,
+                },
+                "truncated receiver report: 56 octets needed, 32 found",
+            ),
         ];
         for (error, text) in cases {
             assert_eq!(
@@ -85,5 +148,18 @@ mod tests {
                 (text.to_string(), true)
             );
         }
+    }
+
+    #[test]
+    fn profile_specific_extensions_that_are_not_whole_words_have_the_length_as_their_source() {
+        let source = ProfileSpecificExtensions::try_from([0; 23].as_slice()).unwrap_err();
+        let error = Error::InvalidProfileSpecificExtensionsLength(source);
+        assert_eq!(
+            (error.to_string(), error.source().map(ToString::to_string)),
+            (
+                "invalid profile-specific extensions length".to_string(),
+                Some("profile-specific extensions length 23 is not a multiple of 4".to_string())
+            )
+        );
     }
 }

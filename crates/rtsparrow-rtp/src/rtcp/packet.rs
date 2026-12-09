@@ -19,6 +19,10 @@ const COUNT_MASK: u8 = 0x1f;
 /// The number of octets in a 32-bit word, the unit of the length field.
 const OCTETS_PER_WORD: usize = 4;
 
+/// The number of octets of the first word of an RTCP packet, which holds the
+/// version, the padding bit, the count, the packet type and the length field.
+pub(super) const FIRST_WORD_OCTETS: usize = OCTETS_PER_WORD;
+
 /// One packet of the control information that RTCP carries: its packet type,
 /// and the octets that the packet type gives a structure.
 ///
@@ -61,14 +65,7 @@ impl<'a> Packet<'a> {
         count: Count,
         body: &'a [u8],
     ) -> Result<Self, InvalidBodyLength> {
-        let length = body.len();
-        // The first word, the body and the padding of a Packet make whole
-        // 32-bit words, one more than the 16-bit length field counts: with no
-        // padding, the body fits when its octets are whole words, and their
-        // number fits 16 bits.
-        if !is_whole_words(length) || u16::try_from(length / OCTETS_PER_WORD).is_err() {
-            return Err(InvalidBodyLength(length));
-        }
+        check_body_length(body.len())?;
         Ok(Self {
             packet_type,
             count,
@@ -95,7 +92,7 @@ impl<'a> Packet<'a> {
         let mut reader = Reader::new(input);
         let mut first_word = || Some((reader.read_u8()?, reader.read_u8()?, reader.read_u16()?));
         let (first_octet, packet_type, length) = first_word().ok_or(Error::TruncatedPacket {
-            needed: OCTETS_PER_WORD,
+            needed: FIRST_WORD_OCTETS,
             found,
         })?;
         let version = first_octet >> VERSION_SHIFT;
@@ -111,7 +108,7 @@ impl<'a> Packet<'a> {
         )]
         let (after_first_word_length, packet_length) = usize::from(length)
             .checked_mul(OCTETS_PER_WORD)
-            .and_then(|octets| Some((octets, OCTETS_PER_WORD.checked_add(octets)?)))
+            .and_then(|octets| Some((octets, FIRST_WORD_OCTETS.checked_add(octets)?)))
             .expect("the octets of an RTCP packet should fit a usize");
         let Some(after_first_word) = reader.read_slice(after_first_word_length) else {
             return Err(Error::TruncatedPacket {
@@ -205,7 +202,7 @@ impl<'a> Packet<'a> {
                       words as the 16-bit length field counts, plus one, and usize has at least \
                       32 bits"
         )]
-        let encoded_len = OCTETS_PER_WORD
+        let encoded_len = FIRST_WORD_OCTETS
             .checked_add(self.body.0.len())
             .and_then(|octets| {
                 octets.checked_add(self.padding.map_or(0, |padding| usize::from(padding.get())))
@@ -333,9 +330,21 @@ fn is_whole_words(octets: usize) -> bool {
     octets % OCTETS_PER_WORD == 0
 }
 
-/// A number of octets that the body of an RTCP packet that [`Packet::new`]
-/// builds cannot have: it is not a multiple of four, or it is more than 65535
-/// 32-bit words.
+/// Checks that `length` octets are a body that an RTCP packet with no padding
+/// can have, or returns the error that says they are not.
+pub(super) fn check_body_length(length: usize) -> Result<(), InvalidBodyLength> {
+    // The first word, the body and the padding of a Packet make whole 32-bit
+    // words, one more than the 16-bit length field counts: with no padding,
+    // the body fits when its octets are whole words, and their number fits 16
+    // bits.
+    if !is_whole_words(length) || u16::try_from(length / OCTETS_PER_WORD).is_err() {
+        return Err(InvalidBodyLength(length));
+    }
+    Ok(())
+}
+
+/// A number of octets that the body of an RTCP packet cannot have: it is not a
+/// multiple of four, or it is more than 65535 32-bit words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InvalidBodyLength(usize);
 
