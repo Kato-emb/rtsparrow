@@ -1,15 +1,10 @@
 //! The receiver report.
 
-use super::packet::{FIRST_WORD_OCTETS, check_body_length};
-use super::reception_report_block::octets_of;
+use super::report::{self, ReportParts, check_report_body_length, read_report};
 use super::{
     Error, InvalidBodyLength, Packet, PacketType, ProfileSpecificExtensions, ReceptionReportBlocks,
 };
 use crate::SsrcIdentifier;
-use crate::codec::Reader;
-
-/// The number of octets of the SSRC identifier of the sender of a report.
-const SSRC_OCTETS: usize = 4;
 
 /// The reception quality of the sources heard by the reporting participant.
 ///
@@ -42,17 +37,7 @@ impl<'a> ReceiverReport<'a> {
         reception_report_blocks: ReceptionReportBlocks,
         profile_specific_extensions: ProfileSpecificExtensions<'a>,
     ) -> Result<Self, InvalidBodyLength> {
-        #[expect(
-            clippy::expect_used,
-            clippy::missing_panics_doc,
-            reason = "the reception report blocks take few octets, and the profile-specific \
-                      extensions are a slice, of at most isize::MAX octets"
-        )]
-        let body_length = SSRC_OCTETS
-            .checked_add(reception_report_blocks.encoded_len())
-            .and_then(|octets| octets.checked_add(profile_specific_extensions.as_bytes().len()))
-            .expect("the octets of the body of a receiver report should fit a usize");
-        check_body_length(body_length)?;
+        check_report_body_length(0, &reception_report_blocks, profile_specific_extensions)?;
         Ok(Self {
             ssrc,
             reception_report_blocks,
@@ -98,37 +83,23 @@ impl<'a> TryFrom<Packet<'a>> for ReceiverReport<'a> {
         if packet_type != PacketType::RECEIVER_REPORT {
             return Err(Error::UnexpectedPacketType(packet_type));
         }
-        let count = packet.count();
-        let body = packet.body().as_bytes();
-
-        // Why not a reader of the whole packet: the body starts one 32-bit
-        // word after the first octet of the packet, so its 32-bit fields stay
-        // aligned.
-        let mut reader = Reader::new(body);
-        let mut ssrc_and_blocks = || {
-            Some((
-                reader.read_u32()?,
-                ReceptionReportBlocks::read(&mut reader, count)?,
-            ))
-        };
-        let Some((ssrc, reception_report_blocks)) = ssrc_and_blocks() else {
-            #[expect(
-                clippy::expect_used,
-                reason = "the blocks that a Count gives take few octets, and the body is a slice, \
-                          of at most isize::MAX octets"
-            )]
-            let (needed, found) = FIRST_WORD_OCTETS
-                .checked_add(SSRC_OCTETS)
-                .and_then(|octets| octets.checked_add(octets_of(count)))
-                .zip(FIRST_WORD_OCTETS.checked_add(body.len()))
-                .expect("the octets of a receiver report should fit a usize");
-            return Err(Error::TruncatedReceiverReport { needed, found });
-        };
-        let profile_specific_extensions = ProfileSpecificExtensions::try_from(reader.rest())
-            .map_err(Error::InvalidProfileSpecificExtensionsLength)?;
-
+        let ReportParts {
+            ssrc,
+            section: (),
+            reception_report_blocks,
+            profile_specific_extensions,
+        } = read_report(packet.body().as_bytes(), packet.count(), 0, |_| Some(())).map_err(
+            |error| match error {
+                report::Error::Truncated { needed, found } => {
+                    Error::TruncatedReceiverReport { needed, found }
+                }
+                report::Error::InvalidProfileSpecificExtensionsLength(length) => {
+                    Error::InvalidProfileSpecificExtensionsLength(length)
+                }
+            },
+        )?;
         Ok(Self {
-            ssrc: SsrcIdentifier::from(ssrc),
+            ssrc,
             reception_report_blocks,
             profile_specific_extensions,
         })

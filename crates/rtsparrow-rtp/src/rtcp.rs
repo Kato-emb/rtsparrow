@@ -3,6 +3,8 @@
 //!
 //! The receiver report, read from an RTCP packet, and its parts: the reception
 //! report blocks and the profile-specific extensions.
+//!
+//! The sender report, read from an RTCP packet, and its sender information.
 
 use core::fmt;
 
@@ -11,6 +13,8 @@ mod packet_type;
 mod profile_specific_extensions;
 mod receiver_report;
 mod reception_report_block;
+mod report;
+mod sender_report;
 
 pub use packet::{Body, Count, CountOutOfRange, InvalidBodyLength, Packet, Padding};
 pub use packet_type::PacketType;
@@ -23,6 +27,7 @@ pub use reception_report_block::{
     ExtendedHighestSequenceNumberReceived, FractionLost, InterarrivalJitter, ReceptionReportBlock,
     ReceptionReportBlocks, ReceptionReportCountOutOfRange,
 };
+pub use sender_report::{SenderInformation, SenderReport, SendersOctetCount, SendersPacketCount};
 
 /// Why a sequence of octets is not an RTCP packet, or an RTCP packet is not
 /// the report it was read as.
@@ -58,6 +63,16 @@ pub enum Error {
         /// The number of octets of the first word and the body.
         found: usize,
     },
+    /// The body of the RTCP packet ends before the SSRC identifier of the
+    /// sender, the sender information and the reception report blocks that
+    /// the count gives.
+    TruncatedSenderReport {
+        /// The number of octets of the first word, the SSRC identifier, the
+        /// sender information and the reception report blocks.
+        needed: usize,
+        /// The number of octets of the first word and the body.
+        found: usize,
+    },
     /// The octets after the reception report blocks are not whole 32-bit
     /// words, as profile-specific extensions are.
     InvalidProfileSpecificExtensionsLength(InvalidProfileSpecificExtensionsLength),
@@ -82,6 +97,10 @@ impl fmt::Display for Error {
                 formatter,
                 "truncated receiver report: {needed} octets needed, {found} found"
             ),
+            Self::TruncatedSenderReport { needed, found } => write!(
+                formatter,
+                "truncated sender report: {needed} octets needed, {found} found"
+            ),
             Self::InvalidProfileSpecificExtensionsLength(length) => write!(
                 formatter,
                 "invalid profile-specific extensions length {}",
@@ -100,7 +119,8 @@ impl core::error::Error for Error {
             | Self::MissingPadding
             | Self::InvalidPaddingOctetCount(_)
             | Self::UnexpectedPacketType(_)
-            | Self::TruncatedReceiverReport { .. } => None,
+            | Self::TruncatedReceiverReport { .. }
+            | Self::TruncatedSenderReport { .. } => None,
         }
     }
 }
@@ -142,6 +162,13 @@ mod tests {
                     found: 32,
                 },
                 "truncated receiver report: 56 octets needed, 32 found",
+            ),
+            (
+                Error::TruncatedSenderReport {
+                    needed: 100,
+                    found: 76,
+                },
+                "truncated sender report: 100 octets needed, 76 found",
             ),
         ];
         for (error, text) in cases {

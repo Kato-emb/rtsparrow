@@ -40,6 +40,12 @@ impl NtpTimestamp {
         fractional_part
     }
 
+    /// The NTP timestamp of the integer part `integer_part` and the fractional
+    /// part `fractional_part`.
+    pub fn from_parts(integer_part: u32, fractional_part: u32) -> Self {
+        Self((u64::from(integer_part) << 32) | u64::from(fractional_part))
+    }
+
     /// The middle 32 bits: the low 16 bits of the integer part and the high 16
     /// bits of the fractional part.
     pub fn to_compact(self) -> CompactNtpTimestamp {
@@ -252,7 +258,7 @@ mod tests {
     // fixtures/ffmpeg/rtcp; the README there tells how the two parts were
     // read.
     #[test]
-    fn the_parts_are_the_first_and_last_32_bits() {
+    fn the_parts_are_the_first_and_last_32_bits_and_build_the_timestamp() {
         let cases = [
             (0xeeb8_0d92_d8d4_fdf3, 4_005_039_506, 3_637_837_299),
             (0xeeb8_0d97_d999_9999, 4_005_039_511, 3_650_722_201),
@@ -262,8 +268,12 @@ mod tests {
         for (bits, integer_part, fractional_part) in cases {
             let timestamp = NtpTimestamp::from(bits);
             assert_eq!(
-                (timestamp.integer_part(), timestamp.fractional_part()),
-                (integer_part, fractional_part)
+                (
+                    timestamp.integer_part(),
+                    timestamp.fractional_part(),
+                    NtpTimestamp::from_parts(integer_part, fractional_part)
+                ),
+                (integer_part, fractional_part, timestamp)
             );
         }
     }
