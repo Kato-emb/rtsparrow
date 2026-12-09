@@ -16,8 +16,9 @@ const PADDING_BIT: u8 = 0x20;
 /// reception report count, the source count or the subtype.
 const COUNT_MASK: u8 = 0x1f;
 
-/// The number of octets in a 32-bit word, the unit of the length field.
-const OCTETS_PER_WORD: usize = 4;
+/// The number of octets in a 32-bit word, the unit in which the length field
+/// counts and at whose boundaries the parts of an RTCP packet end.
+pub(super) const OCTETS_PER_WORD: usize = 4;
 
 /// The number of octets of the first word of an RTCP packet, which holds the
 /// version, the padding bit, the count, the packet type and the length field.

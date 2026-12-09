@@ -2,9 +2,7 @@
 
 use core::fmt;
 
-/// The number of octets in a 32-bit word, the unit of profile-specific
-/// extensions.
-const OCTETS_PER_WORD: usize = 4;
+use super::packet::OCTETS_PER_WORD;
 
 /// The octets that a profile adds after the reception report blocks of a
 /// sender report or a receiver report: a whole number of 32-bit words.
