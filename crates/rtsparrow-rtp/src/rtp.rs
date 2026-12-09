@@ -330,7 +330,9 @@ impl fmt::Display for Error {
                 "truncated RTP header: {needed} octets needed, {found} found"
             ),
             Self::UnsupportedVersion(version) => write!(formatter, "unsupported version {version}"),
-            Self::ReservedPayloadType(_) => formatter.write_str("invalid payload type"),
+            Self::ReservedPayloadType(error) => {
+                write!(formatter, "invalid payload type {}", error.get())
+            }
             Self::TruncatedHeaderExtension { needed, found } => write!(
                 formatter,
                 "truncated header extension: {needed} octets needed, {found} found"
@@ -1030,7 +1032,7 @@ mod tests {
             (Error::UnsupportedVersion(1), "unsupported version 1", None),
             (
                 Error::ReservedPayloadType(reserved),
-                "invalid payload type",
+                "invalid payload type 72",
                 Some("reserved payload type 72"),
             ),
             (

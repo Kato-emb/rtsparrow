@@ -116,9 +116,11 @@ pub enum InvalidExtensionElementSequence {
 impl fmt::Display for InvalidExtensionElementSequence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedHeaderForm(_) => {
-                formatter.write_str("header extension in neither header form")
-            }
+            Self::UnsupportedHeaderForm(error) => write!(
+                formatter,
+                "header extension in neither header form: first 16 bits {:#06x}",
+                error.get().get()
+            ),
             Self::TruncatedExtensionElement { needed, found } => write!(
                 formatter,
                 "truncated extension element: {needed} octets needed, {found} found"
@@ -487,7 +489,7 @@ mod tests {
                 .to_string(),
             ],
             [
-                "header extension in neither header form",
+                "header extension in neither header form: first 16 bits 0xc0de",
                 "truncated extension element: 7 octets needed, 4 found",
             ]
         );
