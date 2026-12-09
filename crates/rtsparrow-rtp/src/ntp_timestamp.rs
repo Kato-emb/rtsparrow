@@ -114,6 +114,11 @@ impl From<std::time::SystemTime> for NtpTimestamp {
 pub struct CompactNtpTimestamp(u32);
 
 impl CompactNtpTimestamp {
+    /// The middle 32 bits that are `bits`.
+    pub const fn new(bits: u32) -> Self {
+        Self(bits)
+    }
+
     /// The 32 bits.
     pub fn get(self) -> u32 {
         self.0
@@ -123,7 +128,7 @@ impl CompactNtpTimestamp {
 impl From<u32> for CompactNtpTimestamp {
     /// The middle 32 bits that are `bits`.
     fn from(bits: u32) -> Self {
-        Self(bits)
+        Self::new(bits)
     }
 }
 
