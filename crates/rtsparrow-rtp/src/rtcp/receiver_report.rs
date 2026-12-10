@@ -136,52 +136,17 @@ impl<'a> TryFrom<Packet<'a>> for ReceiverReport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CompactNtpTimestamp;
-    use crate::rtcp::{
-        Count, CumulativeNumberOfPacketsLost, DelaySinceLastSr,
-        ExtendedHighestSequenceNumberReceived, FractionLost, InterarrivalJitter,
-        ReceptionReportBlock,
-    };
+    use crate::rtcp::Count;
+    use crate::rtcp::reception_report_block::{BlockFields, blocks};
 
     extern crate alloc;
     use alloc::vec;
-    use alloc::vec::Vec;
 
     const AIORTC_0000: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0000.bin");
     const AIORTC_0001: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0001.bin");
     const AIORTC_0006: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0006.bin");
     const PION_0014: &[u8] = include_bytes!("../../../../fixtures/pion/rtcp/0014.bin");
     const WEBRTC_RS_0001: &[u8] = include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0001.bin");
-
-    /// The fields of a reception report block, in the order of RFC 3550
-    /// §6.4.1: the SSRC identifier, the fraction lost, the cumulative number
-    /// of packets lost, the extended highest sequence number received, the
-    /// interarrival jitter, the last SR timestamp and the delay since last SR.
-    type BlockFields = (u32, u8, i32, u32, u32, u32, u32);
-
-    /// The reception report blocks of `fields`.
-    fn blocks(fields: &[BlockFields]) -> ReceptionReportBlocks {
-        let blocks: Vec<ReceptionReportBlock> =
-            fields
-                .iter()
-                .map(
-                    |&(ssrc, fraction_lost, lost, highest, jitter, last_sr, delay)| {
-                        ReceptionReportBlock {
-                            ssrc: SsrcIdentifier::from(ssrc),
-                            fraction_lost: FractionLost::from(fraction_lost),
-                            cumulative_number_of_packets_lost:
-                                CumulativeNumberOfPacketsLost::try_from(lost).unwrap(),
-                            extended_highest_sequence_number_received:
-                                ExtendedHighestSequenceNumberReceived::from(highest),
-                            interarrival_jitter: InterarrivalJitter::from(jitter),
-                            last_sr_timestamp: CompactNtpTimestamp::from(last_sr),
-                            delay_since_last_sr: DelaySinceLastSr::from(delay),
-                        }
-                    },
-                )
-                .collect();
-        ReceptionReportBlocks::try_from(blocks.as_slice()).unwrap()
-    }
 
     /// The receiver report of the sender `ssrc` with the blocks of `fields`
     /// and the profile-specific extensions `extensions`.

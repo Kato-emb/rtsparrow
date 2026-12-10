@@ -422,6 +422,36 @@ impl fmt::Display for ReceptionReportCountOutOfRange {
 
 impl core::error::Error for ReceptionReportCountOutOfRange {}
 
+/// The fields of a reception report block, in the order of RFC 3550 §6.4.1:
+/// the SSRC identifier, the fraction lost, the cumulative number of packets
+/// lost, the extended highest sequence number received, the interarrival
+/// jitter, the last SR timestamp and the delay since last SR.
+#[cfg(test)]
+pub(super) type BlockFields = (u32, u8, i32, u32, u32, u32, u32);
+
+/// The reception report blocks of `fields`, in their order.
+#[cfg(test)]
+pub(super) fn blocks(fields: &[BlockFields]) -> ReceptionReportBlocks {
+    let mut buffer = [ReceptionReportBlock::ZERO; MAX_RECEPTION_REPORT_COUNT];
+    for (block, &(ssrc, fraction_lost, lost, highest, jitter, last_sr, delay)) in
+        buffer.iter_mut().zip(fields)
+    {
+        *block = ReceptionReportBlock {
+            ssrc: SsrcIdentifier::from(ssrc),
+            fraction_lost: FractionLost::from(fraction_lost),
+            cumulative_number_of_packets_lost: CumulativeNumberOfPacketsLost::try_from(lost)
+                .unwrap(),
+            extended_highest_sequence_number_received: ExtendedHighestSequenceNumberReceived::from(
+                highest,
+            ),
+            interarrival_jitter: InterarrivalJitter::from(jitter),
+            last_sr_timestamp: CompactNtpTimestamp::from(last_sr),
+            delay_since_last_sr: DelaySinceLastSr::from(delay),
+        };
+    }
+    ReceptionReportBlocks::try_from(buffer.get(..fields.len()).unwrap()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

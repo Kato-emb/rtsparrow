@@ -112,9 +112,9 @@ impl From<u32> for SendersOctetCount {
 /// sender report, RFC 3550 §6.4.1
 ///
 /// It holds the SSRC identifier of its sender, its sender information, its
-/// reception report blocks and its profile-specific extensions. The packet
-/// type, the reception report count and the length field follow from them; a
-/// sender report has no padding.
+/// reception report blocks and its profile-specific extensions. These fields
+/// determine the packet type, the reception report count and the unpadded
+/// packet length. Conversion discards any padding in the original packet.
 #[doc(alias = "SR")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SenderReport<'a> {
@@ -253,50 +253,15 @@ impl<'a> TryFrom<Packet<'a>> for SenderReport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CompactNtpTimestamp;
-    use crate::rtcp::{
-        Count, CumulativeNumberOfPacketsLost, DelaySinceLastSr,
-        ExtendedHighestSequenceNumberReceived, FractionLost, InterarrivalJitter,
-        ReceptionReportBlock,
-    };
+    use crate::rtcp::Count;
+    use crate::rtcp::reception_report_block::{BlockFields, blocks};
 
     extern crate alloc;
     use alloc::vec;
-    use alloc::vec::Vec;
 
     const AIORTC_0000: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0000.bin");
     const AIORTC_0005: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0005.bin");
     const WEBRTC_RS_0001: &[u8] = include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0001.bin");
-
-    /// The fields of a reception report block, in the order of RFC 3550
-    /// §6.4.1: the SSRC identifier, the fraction lost, the cumulative number
-    /// of packets lost, the extended highest sequence number received, the
-    /// interarrival jitter, the last SR timestamp and the delay since last SR.
-    type BlockFields = (u32, u8, i32, u32, u32, u32, u32);
-
-    /// The reception report blocks of `fields`.
-    fn blocks(fields: &[BlockFields]) -> ReceptionReportBlocks {
-        let blocks: Vec<ReceptionReportBlock> =
-            fields
-                .iter()
-                .map(
-                    |&(ssrc, fraction_lost, lost, highest, jitter, last_sr, delay)| {
-                        ReceptionReportBlock {
-                            ssrc: SsrcIdentifier::from(ssrc),
-                            fraction_lost: FractionLost::from(fraction_lost),
-                            cumulative_number_of_packets_lost:
-                                CumulativeNumberOfPacketsLost::try_from(lost).unwrap(),
-                            extended_highest_sequence_number_received:
-                                ExtendedHighestSequenceNumberReceived::from(highest),
-                            interarrival_jitter: InterarrivalJitter::from(jitter),
-                            last_sr_timestamp: CompactNtpTimestamp::from(last_sr),
-                            delay_since_last_sr: DelaySinceLastSr::from(delay),
-                        }
-                    },
-                )
-                .collect();
-        ReceptionReportBlocks::try_from(blocks.as_slice()).unwrap()
-    }
 
     /// The sender information of the NTP timestamp `ntp_timestamp`, the RTP
     /// timestamp `rtp_timestamp`, and the sender's packet and octet counts.

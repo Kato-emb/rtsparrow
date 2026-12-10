@@ -13,12 +13,12 @@ use rtsparrow_rtp::rtcp;
 
 /// What an RTCP packet is when read as a sender report.
 #[derive(Debug, PartialEq, Eq)]
-enum Reading {
+enum Reading<'a> {
     /// A sender report, with its number of reception report blocks and the
-    /// number of octets of its profile-specific extensions.
+    /// octets of its profile-specific extensions.
     SenderReport {
         blocks: usize,
-        profile_specific_extensions: usize,
+        profile_specific_extensions: &'a [u8],
     },
     /// Not a sender report.
     NotSenderReport,
@@ -29,15 +29,17 @@ fuzz_target!(|input: &[u8]| {
         return;
     };
     let count = usize::from(packet.count().get());
-    let body_length = packet.body().as_bytes().len();
+    let body = packet.body().as_bytes();
     let blocks_end = count
         .checked_mul(24)
         .and_then(|octets| octets.checked_add(4 + 20))
         .expect(
             "the SSRC identifier, the sender information and 31 blocks at most should fit a usize",
         );
-    let expected = match body_length.checked_sub(blocks_end) {
-        Some(rest) if packet.packet_type() == rtcp::PacketType::from(200) && rest % 4 == 0 => {
+    let expected = match body.get(blocks_end..) {
+        Some(rest)
+            if packet.packet_type() == rtcp::PacketType::from(200) && rest.len() % 4 == 0 =>
+        {
             Reading::SenderReport {
                 blocks: count,
                 profile_specific_extensions: rest,
@@ -49,7 +51,7 @@ fuzz_target!(|input: &[u8]| {
     let read = match rtcp::SenderReport::try_from(packet) {
         Ok(report) => Reading::SenderReport {
             blocks: report.reception_report_blocks().len(),
-            profile_specific_extensions: report.profile_specific_extensions().as_bytes().len(),
+            profile_specific_extensions: report.profile_specific_extensions().as_bytes(),
         },
         Err(_) => Reading::NotSenderReport,
     };
