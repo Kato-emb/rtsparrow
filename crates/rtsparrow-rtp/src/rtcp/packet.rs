@@ -316,21 +316,22 @@ impl fmt::Debug for Body<'_> {
 /// The length field of an RTCP packet of `packet_length` octets: its 32-bit
 /// words minus one.
 ///
-/// `packet_length` is whole 32-bit words, at most one more than the 16-bit
-/// length field counts.
+/// `packet_length` is whole 32-bit words: at least one, the first word, and at
+/// most one more than the 16-bit length field counts.
 fn length_field(packet_length: usize) -> u16 {
     #[expect(
         clippy::expect_used,
         reason = "the callers pass the length of a Packet, a SenderReport or a ReceiverReport, \
-                  each of which keeps its octets whole 32-bit words, at most one more than the \
-                  16-bit length field counts, as the doc requires"
+                  each of which keeps its octets whole 32-bit words, its first word and at most \
+                  as many more as the 16-bit length field counts, as the doc requires"
     )]
     let length = Some(packet_length)
         .filter(|&octets| is_whole_words(octets))
         .and_then(|octets| (octets / OCTETS_PER_WORD).checked_sub(1))
         .and_then(|words| u16::try_from(words).ok())
         .expect(
-            "an RTCP packet should be whole 32-bit words, one more than the length field counts",
+            "an RTCP packet should be whole 32-bit words, its first word and as many more as the \
+             length field counts",
         );
     length
 }
@@ -339,8 +340,9 @@ fn length_field(packet_length: usize) -> u16 {
 /// version, the padding bit `padding_bit`, `count`, `packet_type`, and the
 /// length field that `packet_length` gives.
 ///
-/// `packet_length` is whole 32-bit words, at most one more than the 16-bit
-/// length field counts.
+/// `writer` is at the first octet of the packet and has room for at least
+/// the first word. `packet_length` is whole 32-bit words: at least one, the
+/// first word, and at most one more than the 16-bit length field counts.
 pub(super) fn write_first_word(
     writer: &mut Writer<'_>,
     padding_bit: bool,
