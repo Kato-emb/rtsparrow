@@ -6,13 +6,12 @@
 //! 32-bit words; and that a sender report read has as many blocks as the count
 //! gives, and the octets after them as its profile-specific extensions (RFC
 //! 3550 §6.4.3).
-//! Checks that a report read is written as the octets of the packet it was
-//! read from when that packet has no padding, and otherwise as a packet that
-//! reads as the same report (RFC 3550 §6.4.1), and that writing it into a
-//! buffer one octet too small fails and leaves the buffer as it was.
+//!
+//! Checks the writing of a report read with `check_report_written`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rtsparrow_fuzz::check_report_written;
 use rtsparrow_rtp::rtcp;
 
 /// What an RTCP packet is when read as a sender report.
@@ -66,28 +65,11 @@ fuzz_target!(|input: &[u8]| {
     let Ok(report) = report else {
         return;
     };
-    let encoded_len = report.encoded_len();
-    let mut written = vec![0; encoded_len];
-    let result = report.encode(&mut written);
-    if packet.padding().is_none() {
-        let packet_octets = input
-            .len()
-            .checked_sub(after_packet.len())
-            .and_then(|packet_length| input.get(..packet_length))
-            .expect("a packet read and the octets after it should be the input");
-        assert_eq!((result, written.as_slice()), (Ok(()), packet_octets));
-    } else {
-        let read_again = rtcp::Packet::decode_prefix(&written)
-            .map(|(packet, after)| (rtcp::SenderReport::try_from(packet), after.len()));
-        assert_eq!((result, read_again), (Ok(()), Ok((Ok(report), 0))));
-    }
-
-    let short_length = encoded_len
-        .checked_sub(1)
-        .expect("a report should have at least its first word");
-    let mut short = vec![0xee; short_length];
-    assert!(
-        report.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
-        "a report of {encoded_len} octets written into {short_length}"
+    check_report_written(
+        input,
+        after_packet,
+        packet,
+        report.encoded_len(),
+        |buffer| report.encode(buffer),
     );
 });
