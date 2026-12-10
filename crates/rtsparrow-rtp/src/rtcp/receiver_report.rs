@@ -14,9 +14,9 @@ use crate::codec::Reader;
 /// receiver report, RFC 3550 §6.4.2
 ///
 /// It holds the SSRC identifier of its sender, its reception report blocks
-/// and its profile-specific extensions. The packet type, the reception report
-/// count and the length field follow from them; a receiver report has no
-/// padding.
+/// and its profile-specific extensions. These fields determine the packet
+/// type, the reception report count and the unpadded packet length.
+/// Conversion discards any padding in the original packet.
 #[doc(alias = "RR")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReceiverReport<'a> {
