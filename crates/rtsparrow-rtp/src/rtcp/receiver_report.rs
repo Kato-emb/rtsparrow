@@ -1,13 +1,13 @@
 //! The receiver report.
 
-use super::packet::{FIRST_WORD_OCTETS, check_body_length};
+use super::packet::{FIRST_WORD_OCTETS, check_body_length, write_first_word};
 use super::reception_report_block::octets_of;
 use super::sender_report::SSRC_OCTETS;
 use super::{
     Error, InvalidBodyLength, Packet, PacketType, ProfileSpecificExtensions, ReceptionReportBlocks,
 };
-use crate::SsrcIdentifier;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
+use crate::{BufferTooSmall, SsrcIdentifier};
 
 /// The reception quality of the sources heard by the reporting participant.
 ///
@@ -40,22 +40,13 @@ impl<'a> ReceiverReport<'a> {
         reception_report_blocks: ReceptionReportBlocks,
         profile_specific_extensions: ProfileSpecificExtensions<'a>,
     ) -> Result<Self, InvalidBodyLength> {
-        #[expect(
-            clippy::expect_used,
-            clippy::missing_panics_doc,
-            reason = "the reception report blocks take few octets, and the profile-specific \
-                      extensions are a slice, of at most isize::MAX octets"
-        )]
-        let body_length = SSRC_OCTETS
-            .checked_add(reception_report_blocks.encoded_len())
-            .and_then(|octets| octets.checked_add(profile_specific_extensions.as_bytes().len()))
-            .expect("the octets of the body of a receiver report should fit a usize");
-        check_body_length(body_length)?;
-        Ok(Self {
+        let report = Self {
             ssrc,
             reception_report_blocks,
             profile_specific_extensions,
-        })
+        };
+        check_body_length(report.body_length())?;
+        Ok(report)
     }
 
     /// The SSRC identifier of the sender of the report.
@@ -73,6 +64,70 @@ impl<'a> ReceiverReport<'a> {
     #[doc(alias = "extension section")]
     pub fn profile_specific_extensions(&self) -> ProfileSpecificExtensions<'a> {
         self.profile_specific_extensions
+    }
+
+    /// The number of octets that [`ReceiverReport::encode`] writes.
+    pub fn encoded_len(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "a ReceiverReport keeps a body of at most as many 32-bit words as the 16-bit \
+                      length field counts: new checks it with check_body_length, and TryFrom \
+                      takes the body of a Packet, which its length field counts"
+        )]
+        let encoded_len = FIRST_WORD_OCTETS
+            .checked_add(self.body_length())
+            .expect("the octets of a receiver report should fit a usize");
+        encoded_len
+    }
+
+    /// Writes the report as one RTCP packet with no padding into the first
+    /// [`ReceiverReport::encoded_len`] octets of `buffer`, and leaves the octets after
+    /// them as they were.
+    ///
+    /// The packet type is [`PacketType::RECEIVER_REPORT`], the reception report
+    /// count is the number of the reception report blocks, and the length
+    /// field counts the 32-bit words of the packet, minus one.
+    ///
+    /// # Errors
+    ///
+    /// [`BufferTooSmall`] if `buffer` is shorter than
+    /// [`ReceiverReport::encoded_len`]. Nothing is then written into `buffer`.
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
+        let encoded_len = self.encoded_len();
+        // Writer needs room for the whole packet up front to avoid a partial write before a panic.
+        if buffer.len() < encoded_len {
+            return Err(BufferTooSmall);
+        }
+        let mut writer = Writer::new(buffer);
+        write_first_word(
+            &mut writer,
+            false,
+            self.reception_report_blocks.reception_report_count(),
+            PacketType::RECEIVER_REPORT,
+            encoded_len,
+        );
+        writer.write_u32(self.ssrc.get());
+        self.reception_report_blocks.write(&mut writer);
+        writer.write_slice(self.profile_specific_extensions.as_bytes());
+        Ok(())
+    }
+
+    /// The number of octets of the body: the SSRC identifier of the sender,
+    /// the reception report blocks and the profile-specific extensions.
+    fn body_length(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "the reception report blocks take few octets, and the profile-specific \
+                      extensions are a slice, of at most isize::MAX octets"
+        )]
+        let body_length = SSRC_OCTETS
+            .checked_add(self.reception_report_blocks.encoded_len())
+            .and_then(|octets| {
+                octets.checked_add(self.profile_specific_extensions.as_bytes().len())
+            })
+            .expect("the octets of the body of a receiver report should fit a usize");
+        body_length
     }
 }
 
@@ -294,13 +349,18 @@ mod tests {
     /// The README of `fixtures/aiortc` gives what aiortc read of the receiver
     /// report at the start of each file, its SSRC identifier and its blocks
     /// (tcpdump read the same SSRC identifiers and numbers of blocks), and
-    /// says that aiortc writes no profile-specific extensions.
-    #[test]
-    fn receiver_reports_that_aiortc_wrote_read_as_aiortc_read_them() {
-        let cases: [(&str, &[u8], ReceiverReport<'_>); 4] = [
+    /// says that aiortc writes no profile-specific extensions. With each is
+    /// the number of octets of the receiver report: the octets of the file
+    /// that the source description and the goodbye after it leave, whose
+    /// lengths tcpdump read in that README (`sdes 20`, `bye 8`); 0003 and
+    /// 0006 are the receiver report alone.
+    fn aiortc_receiver_reports()
+    -> [(&'static str, &'static [u8], usize, ReceiverReport<'static>); 4] {
+        [
             (
                 "0001",
                 AIORTC_0001,
+                32,
                 report(
                     0x0a0b_0c0d,
                     &[(
@@ -312,41 +372,50 @@ mod tests {
             (
                 "0002",
                 include_bytes!("../../../../fixtures/aiortc/rtcp/0002.bin"),
+                8,
                 report(0x0a0b_0c0d, &[], &[]),
             ),
             (
                 "0003",
                 include_bytes!("../../../../fixtures/aiortc/rtcp/0003.bin"),
+                752,
                 report(0x0a0b_0c0d, &AIORTC_0003_BLOCKS, &[]),
             ),
             (
                 "0006",
                 AIORTC_0006,
+                752,
                 report(0x0a0b_0c0d, &AIORTC_0006_BLOCKS, &[]),
             ),
-        ];
-        for (label, input, expected) in cases {
+        ]
+    }
+
+    #[test]
+    fn receiver_reports_that_aiortc_wrote_read_as_aiortc_read_them() {
+        for (label, input, _, expected) in aiortc_receiver_reports() {
             assert_eq!(first_receiver_report(input), Ok(expected), "{label}");
         }
     }
 
     /// The README of `fixtures/webrtc-rs` gives the SSRC identifier and the
     /// number of blocks (none) that webrtc-rs read of each receiver report,
-    /// and its program writes empty profile-specific extensions.
+    /// and its program writes empty profile-specific extensions. An empty
+    /// receiver report is its first word and the SSRC identifier: 8 octets.
+    const WEBRTC_RS_EMPTY_RECEIVER_REPORTS: [(&str, &[u8]); 3] = [
+        (
+            "0000",
+            include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0000.bin"),
+        ),
+        ("0001", WEBRTC_RS_0001),
+        (
+            "0002",
+            include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0002.bin"),
+        ),
+    ];
+
     #[test]
     fn empty_receiver_reports_that_webrtc_rs_wrote_read_as_webrtc_rs_read_them() {
-        let inputs: [(&str, &[u8]); 3] = [
-            (
-                "0000",
-                include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0000.bin"),
-            ),
-            ("0001", WEBRTC_RS_0001),
-            (
-                "0002",
-                include_bytes!("../../../../fixtures/webrtc-rs/rtcp/0002.bin"),
-            ),
-        ];
-        for (label, input) in inputs {
+        for (label, input) in WEBRTC_RS_EMPTY_RECEIVER_REPORTS {
             assert_eq!(
                 first_receiver_report(input),
                 Ok(report(0x0a0b_0c0d, &[], &[])),
@@ -357,27 +426,91 @@ mod tests {
 
     /// The README of `fixtures/pion` gives what Pion read of 0014: one block,
     /// whose cumulative number of packets lost it prints as the 24 unsigned
-    /// bits 16777214, -2, and 12 octets of profile-specific extensions.
+    /// bits 16777214, -2, and 12 octets of profile-specific extensions. The
+    /// file is the receiver report alone.
+    fn pion_0014() -> ReceiverReport<'static> {
+        report(
+            0x0a0b_0c0d,
+            &[(
+                0x1234_5678,
+                64,
+                -2,
+                0x0001_0203,
+                99,
+                0x0da0_0123,
+                0x0001_0000,
+            )],
+            &[
+                0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb,
+            ],
+        )
+    }
+
     #[test]
     fn a_receiver_report_that_pion_wrote_with_profile_specific_extensions_reads_as_pion_read_it() {
-        assert_eq!(
-            first_receiver_report(PION_0014),
-            Ok(report(
-                0x0a0b_0c0d,
-                &[(
-                    0x1234_5678,
-                    64,
-                    -2,
-                    0x0001_0203,
-                    99,
-                    0x0da0_0123,
-                    0x0001_0000
-                )],
-                &[
-                    0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb
-                ],
-            ))
-        );
+        assert_eq!(first_receiver_report(PION_0014), Ok(pion_0014()));
+    }
+
+    /// Checks that `report`, which `label` names, is written into a buffer of
+    /// its encoded length as the first `length` octets of `input`.
+    fn assert_writes(label: &str, input: &[u8], length: usize, report: ReceiverReport<'_>) {
+        let mut buffer = vec![0; report.encoded_len()];
+        report.encode(&mut buffer).unwrap();
+        assert_eq!(buffer, input.get(..length).unwrap(), "{label}");
+    }
+
+    #[test]
+    fn receiver_reports_as_aiortc_read_them_are_written_as_the_octets_aiortc_wrote() {
+        for (label, input, length, report) in aiortc_receiver_reports() {
+            assert_writes(label, input, length, report);
+        }
+    }
+
+    #[test]
+    fn empty_receiver_reports_as_webrtc_rs_read_them_are_written_as_the_octets_webrtc_rs_wrote() {
+        for (label, input) in WEBRTC_RS_EMPTY_RECEIVER_REPORTS {
+            assert_writes(label, input, 8, report(0x0a0b_0c0d, &[], &[]));
+        }
+    }
+
+    #[test]
+    fn a_receiver_report_with_profile_specific_extensions_as_pion_read_it_is_written_as_the_octets_pion_wrote()
+     {
+        assert_writes("0014", PION_0014, PION_0014.len(), pion_0014());
+    }
+
+    /// The receiver report of 0001 of `fixtures/aiortc` takes 32 octets.
+    #[test]
+    fn a_buffer_shorter_than_the_receiver_report_is_too_small_and_left_as_it_was() {
+        let report = first_receiver_report(AIORTC_0001).unwrap();
+        for buffer_length in 0..32 {
+            let mut buffer = vec![0xee; buffer_length];
+            assert_eq!(
+                (report.encode(&mut buffer), buffer),
+                (Err(BufferTooSmall), vec![0xee; buffer_length]),
+                "{buffer_length}"
+            );
+        }
+    }
+
+    /// The receiver report of 0001 of `fixtures/aiortc` takes 32 octets.
+    #[test]
+    fn a_buffer_as_long_as_the_receiver_report_or_longer_gets_the_report_at_its_start_and_the_rest_as_it_was()
+     {
+        let report = first_receiver_report(AIORTC_0001).unwrap();
+        for buffer_length in [32, 33, 1500] {
+            let mut buffer = vec![0xee; buffer_length];
+            let result = report.encode(&mut buffer);
+            let after = vec![0xee; buffer_length.checked_sub(32).unwrap()];
+            assert_eq!(
+                (result, buffer),
+                (
+                    Ok(()),
+                    [AIORTC_0001.get(..32).unwrap(), after.as_slice()].concat()
+                ),
+                "{buffer_length}"
+            );
+        }
     }
 
     /// The values that the getters of a receiver report read return build

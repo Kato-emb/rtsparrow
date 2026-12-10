@@ -1,12 +1,12 @@
 //! The sender report and its sender information.
 
-use super::packet::{FIRST_WORD_OCTETS, check_body_length};
+use super::packet::{FIRST_WORD_OCTETS, check_body_length, write_first_word};
 use super::reception_report_block::octets_of;
 use super::{
     Error, InvalidBodyLength, Packet, PacketType, ProfileSpecificExtensions, ReceptionReportBlocks,
 };
-use crate::codec::Reader;
-use crate::{NtpTimestamp, SsrcIdentifier, rtp};
+use crate::codec::{Reader, Writer};
+use crate::{BufferTooSmall, NtpTimestamp, SsrcIdentifier, rtp};
 
 /// The number of octets of the SSRC identifier of the sender of a report.
 pub(super) const SSRC_OCTETS: usize = 4;
@@ -56,6 +56,15 @@ impl SenderInformation {
             senders_packet_count: SendersPacketCount::from(senders_packet_count),
             senders_octet_count: SendersOctetCount::from(senders_octet_count),
         })
+    }
+
+    /// Writes the sender information.
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_u32(self.ntp_timestamp.integer_part());
+        writer.write_u32(self.ntp_timestamp.fractional_part());
+        writer.write_u32(self.rtp_timestamp.get());
+        writer.write_u32(self.senders_packet_count.get());
+        writer.write_u32(self.senders_octet_count.get());
     }
 }
 
@@ -141,25 +150,14 @@ impl<'a> SenderReport<'a> {
         reception_report_blocks: ReceptionReportBlocks,
         profile_specific_extensions: ProfileSpecificExtensions<'a>,
     ) -> Result<Self, InvalidBodyLength> {
-        #[expect(
-            clippy::expect_used,
-            clippy::missing_panics_doc,
-            reason = "the sender information and the reception report blocks take few octets, \
-                      and the profile-specific extensions are a slice, of at most isize::MAX \
-                      octets"
-        )]
-        let body_length = SSRC_OCTETS
-            .checked_add(SENDER_INFORMATION_OCTETS)
-            .and_then(|octets| octets.checked_add(reception_report_blocks.encoded_len()))
-            .and_then(|octets| octets.checked_add(profile_specific_extensions.as_bytes().len()))
-            .expect("the octets of the body of a sender report should fit a usize");
-        check_body_length(body_length)?;
-        Ok(Self {
+        let report = Self {
             ssrc,
             sender_information,
             reception_report_blocks,
             profile_specific_extensions,
-        })
+        };
+        check_body_length(report.body_length())?;
+        Ok(report)
     }
 
     /// The SSRC identifier of the sender of the report.
@@ -184,6 +182,74 @@ impl<'a> SenderReport<'a> {
     #[doc(alias = "extension section")]
     pub fn profile_specific_extensions(&self) -> ProfileSpecificExtensions<'a> {
         self.profile_specific_extensions
+    }
+
+    /// The number of octets that [`SenderReport::encode`] writes.
+    pub fn encoded_len(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "a SenderReport keeps a body of at most as many 32-bit words as the 16-bit \
+                      length field counts: new checks it with check_body_length, and TryFrom \
+                      takes the body of a Packet, which its length field counts"
+        )]
+        let encoded_len = FIRST_WORD_OCTETS
+            .checked_add(self.body_length())
+            .expect("the octets of a sender report should fit a usize");
+        encoded_len
+    }
+
+    /// Writes the report as one RTCP packet with no padding into the first
+    /// [`SenderReport::encoded_len`] octets of `buffer`, and leaves the octets after
+    /// them as they were.
+    ///
+    /// The packet type is [`PacketType::SENDER_REPORT`], the reception report
+    /// count is the number of the reception report blocks, and the length
+    /// field counts the 32-bit words of the packet, minus one.
+    ///
+    /// # Errors
+    ///
+    /// [`BufferTooSmall`] if `buffer` is shorter than
+    /// [`SenderReport::encoded_len`]. Nothing is then written into `buffer`.
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
+        let encoded_len = self.encoded_len();
+        // Writer needs room for the whole packet up front to avoid a partial write before a panic.
+        if buffer.len() < encoded_len {
+            return Err(BufferTooSmall);
+        }
+        let mut writer = Writer::new(buffer);
+        write_first_word(
+            &mut writer,
+            false,
+            self.reception_report_blocks.reception_report_count(),
+            PacketType::SENDER_REPORT,
+            encoded_len,
+        );
+        writer.write_u32(self.ssrc.get());
+        self.sender_information.write(&mut writer);
+        self.reception_report_blocks.write(&mut writer);
+        writer.write_slice(self.profile_specific_extensions.as_bytes());
+        Ok(())
+    }
+
+    /// The number of octets of the body: the SSRC identifier of the sender,
+    /// the sender information, the reception report blocks and the
+    /// profile-specific extensions.
+    fn body_length(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "the sender information and the reception report blocks take few octets, \
+                      and the profile-specific extensions are a slice, of at most isize::MAX \
+                      octets"
+        )]
+        let body_length = SSRC_OCTETS
+            .checked_add(SENDER_INFORMATION_OCTETS)
+            .and_then(|octets| octets.checked_add(self.reception_report_blocks.encoded_len()))
+            .and_then(|octets| {
+                octets.checked_add(self.profile_specific_extensions.as_bytes().len())
+            })
+            .expect("the octets of the body of a sender report should fit a usize");
+        body_length
     }
 }
 
@@ -258,6 +324,7 @@ mod tests {
 
     extern crate alloc;
     use alloc::vec;
+    use alloc::vec::Vec;
 
     const AIORTC_0000: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0000.bin");
     const AIORTC_0005: &[u8] = include_bytes!("../../../../fixtures/aiortc/rtcp/0005.bin");
@@ -357,13 +424,16 @@ mod tests {
     /// The README of `fixtures/aiortc` gives what aiortc read of the sender
     /// report at the start of each file, its SSRC identifier, its sender info
     /// and its blocks, and says that aiortc writes no profile-specific
-    /// extensions.
-    #[test]
-    fn sender_reports_that_aiortc_wrote_read_as_aiortc_read_them() {
-        let cases: [(&str, &[u8], SenderReport<'_>); 2] = [
+    /// extensions. With each is the number of octets of the sender report:
+    /// the octets of the file that the source description and the goodbye
+    /// after it leave, whose lengths tcpdump read in that README (`sdes 28`,
+    /// `bye 8`); 0005 is the sender report alone.
+    fn aiortc_sender_reports() -> [(&'static str, &'static [u8], usize, SenderReport<'static>); 2] {
+        [
             (
                 "0000",
                 AIORTC_0000,
+                76,
                 report(
                     0x1234_5678,
                     information(
@@ -387,19 +457,24 @@ mod tests {
                     &[],
                 ),
             ),
-            ("0005", AIORTC_0005, aiortc_0005(&[])),
-        ];
-        for (label, input, expected) in cases {
+            ("0005", AIORTC_0005, 100, aiortc_0005(&[])),
+        ]
+    }
+
+    #[test]
+    fn sender_reports_that_aiortc_wrote_read_as_aiortc_read_them() {
+        for (label, input, _, expected) in aiortc_sender_reports() {
             assert_eq!(first_sender_report(input), Ok(expected), "{label}");
         }
     }
 
     /// The README of `fixtures/ffmpeg` gives what aiortc and tcpdump read of
     /// the sender report at the start of each file, which has no block, and
-    /// the two parts of its NTP timestamp, split with Python.
-    #[test]
-    fn sender_reports_that_ffmpeg_sent_read_as_aiortc_and_tcpdump_read_them() {
-        let cases: [(&str, &[u8], SenderInformation); 4] = [
+    /// the two parts of its NTP timestamp, split with Python. A sender report
+    /// with no block is its first word, the SSRC identifier and the sender
+    /// information: 28 octets.
+    fn ffmpeg_sender_reports() -> [(&'static str, &'static [u8], SenderInformation); 4] {
+        [
             (
                 "0000",
                 include_bytes!("../../../../fixtures/ffmpeg/rtcp/0000.bin"),
@@ -440,12 +515,89 @@ mod tests {
                     96_000,
                 ),
             ),
-        ];
-        for (label, input, information) in cases {
+        ]
+    }
+
+    #[test]
+    fn sender_reports_that_ffmpeg_sent_read_as_aiortc_and_tcpdump_read_them() {
+        for (label, input, information) in ffmpeg_sender_reports() {
             assert_eq!(
                 first_sender_report(input),
                 Ok(report(0x1234_5678, information, &[], &[])),
                 "{label}"
+            );
+        }
+    }
+
+    /// The octets that `report` writes into a buffer of its encoded length.
+    fn written(report: SenderReport<'_>) -> Vec<u8> {
+        let mut buffer = vec![0; report.encoded_len()];
+        report.encode(&mut buffer).unwrap();
+        buffer
+    }
+
+    /// Checks that `report`, which `label` names, is written as the first
+    /// `length` octets of `input`.
+    fn assert_writes(label: &str, input: &[u8], length: usize, report: SenderReport<'_>) {
+        assert_eq!(written(report), input.get(..length).unwrap(), "{label}");
+    }
+
+    #[test]
+    fn sender_reports_as_aiortc_read_them_are_written_as_the_octets_aiortc_wrote() {
+        for (label, input, length, report) in aiortc_sender_reports() {
+            assert_writes(label, input, length, report);
+        }
+    }
+
+    #[test]
+    fn sender_reports_as_aiortc_and_tcpdump_read_them_are_written_as_the_octets_ffmpeg_sent() {
+        for (label, input, information) in ffmpeg_sender_reports() {
+            assert_writes(label, input, 28, report(0x1234_5678, information, &[], &[]));
+        }
+    }
+
+    /// No writer in `fixtures/` writes a sender report with profile-specific
+    /// extensions that an independent reader reads, so here the octets are
+    /// built by hand: 0005 of `fixtures/aiortc` with the extensions after its
+    /// blocks, and its length field 24 raised by their two 32-bit words.
+    #[test]
+    fn a_sender_report_with_profile_specific_extensions_is_written_with_them_after_the_blocks() {
+        let extensions = [0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7];
+        let mut expected = [AIORTC_0005, extensions.as_slice()].concat();
+        *expected.get_mut(3).unwrap() = 26;
+        assert_eq!(written(aiortc_0005(&extensions)), expected);
+    }
+
+    /// The sender report of 0000 of `fixtures/aiortc` takes 76 octets.
+    #[test]
+    fn a_buffer_shorter_than_the_sender_report_is_too_small_and_left_as_it_was() {
+        let report = first_sender_report(AIORTC_0000).unwrap();
+        for buffer_length in 0..76 {
+            let mut buffer = vec![0xee; buffer_length];
+            assert_eq!(
+                (report.encode(&mut buffer), buffer),
+                (Err(BufferTooSmall), vec![0xee; buffer_length]),
+                "{buffer_length}"
+            );
+        }
+    }
+
+    /// The sender report of 0000 of `fixtures/aiortc` takes 76 octets.
+    #[test]
+    fn a_buffer_as_long_as_the_sender_report_or_longer_gets_the_report_at_its_start_and_the_rest_as_it_was()
+     {
+        let report = first_sender_report(AIORTC_0000).unwrap();
+        for buffer_length in [76, 77, 1500] {
+            let mut buffer = vec![0xee; buffer_length];
+            let result = report.encode(&mut buffer);
+            let after = vec![0xee; buffer_length.checked_sub(76).unwrap()];
+            assert_eq!(
+                (result, buffer),
+                (
+                    Ok(()),
+                    [AIORTC_0000.get(..76).unwrap(), after.as_slice()].concat()
+                ),
+                "{buffer_length}"
             );
         }
     }

@@ -5,7 +5,7 @@ use core::fmt;
 use core::ops::RangeInclusive;
 
 use super::Count;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
 use crate::{CompactNtpTimestamp, SsrcIdentifier};
 
 /// The most reception report blocks that a report holds: the largest value
@@ -110,6 +110,19 @@ impl ReceptionReportBlock {
             delay_since_last_sr: DelaySinceLastSr::from(delay_since_last_sr),
         })
     }
+
+    /// Writes the reception report block.
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_u32(self.ssrc.get());
+        writer.write_u32(
+            u32::from(self.fraction_lost.get()) << FRACTION_LOST_SHIFT
+                | self.cumulative_number_of_packets_lost.to_24_bits(),
+        );
+        writer.write_u32(self.extended_highest_sequence_number_received.get());
+        writer.write_u32(self.interarrival_jitter.get());
+        writer.write_u32(self.last_sr_timestamp.get());
+        writer.write_u32(self.delay_since_last_sr.get());
+    }
 }
 
 /// The fraction of the RTP data packets from a source lost since the previous
@@ -172,6 +185,28 @@ impl CumulativeNumberOfPacketsLost {
             })
             .expect("24 bits should read as a signed value of 24 bits");
         Self(value)
+    }
+
+    /// The 24 bits of the value in two's complement, as the least
+    /// significant bits of a 32-bit word whose other bits are zero.
+    fn to_24_bits(self) -> u32 {
+        #[expect(
+            clippy::expect_used,
+            reason = "the value lies in CUMULATIVE_NUMBER_OF_PACKETS_LOST_RANGE, so a negative \
+                      value plus CUMULATIVE_NUMBER_OF_PACKETS_LOST_VALUES, and a value that is \
+                      not negative, is an unsigned value of 24 bits"
+        )]
+        let bits = Some(self.0)
+            .and_then(|value| {
+                if value < 0 {
+                    value.checked_add(CUMULATIVE_NUMBER_OF_PACKETS_LOST_VALUES)
+                } else {
+                    Some(value)
+                }
+            })
+            .and_then(|unsigned| u32::try_from(unsigned).ok())
+            .expect("a signed value of 24 bits should be 24 bits in two's complement");
+        bits
     }
 }
 
@@ -348,6 +383,26 @@ impl ReceptionReportBlocks {
     /// The number of octets of the blocks.
     pub(super) fn encoded_len(&self) -> usize {
         octets_of_blocks(self.len)
+    }
+
+    /// The reception report count of a report that holds the blocks: their
+    /// number.
+    pub(super) fn reception_report_count(&self) -> Count {
+        #[expect(
+            clippy::expect_used,
+            reason = "len never exceeds MAX_RECEPTION_REPORT_COUNT, the largest value of the five \
+                      bits of a Count"
+        )]
+        let count =
+            Count::try_from(self.len).expect("the blocks should fit the five bits of a count");
+        count
+    }
+
+    /// Writes the blocks, in their order.
+    pub(super) fn write(&self, writer: &mut Writer<'_>) {
+        for block in self {
+            block.write(writer);
+        }
     }
 }
 
