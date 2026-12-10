@@ -177,21 +177,7 @@ impl<'a> Packet<'a> {
     /// The length of the packet in 32-bit words minus one, counting the first
     /// word and the padding.
     pub fn length(&self) -> u16 {
-        #[expect(
-            clippy::expect_used,
-            clippy::missing_panics_doc,
-            reason = "a Packet holds a first word, a body and padding that make whole 32-bit \
-                      words, at most one more than the 16-bit length field counts"
-        )]
-        let length = Some(self.encoded_len())
-            .filter(|&octets| is_whole_words(octets))
-            .and_then(|octets| (octets / OCTETS_PER_WORD).checked_sub(1))
-            .and_then(|words| u16::try_from(words).ok())
-            .expect(
-                "an RTCP packet should be whole 32-bit words, one more than the length field \
-                 counts",
-            );
-        length
+        length_field(self.encoded_len())
     }
 
     /// The number of octets that [`Packet::encode`] writes.
@@ -226,17 +212,18 @@ impl<'a> Packet<'a> {
     /// [`Packet::encoded_len`]. Nothing is then written into `buffer`.
     pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
         // Writer needs room for the whole packet up front to avoid a partial write before a panic.
-        if buffer.len() < self.encoded_len() {
+        let encoded_len = self.encoded_len();
+        if buffer.len() < encoded_len {
             return Err(BufferTooSmall);
         }
-        let first_octet = VERSION << VERSION_SHIFT
-            | if self.padding_bit() { PADDING_BIT } else { 0 }
-            // A Count never exceeds COUNT_MASK, so it holds no bit beside the bits of COUNT_MASK.
-            | self.count.0;
         let mut writer = Writer::new(buffer);
-        writer.write_u8(first_octet);
-        writer.write_u8(self.packet_type.get());
-        writer.write_u16(self.length());
+        write_first_word(
+            &mut writer,
+            self.padding_bit(),
+            self.count,
+            self.packet_type,
+            encoded_len,
+        );
         writer.write_slice(self.body.0);
         if let Some(padding) = self.padding {
             padding.write(&mut writer);
@@ -324,6 +311,52 @@ impl fmt::Debug for Body<'_> {
             .field("len", &self.0.len())
             .finish()
     }
+}
+
+/// The length field of an RTCP packet of `packet_length` octets: its 32-bit
+/// words minus one.
+///
+/// `packet_length` is whole 32-bit words: at least one, the first word, and at
+/// most one more than the 16-bit length field counts.
+fn length_field(packet_length: usize) -> u16 {
+    #[expect(
+        clippy::expect_used,
+        reason = "the callers pass the length of a Packet, a SenderReport or a ReceiverReport, \
+                  each of which keeps its octets whole 32-bit words, its first word and at most \
+                  as many more as the 16-bit length field counts, as the doc requires"
+    )]
+    let length = Some(packet_length)
+        .filter(|&octets| is_whole_words(octets))
+        .and_then(|octets| (octets / OCTETS_PER_WORD).checked_sub(1))
+        .and_then(|words| u16::try_from(words).ok())
+        .expect(
+            "an RTCP packet should be whole 32-bit words, its first word and as many more as the \
+             length field counts",
+        );
+    length
+}
+
+/// Writes the first word of an RTCP packet of `packet_length` octets: the
+/// version, the padding bit `padding_bit`, `count`, `packet_type`, and the
+/// length field that `packet_length` gives.
+///
+/// `writer` is at the first octet of the packet and has room for at least
+/// the first word. `packet_length` is whole 32-bit words: at least one, the
+/// first word, and at most one more than the 16-bit length field counts.
+pub(super) fn write_first_word(
+    writer: &mut Writer<'_>,
+    padding_bit: bool,
+    count: Count,
+    packet_type: PacketType,
+    packet_length: usize,
+) {
+    let first_octet = VERSION << VERSION_SHIFT
+        | if padding_bit { PADDING_BIT } else { 0 }
+        // A Count never exceeds COUNT_MASK, so it holds no bit beside the bits of COUNT_MASK.
+        | count.0;
+    writer.write_u8(first_octet);
+    writer.write_u8(packet_type.get());
+    writer.write_u16(length_field(packet_length));
 }
 
 /// Whether `octets` octets make a whole number of 32-bit words.
