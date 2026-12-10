@@ -29,7 +29,7 @@ enum Reading<'a> {
 }
 
 fuzz_target!(|input: &[u8]| {
-    let Ok((packet, rest)) = rtcp::Packet::decode_prefix(input) else {
+    let Ok((packet, after_packet)) = rtcp::Packet::decode_prefix(input) else {
         return;
     };
     let count = usize::from(packet.count().get());
@@ -41,12 +41,13 @@ fuzz_target!(|input: &[u8]| {
             "the SSRC identifier, the sender information and 31 blocks at most should fit a usize",
         );
     let expected = match body.get(blocks_end..) {
-        Some(rest)
-            if packet.packet_type() == rtcp::PacketType::from(200) && rest.len() % 4 == 0 =>
+        Some(after_blocks)
+            if packet.packet_type() == rtcp::PacketType::from(200)
+                && after_blocks.len() % 4 == 0 =>
         {
             Reading::SenderReport {
                 blocks: count,
-                profile_specific_extensions: rest,
+                profile_specific_extensions: after_blocks,
             }
         }
         _ => Reading::NotSenderReport,
@@ -71,7 +72,7 @@ fuzz_target!(|input: &[u8]| {
     if packet.padding().is_none() {
         let packet_octets = input
             .len()
-            .checked_sub(rest.len())
+            .checked_sub(after_packet.len())
             .and_then(|packet_length| input.get(..packet_length))
             .expect("a packet read and the octets after it should be the input");
         assert_eq!((result, written.as_slice()), (Ok(()), packet_octets));
