@@ -13,8 +13,8 @@ const OCTETS_PER_WORD: usize = 4;
 /// (RFC 3550 §6.4.1): the octets of `packet` when it has no padding, and
 /// otherwise its first octet with the padding bit cleared, its packet type,
 /// the length field that counts the 32-bit words of its body, and its body.
-/// Checks that `encode` fails on a buffer one octet shorter than
-/// `encoded_len`, and leaves that buffer as it was.
+/// Checks writing into a buffer one octet shorter than `encoded_len` with
+/// [`check_buffer_too_small`].
 pub fn check_report_written(
     input: &[u8],
     after_packet: &[u8],
@@ -50,9 +50,19 @@ pub fn check_report_written(
     let short_length = encoded_len
         .checked_sub(1)
         .expect("a report should have at least its first word");
+    check_buffer_too_small(short_length, &encode);
+}
+
+/// Checks that `encode` fails on a buffer of `short_length` octets, which
+/// the caller makes shorter than what `encode` writes, and leaves that buffer
+/// as it was.
+pub fn check_buffer_too_small(
+    short_length: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<(), BufferTooSmall>,
+) {
     let mut short = vec![0xee; short_length];
     assert!(
         encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
-        "a report of {encoded_len} octets written into {short_length}"
+        "writing into a buffer of {short_length} octets"
     );
 }

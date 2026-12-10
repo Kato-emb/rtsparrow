@@ -2,12 +2,13 @@
 //! the format of the RTP header (RFC 3550 §5.1) and of the header extension
 //! (RFC 3550 §5.3.1), and that writing it gives back the octets read, with
 //! the padding octets before the last zero (RFC 3550 §4). Checks that octets
-//! that end within a part are reported as fewer than the part needs, and that
-//! writing into a buffer too small for the packet fails and leaves it as it
-//! was.
+//! that end within a part are reported as fewer than the part needs. Checks
+//! writing into a buffer too small for the packet, of a length that the last
+//! octet of the input gives, with `check_buffer_too_small`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rtsparrow_fuzz::check_buffer_too_small;
 use rtsparrow_rtp::{VERSION, rtp};
 
 fuzz_target!(|input: &[u8]| {
@@ -99,10 +100,5 @@ fuzz_target!(|input: &[u8]| {
         .checked_mul(usize::from(last_octet))
         .expect("the octets of a packet read, times the value of an octet, should fit a usize")
         / 256;
-    let mut short = vec![0xee; short_length];
-    assert!(
-        packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
-        "a packet of {} octets written into {short_length}",
-        input.len()
-    );
+    check_buffer_too_small(short_length, |buffer| packet.encode(buffer));
 });
