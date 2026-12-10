@@ -4,11 +4,12 @@
 //! that octets that end within the packet are reported as fewer than it needs.
 //! Checks that a packet read is written back as the octets it was read from,
 //! but for the octets of its padding before the last, which are written as
-//! zeros (RFC 3550 §4), and that writing it into a buffer one octet too
-//! small fails and leaves the buffer as it was.
+//! zeros (RFC 3550 §4). Checks writing it into a buffer one octet too small
+//! with `check_buffer_too_small`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rtsparrow_fuzz::check_buffer_too_small;
 use rtsparrow_rtp::rtcp;
 
 fuzz_target!(|input: &[u8]| {
@@ -59,11 +60,7 @@ fuzz_target!(|input: &[u8]| {
             let short_length = packet_length
                 .checked_sub(1)
                 .expect("a packet read should have at least its first word");
-            let mut short = vec![0xee; short_length];
-            assert!(
-                packet.encode(&mut short).is_err() && short.iter().all(|octet| *octet == 0xee),
-                "a packet of {packet_length} octets written into {short_length}"
-            );
+            check_buffer_too_small(short_length, |buffer| packet.encode(buffer));
         }
         Err(rtcp::Error::TruncatedPacket { needed, found }) => {
             assert_eq!((found, found < needed), (input.len(), true));
