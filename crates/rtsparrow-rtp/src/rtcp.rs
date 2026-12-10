@@ -13,7 +13,6 @@ mod packet_type;
 mod profile_specific_extensions;
 mod receiver_report;
 mod reception_report_block;
-mod report;
 mod sender_report;
 
 pub use packet::{Body, Count, CountOutOfRange, InvalidBodyLength, Packet, Padding};
