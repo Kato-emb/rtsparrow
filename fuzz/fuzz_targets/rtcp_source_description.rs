@@ -11,9 +11,15 @@
 //! holds a prefix length octet and that many octets after it, with those
 //! octets as its prefix string and the rest of the text as its value string
 //! (RFC 3550 §6.5.8).
+//!
+//! Checks with `check_packet_written` that a source description read is written
+//! as one RTCP packet with no padding, whose body is the chunks of the body
+//! read, each with every octet after its null item type up to the next 32-bit
+//! boundary zero (RFC 3550 §6.5).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use rtsparrow_fuzz::check_packet_written;
 use rtsparrow_rtp::rtcp;
 
 /// The number of octets of a 32-bit word.
@@ -39,14 +45,20 @@ type Item<'a> = (u8, &'a [u8], Private<'a>);
 enum Reading<'a> {
     /// A source description, with its chunks, each its SSRC/CSRC identifier
     /// and its items.
-    SourceDescription(Vec<(u32, Vec<Item<'a>>)>),
+    SourceDescription(Vec<Chunk<'a>>),
     /// Not a source description.
     NotSourceDescription,
 }
 
-/// The chunks of `body` when it is `count` chunks and nothing after them.
-fn chunks(body: &[u8], count: u8) -> Option<Vec<(u32, Vec<Item<'_>>)>> {
+/// A chunk: its SSRC/CSRC identifier and its items.
+type Chunk<'a> = (u32, Vec<Item<'a>>);
+
+/// The chunks of `body` when it is `count` chunks and nothing after them, and
+/// those chunks as they are to be written: the octets of `body`, with zeros
+/// after the null item type of each chunk up to the next 32-bit boundary.
+fn chunks(body: &[u8], count: u8) -> Option<(Vec<Chunk<'_>>, Vec<u8>)> {
     let mut chunks = Vec::new();
+    let mut written = body.to_vec();
     let mut rest = body;
     for _ in 0..count {
         let (ssrc, after) = rest.split_first_chunk::<OCTETS_PER_WORD>()?;
@@ -79,27 +91,28 @@ fn chunks(body: &[u8], count: u8) -> Option<Vec<(u32, Vec<Item<'_>>)>> {
             .len()
             .checked_sub(rest.len())
             .expect("the octets left should be a part of the body");
-        let padding = read
+        let boundary = read
             .checked_next_multiple_of(OCTETS_PER_WORD)
-            .and_then(|boundary| boundary.checked_sub(read))
             .expect("the next 32-bit boundary should fit a usize");
-        (_, rest) = rest.split_at_checked(padding)?;
+        written.get_mut(read..boundary)?.fill(0);
+        rest = body.get(boundary..)?;
         chunks.push((u32::from_be_bytes(*ssrc), items));
     }
-    rest.is_empty().then_some(chunks)
+    rest.is_empty().then_some((chunks, written))
 }
 
 fuzz_target!(|input: &[u8]| {
     let mut rest = input;
     while let Ok((packet, after_packet)) = rtcp::Packet::decode_prefix(rest) {
-        let expected = match chunks(packet.body().as_bytes(), packet.count().get()) {
-            Some(chunks) if packet.packet_type() == rtcp::PacketType::from(202) => {
-                Reading::SourceDescription(chunks)
+        let (expected, body) = match chunks(packet.body().as_bytes(), packet.count().get()) {
+            Some((chunks, body)) if packet.packet_type() == rtcp::PacketType::from(202) => {
+                (Reading::SourceDescription(chunks), Some(body))
             }
-            _ => Reading::NotSourceDescription,
+            _ => (Reading::NotSourceDescription, None),
         };
 
-        let read = match rtcp::SourceDescriptionRef::try_from(packet) {
+        let description = rtcp::SourceDescriptionRef::try_from(packet);
+        let read = match description {
             Ok(description) => Reading::SourceDescription(
                 description
                     .chunks()
@@ -124,6 +137,17 @@ fuzz_target!(|input: &[u8]| {
             Err(_) => Reading::NotSourceDescription,
         };
         assert_eq!(read, expected);
+
+        if let (Ok(description), Some(body)) = (description, body) {
+            check_packet_written(
+                rest,
+                after_packet,
+                packet,
+                &body,
+                description.encoded_len(),
+                |buffer| description.encode(buffer),
+            );
+        }
         rest = after_packet;
     }
 });

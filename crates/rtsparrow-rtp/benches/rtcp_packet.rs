@@ -6,6 +6,9 @@
 //! the report: a sender report with no report block and one with 2, a
 //! receiver report with 31 report blocks and one with profile-specific
 //! extensions.
+//!
+//! Reading an RTCP packet as a source description, and writing it: one of one
+//! chunk with a CNAME, and one of 31 such chunks.
 
 use std::hint::black_box;
 
@@ -145,6 +148,48 @@ fn receiver_report_encode(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// The octets of each source description, by the name of their case.
+const SOURCE_DESCRIPTIONS: [(&str, &[u8]); 2] = [
+    (
+        "pion_0029",
+        include_bytes!("../../../fixtures/pion/rtcp/0029.bin"),
+    ),
+    (
+        "pion_0012",
+        include_bytes!("../../../fixtures/pion/rtcp/0012.bin"),
+    ),
+];
+
+fn source_description_try_from(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("rtcp_source_description_try_from");
+    for (case, input) in SOURCE_DESCRIPTIONS {
+        let packet = first_packet(input);
+        group.bench_function(case, |bencher| {
+            bencher.iter(|| rtcp::SourceDescriptionRef::try_from(black_box(packet)));
+        });
+    }
+    group.finish();
+}
+
+fn source_description_encode(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("rtcp_source_description_encode");
+    for (case, input) in SOURCE_DESCRIPTIONS {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "the unit tests read every source description here, and a benchmark has no \
+                      error to return"
+        )]
+        let description = rtcp::SourceDescriptionRef::try_from(first_packet(input)).unwrap();
+        let mut output = vec![0; description.encoded_len()];
+        group.bench_function(case, |bencher| {
+            bencher.iter(|| {
+                black_box(black_box(&description).encode(&mut output).is_ok());
+            });
+        });
+    }
+    group.finish();
+}
+
 mod group {
     use criterion::criterion_group;
 
@@ -155,7 +200,9 @@ mod group {
         super::sender_report_try_from,
         super::sender_report_encode,
         super::receiver_report_try_from,
-        super::receiver_report_encode
+        super::receiver_report_encode,
+        super::source_description_try_from,
+        super::source_description_encode
     );
 }
 criterion_main!(group::benches);

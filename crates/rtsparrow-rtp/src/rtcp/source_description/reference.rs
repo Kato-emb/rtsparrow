@@ -4,8 +4,10 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 
 use super::{Chunk, Chunks};
-use crate::rtcp::packet::FIRST_WORD_OCTETS;
-use crate::rtcp::{Error, Packet, PacketType};
+use crate::BufferTooSmall;
+use crate::codec::Writer;
+use crate::rtcp::packet::{FIRST_WORD_OCTETS, write_first_word};
+use crate::rtcp::{Count, Error, Packet, PacketType};
 
 /// The descriptions of sources, as items in one chunk for each source,
 /// borrowed from the octets read.
@@ -20,7 +22,9 @@ use crate::rtcp::{Error, Packet, PacketType};
 #[derive(Clone, Copy)]
 pub struct SourceDescriptionRef<'a> {
     /// The body of the RTCP packet: chunks that `Chunk::read` reads one
-    /// after another to its end.
+    /// after another to its end. They are at most as many as a `Count` gives,
+    /// and at most as many 32-bit words as the length field counts after the
+    /// first word: `TryFrom` takes both from a `Packet`.
     body: &'a [u8],
 }
 
@@ -28,6 +32,63 @@ impl<'a> SourceDescriptionRef<'a> {
     /// The chunks, in order.
     pub fn chunks(&self) -> Chunks<'a> {
         Chunks::new(self.body)
+    }
+
+    /// The number of octets that [`SourceDescriptionRef::encode`] writes.
+    pub fn encoded_len(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "the body is a slice, of at most isize::MAX octets"
+        )]
+        let encoded_len = FIRST_WORD_OCTETS
+            .checked_add(self.body.len())
+            .expect("the octets of a source description should fit a usize");
+        encoded_len
+    }
+
+    /// Writes the source description as one RTCP packet with no padding into
+    /// the first [`SourceDescriptionRef::encoded_len`] octets of `buffer`, and
+    /// leaves the octets after them as they were.
+    ///
+    /// The packet type is [`PacketType::SOURCE_DESCRIPTION`], the source count
+    /// is the number of the chunks, and the length field counts the 32-bit
+    /// words of the packet, minus one. The items of each chunk are followed by
+    /// null octets up to the next 32-bit boundary, at least one, whatever
+    /// octets were read there. A text is written as it was found.
+    ///
+    /// # Errors
+    ///
+    /// [`BufferTooSmall`] if `buffer` is shorter than
+    /// [`SourceDescriptionRef::encoded_len`]. Nothing is then written into
+    /// `buffer`.
+    pub fn encode(&self, buffer: &mut [u8]) -> Result<(), BufferTooSmall> {
+        let encoded_len = self.encoded_len();
+        // Writer needs room for the whole packet up front to avoid a partial write before a panic.
+        if buffer.len() < encoded_len {
+            return Err(BufferTooSmall);
+        }
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "TryFrom reads as many chunks as the five bits of a Count give"
+        )]
+        let source_count = u8::try_from(self.chunks().count())
+            .ok()
+            .and_then(|count| Count::try_from(count).ok())
+            .expect("the chunks should fit the five bits of a count");
+        let mut writer = Writer::new(buffer);
+        write_first_word(
+            &mut writer,
+            false,
+            source_count,
+            PacketType::SOURCE_DESCRIPTION,
+            encoded_len,
+        );
+        for chunk in self {
+            chunk.write(&mut writer);
+        }
+        Ok(())
     }
 }
 
@@ -133,6 +194,7 @@ mod tests {
 
     extern crate alloc;
     extern crate std;
+    use alloc::vec;
     use alloc::vec::Vec;
     use core::mem;
     use std::hash::{BuildHasher, RandomState};
@@ -147,6 +209,7 @@ mod tests {
     const PION_0008: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0008.bin");
     const PION_0011: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0011.bin");
     const PION_0012: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0012.bin");
+    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
     const PION_0016: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0016.bin");
     const PION_0029: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0029.bin");
     const PION_0030: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0030.bin");
@@ -568,5 +631,124 @@ mod tests {
             read(&[0x81, 202, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::SourceDescriptionTooLong(4))
         );
+    }
+
+    /// What `input`, one source description, is written as.
+    fn written(input: &[u8]) -> Vec<u8> {
+        let (packet, _) = Packet::decode_prefix(input).unwrap();
+        let description = SourceDescriptionRef::try_from(packet).unwrap();
+        let mut buffer = vec![0xee; description.encoded_len()];
+        description.encode(&mut buffer).unwrap();
+        buffer
+    }
+
+    /// The source descriptions that aiortc, ffmpeg and Pion wrote. One that
+    /// follows a sender report or a receiver report starts where that report
+    /// ends, and one before a goodbye ends where the goodbye starts. The first
+    /// of `0011` of `fixtures/aiortc` is its first word and 31 chunks of 24
+    /// octets.
+    #[test]
+    fn source_descriptions_are_written_as_the_octets_that_other_implementations_wrote() {
+        let descriptions = [
+            AIORTC_0000.get(76..104),
+            AIORTC_0001.get(32..52),
+            AIORTC_0004.get(8..76),
+            AIORTC_0007.get(8..60),
+            AIORTC_0011.get(8..756),
+            AIORTC_0011.get(756..1168),
+            AIORTC_0012.get(8..36),
+            FFMPEG_0000.get(28..56),
+            PION_0008.get(8..340),
+            Some(PION_0011),
+            Some(PION_0012),
+            Some(PION_0015),
+            PION_0016.get(8..40),
+            Some(PION_0029),
+            Some(PION_0030),
+            Some(PION_0031),
+            Some(PION_0032),
+        ]
+        .map(Option::unwrap);
+        assert_eq!(descriptions.map(written), descriptions);
+    }
+
+    /// webrtc-rs wrote in `0000` of `fixtures/webrtc-rs` the values that Pion
+    /// wrote in `0008` of `fixtures/pion`. The files differ in one octet: the
+    /// last octet of the padding of the first chunk is 2 in the former, and
+    /// zero in the latter.
+    #[test]
+    fn deviation_padding_after_the_null_item_type_that_is_not_zero_is_written_as_the_zeros_pion_wrote()
+     {
+        assert_eq!(
+            written(WEBRTC_RS_0000.get(8..).unwrap()),
+            PION_0008.get(8..).unwrap()
+        );
+    }
+
+    /// The source description of `0001` of `fixtures/aiortc`, with the first
+    /// octet of its CNAME, the octet at index 42 of the file, changed from 0x72
+    /// to 0xff, which no UTF-8 text has; and `0015` of `fixtures/pion`, with the
+    /// prefix length of its first PRIV item, the octet at index 10, changed
+    /// from 0x80 to 0xff, more than the octets after it in the text.
+    #[test]
+    fn deviation_texts_not_in_utf_8_or_without_their_prefix_are_written_as_found() {
+        let descriptions = [(AIORTC_0001, 32, 42, 0x72), (PION_0015, 0, 10, 0x80)].map(
+            |(file, start, index, found)| {
+                let mut octets = file.to_vec();
+                assert_eq!(
+                    octets.get_mut(index).map(|octet| mem::replace(octet, 0xff)),
+                    Some(found)
+                );
+                octets.split_off(start)
+            },
+        );
+        assert_eq!(
+            descriptions.each_ref().map(|octets| written(octets)),
+            descriptions
+        );
+    }
+
+    /// `0029` of `fixtures/pion`, with the padding bit set in its first octet,
+    /// its length field raised from 6 to 7, and four octets of padding added,
+    /// the last of which holds their number.
+    #[test]
+    fn a_source_description_read_from_a_padded_packet_is_written_with_no_padding() {
+        let mut octets = PION_0029.to_vec();
+        assert_eq!(
+            (
+                octets.get_mut(0).map(|octet| mem::replace(octet, 0xa1)),
+                octets.get_mut(3).map(|octet| mem::replace(octet, 7))
+            ),
+            (Some(0x81), Some(6))
+        );
+        octets.extend([0, 0, 0, 4]);
+        assert_eq!(written(&octets), PION_0029);
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_source_description_is_too_small_and_left_as_it_was() {
+        let description = *source_descriptions(PION_0029).unwrap().first().unwrap();
+        for buffer_length in 0..28 {
+            let mut buffer = vec![0xee; buffer_length];
+            assert_eq!(
+                (description.encode(&mut buffer), buffer),
+                (Err(BufferTooSmall), vec![0xee; buffer_length]),
+                "{buffer_length}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buffer_longer_than_the_source_description_gets_it_at_its_start_and_the_rest_as_it_was() {
+        let description = *source_descriptions(PION_0029).unwrap().first().unwrap();
+        for after_length in [1, 1472] {
+            let after = vec![0xee; after_length];
+            let mut buffer = vec![0xee; after_length.checked_add(28).unwrap()];
+            assert_eq!(
+                (description.encode(&mut buffer), buffer),
+                (Ok(()), [PION_0029, after.as_slice()].concat()),
+                "{after_length}"
+            );
+        }
     }
 }

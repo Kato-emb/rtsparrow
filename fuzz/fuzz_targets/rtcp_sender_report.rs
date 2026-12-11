@@ -7,11 +7,11 @@
 //! gives, and the octets after them as its profile-specific extensions (RFC
 //! 3550 §6.4.3).
 //!
-//! Checks the writing of a report read with `check_report_written`.
+//! Checks the writing of a report read with `check_packet_written`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_fuzz::check_report_written;
+use rtsparrow_fuzz::check_packet_written;
 use rtsparrow_rtp::rtcp;
 
 /// What an RTCP packet is when read as a sender report.
@@ -65,10 +65,11 @@ fuzz_target!(|input: &[u8]| {
     let Ok(report) = report else {
         return;
     };
-    check_report_written(
+    check_packet_written(
         input,
         after_packet,
         packet,
+        body,
         report.encoded_len(),
         |buffer| report.encode(buffer),
     );
