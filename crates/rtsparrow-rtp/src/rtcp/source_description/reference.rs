@@ -38,8 +38,12 @@ impl<'a> TryFrom<Packet<'a>> for SourceDescriptionRef<'a> {
     /// one.
     ///
     /// The chunks borrow the body of `packet`. The padding of `packet` is not
-    /// kept, nor are the values of the null octets after the null item type
-    /// of each chunk: those octets may be other than zero.
+    /// kept.
+    ///
+    /// Two deviations from RFC 3550 §6.5 are accepted. The octets after the
+    /// null item type of a chunk, up to the next 32-bit boundary, may be other
+    /// than zero, and their values are not kept. A text may be other than
+    /// UTF-8, and is kept as found.
     ///
     /// # Errors
     ///
@@ -125,6 +129,7 @@ mod tests {
     extern crate alloc;
     extern crate std;
     use alloc::vec::Vec;
+    use core::mem;
     use std::hash::{BuildHasher, RandomState};
 
     const AIORTC_0000: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0000.bin");
@@ -137,8 +142,11 @@ mod tests {
     const PION_0008: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0008.bin");
     const PION_0011: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0011.bin");
     const PION_0012: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0012.bin");
-    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
     const PION_0016: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0016.bin");
+    const PION_0029: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0029.bin");
+    const PION_0030: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0030.bin");
+    const PION_0031: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0031.bin");
+    const PION_0032: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0032.bin");
     const WEBRTC_RS_0000: &[u8] = include_bytes!("../../../../../fixtures/webrtc-rs/rtcp/0000.bin");
 
     /// The chunks of a source description, each its SSRC/CSRC identifier and
@@ -424,22 +432,47 @@ mod tests {
         );
     }
 
-    /// The user name that Pion read of `0011`, and the first private extension
-    /// of `0015`, whose prefix length octet is 0x80.
+    /// The CNAME that aiortc wrote in `0001` of `fixtures/aiortc`, "receiver",
+    /// with its first octet, the octet at index 42 of the file, changed from
+    /// 0x72 to 0xff, which no UTF-8 text has. RFC 3550 §6.5 has a text in
+    /// UTF-8.
     #[test]
-    fn a_text_reads_as_a_string_only_when_it_is_utf_8() {
-        let mut descriptions = source_descriptions(PION_0011).unwrap();
-        descriptions.extend(source_descriptions(PION_0015).unwrap());
-        let mut items = descriptions
+    fn deviation_text_that_is_not_utf_8_is_read_and_kept_as_found() {
+        let mut octets = AIORTC_0001.to_vec();
+        assert_eq!(
+            octets.get_mut(42).map(|octet| mem::replace(octet, 0xff)),
+            Some(b'r')
+        );
+        let descriptions = source_descriptions(&octets).unwrap();
+        let items: Vec<_> = descriptions
             .iter()
             .flatten()
-            .flat_map(|chunk| chunk.items());
-        let name = items.find(|item| item.item_type == SdesItemType::NAME);
-        let private_extension = items.find(|item| item.text.len() == 134);
+            .flat_map(|chunk| chunk.items())
+            .map(|item| {
+                (
+                    item.item_type,
+                    item.text.as_bytes(),
+                    item.text.to_str().ok(),
+                )
+            })
+            .collect();
         assert_eq!(
-            [name, private_extension].map(|item| item.unwrap().text.to_str().ok()),
-            [Some("Tōkyō 東京"), None]
+            items,
+            [(SdesItemType::CNAME, b"\xffeceiver".as_slice(), None)]
         );
+    }
+
+    /// The user name that Pion read of `0011` in the README of
+    /// `fixtures/pion`.
+    #[test]
+    fn a_text_beyond_ascii_reads_as_a_string() {
+        let descriptions = source_descriptions(PION_0011).unwrap();
+        let name = descriptions
+            .iter()
+            .flatten()
+            .flat_map(|chunk| chunk.items())
+            .find(|item| item.item_type == SdesItemType::NAME);
+        assert_eq!(name.unwrap().text.to_str(), Ok("Tōkyō 東京"));
     }
 
     #[test]
@@ -461,24 +494,34 @@ mod tests {
         SourceDescriptionRef::try_from(packet).map(|description| chunks_of(&description))
     }
 
+    /// `0029` to `0031` of `fixtures/pion` differ from `0000` of
+    /// `fixtures/aiortc` in the SSRC, in the item type, and in a second chunk;
+    /// the first of `0011` of `fixtures/aiortc` and `0012` of `fixtures/pion`
+    /// differ in the texts; and `0004` and `0007` of `fixtures/aiortc` in the
+    /// number of items. Their READMEs list what other implementations read of
+    /// each.
     #[test]
-    fn source_descriptions_that_differ_in_an_ssrc_an_item_or_a_number_of_chunks_are_not_equal() {
-        let one = source_descriptions(&[0x81, 202, 0, 2, 0, 0, 0, 1, 1, 1, b'a', 0]).unwrap();
-        let others: [&[u8]; 4] = [
-            &[0x81, 202, 0, 2, 0, 0, 0, 2, 1, 1, b'a', 0],
-            &[0x81, 202, 0, 2, 0, 0, 0, 1, 2, 1, b'a', 0],
-            &[0x81, 202, 0, 2, 0, 0, 0, 1, 1, 1, b'b', 0],
-            &[0x80, 202, 0, 0],
+    fn source_descriptions_that_differ_in_one_part_are_not_equal() {
+        let pairs = [
+            (AIORTC_0000, PION_0029),
+            (AIORTC_0000, PION_0030),
+            (AIORTC_0000, PION_0031),
+            (AIORTC_0011, PION_0012),
+            (AIORTC_0004, AIORTC_0007),
         ];
         assert_eq!(
-            others.map(|other| source_descriptions(other).unwrap() == one),
-            [false; 4]
+            pairs.map(|(one, other)| {
+                source_descriptions(one).unwrap().first()
+                    == source_descriptions(other).unwrap().first()
+            }),
+            [false; 5]
         );
     }
 
+    /// What aiortc read of `0032` in the README of `fixtures/pion`.
     #[test]
     fn a_source_count_of_zero_is_a_source_description_of_no_chunk() {
-        assert_eq!(read(&[0x80, 202, 0, 0]), Ok(Vec::new()));
+        assert_eq!(chunks_in(PION_0032), Vec::from([Vec::new()]));
     }
 
     #[test]

@@ -18,6 +18,8 @@ independent of this repository, and read back by it.
 - `rtcp/0016.bin` to `0019.bin`: the compound RTCP packets a receiving session
   is to write, written on 2026-12-02; see
   [Compound packets of a receiving session](#compound-packets-of-a-receiving-session).
+- `rtcp/0029.bin` to `0032.bin`: source descriptions, written on 2026-12-11; see
+  [Source descriptions that differ in one part](#source-descriptions-that-differ-in-one-part).
 
 Pion pads data whose length is not a multiple of four with the padding of the
 RTCP header, every padding octet holding the padding length, where RFC 3550
@@ -747,4 +749,71 @@ with the program `aiortc_read.py` of `../ffmpeg/README.md`,
 
 ```
 {"file": "0016.bin", "packets": [{"type": "RtcpRrPacket"}, {"type": "SDES", "chunks": [["0x11131517", [[1, "7265636569766572406578616d706c652e636f6d"]]]]}]}
+```
+
+## Source descriptions that differ in one part
+
+`rtcp/0029.bin` to `0031.bin` each hold one source description that differs in
+one part from that of `../aiortc/rtcp/0000.bin`: one chunk of SSRC 0x12345678
+with the CNAME `rtsparrow-test`. `0032.bin` holds one with no chunk, which RFC
+3550 §6.5 calls valid but useless.
+
+| File | Difference |
+|---|---|
+| `0029` | the SSRC is 0x0a0b0c0d |
+| `0030` | the item type is NAME (2) |
+| `0031` | a second chunk follows, of SSRC 0x0a0b0c0d with the same CNAME |
+| `0032` | no chunk |
+
+A module of its own, as above, named `pion-write`:
+
+```go
+// Writes source descriptions with pion/rtcp, one file each.
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pion/rtcp"
+)
+
+func chunk(source uint32, itemType rtcp.SDESType) rtcp.SourceDescriptionChunk {
+	return rtcp.SourceDescriptionChunk{
+		Source: source,
+		Items:  []rtcp.SourceDescriptionItem{{Type: itemType, Text: "rtsparrow-test"}},
+	}
+}
+
+func main() {
+	out := os.Args[1]
+	for index, packet := range []rtcp.SourceDescription{
+		{Chunks: []rtcp.SourceDescriptionChunk{chunk(0x0a0b0c0d, rtcp.SDESCNAME)}},
+		{Chunks: []rtcp.SourceDescriptionChunk{chunk(0x12345678, rtcp.SDESName)}},
+		{Chunks: []rtcp.SourceDescriptionChunk{chunk(0x12345678, rtcp.SDESCNAME), chunk(0x0a0b0c0d, rtcp.SDESCNAME)}},
+		{},
+	} {
+		data, err := packet.Marshal()
+		if err != nil {
+			panic(err)
+		}
+		name := fmt.Sprintf("%04d.bin", index+29)
+		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s (%d octets)\n", name, len(data))
+	}
+}
+```
+
+`go run . rtcp` writes the files. aiortc 1.17.0 read them with the program
+`aiortc_read.py` of `../ffmpeg/README.md`. Each chunk is its SSRC and its items
+as (type, text in hex):
+
+```
+{"file": "0029.bin", "packets": [{"type": "SDES", "chunks": [["0x0a0b0c0d", [[1, "727473706172726f772d74657374"]]]]}]}
+{"file": "0030.bin", "packets": [{"type": "SDES", "chunks": [["0x12345678", [[2, "727473706172726f772d74657374"]]]]}]}
+{"file": "0031.bin", "packets": [{"type": "SDES", "chunks": [["0x12345678", [[1, "727473706172726f772d74657374"]]], ["0x0a0b0c0d", [[1, "727473706172726f772d74657374"]]]]}]}
+{"file": "0032.bin", "packets": [{"type": "SDES", "chunks": []}]}
 ```

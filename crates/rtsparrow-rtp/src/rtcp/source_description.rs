@@ -122,8 +122,10 @@ impl core::error::Error for SdesItemTypeZero {}
 ///
 /// RFC 3550 §6.5
 ///
-/// It borrows the octets, which RFC 3550 encodes in UTF-8 but this type does
-/// not require to be: [`SdesText::as_bytes`] gives them as they are, and
+/// RFC 3550 has a text in UTF-8, but the octets may be others: those of a text
+/// read that deviates from it are kept as found, and the text of a
+/// [`SdesItemType::PRIV`] item starts with its prefix length.
+/// [`SdesText::as_bytes`] gives the octets as they are, and
 /// [`SdesText::to_str`] reads them as UTF-8. Two values are equal when their
 /// octets are.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
