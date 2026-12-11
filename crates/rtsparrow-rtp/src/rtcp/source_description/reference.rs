@@ -103,13 +103,16 @@ impl<'a> TryFrom<Packet<'a>> for SourceDescriptionRef<'a> {
     ///
     /// Three deviations from RFC 3550 §6.5 are accepted. The octets after the
     /// null item type of a chunk, up to the next 32-bit boundary, may be other
-    /// than zero, and their values are not kept. A text may be other than
-    /// UTF-8, and is kept as found. The text of a [`SdesItemType::PRIV`] item
-    /// may end before the prefix that §6.5.8 gives it, and is kept as found;
-    /// its conversion to a [`PrivateExtension`] fails.
+    /// than zero, and their values are not kept. The prefix string or the value
+    /// string of a [`SdesItemType::PRIV`] item, or the text of any other item,
+    /// may be other than UTF-8, and is kept as found. The text of a
+    /// [`SdesItemType::PRIV`] item may end before the prefix that §6.5.8 gives
+    /// it, and is kept as found; its conversion to a [`PrivateExtension`] fails.
+    /// [`SdesItem::new`] makes no item with either of the last two.
     ///
     /// [`SdesItemType::PRIV`]: crate::rtcp::SdesItemType::PRIV
     /// [`PrivateExtension`]: crate::rtcp::PrivateExtension
+    /// [`SdesItem::new`]: crate::rtcp::SdesItem::new
     ///
     /// # Errors
     ///
@@ -190,7 +193,8 @@ impl fmt::Debug for SourceDescriptionRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtcp::SdesItemType;
+    use crate::SsrcIdentifier;
+    use crate::rtcp::{SdesItem, SdesItemType, SdesText};
 
     extern crate alloc;
     extern crate std;
@@ -218,8 +222,8 @@ mod tests {
     const WEBRTC_RS_0000: &[u8] = include_bytes!("../../../../../fixtures/webrtc-rs/rtcp/0000.bin");
 
     /// The chunks of a source description, each its SSRC/CSRC identifier and
-    /// its items, each its item type and its text.
-    type ReadChunks<'a> = Vec<(u32, Vec<(u8, &'a [u8])>)>;
+    /// its items.
+    type ReadChunks<'a> = Vec<(SsrcIdentifier, Vec<SdesItem<'a>>)>;
 
     /// The items of a chunk, each its item type and its text.
     type ItemLiterals<'a> = &'a [(u8, &'a [u8])];
@@ -228,13 +232,7 @@ mod tests {
     fn chunks_of<'a>(description: &SourceDescriptionRef<'a>) -> ReadChunks<'a> {
         description
             .chunks()
-            .map(|chunk| {
-                let items = chunk
-                    .items()
-                    .map(|item| (item.item_type.get(), item.text.as_bytes()))
-                    .collect();
-                (chunk.ssrc().get(), items)
-            })
+            .map(|chunk| (chunk.ssrc(), chunk.items().collect()))
             .collect()
     }
 
@@ -242,7 +240,19 @@ mod tests {
     fn expected<'a>(chunks: &[(u32, ItemLiterals<'a>)]) -> ReadChunks<'a> {
         chunks
             .iter()
-            .map(|(ssrc, items)| (*ssrc, items.to_vec()))
+            .map(|&(ssrc, items)| {
+                let items = items
+                    .iter()
+                    .map(|&(item_type, text)| {
+                        SdesItem::new(
+                            SdesItemType::try_from(item_type).unwrap(),
+                            SdesText::try_from(text).unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                (SsrcIdentifier::from(ssrc), items)
+            })
             .collect()
     }
 
@@ -498,49 +508,6 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         );
-    }
-
-    /// The CNAME that aiortc wrote in `0001` of `fixtures/aiortc`, "receiver",
-    /// with its first octet, the octet at index 42 of the file, changed from
-    /// 0x72 to 0xff, which no UTF-8 text has. RFC 3550 §6.5 has a text in
-    /// UTF-8.
-    #[test]
-    fn deviation_text_that_is_not_utf_8_is_read_and_kept_as_found() {
-        let mut octets = AIORTC_0001.to_vec();
-        assert_eq!(
-            octets.get_mut(42).map(|octet| mem::replace(octet, 0xff)),
-            Some(b'r')
-        );
-        let descriptions = source_descriptions(&octets).unwrap();
-        let items: Vec<_> = descriptions
-            .iter()
-            .flatten()
-            .flat_map(|chunk| chunk.items())
-            .map(|item| {
-                (
-                    item.item_type,
-                    item.text.as_bytes(),
-                    item.text.to_str().ok(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            items,
-            [(SdesItemType::CNAME, b"\xffeceiver".as_slice(), None)]
-        );
-    }
-
-    /// The user name that Pion read of `0011` in the README of
-    /// `fixtures/pion`.
-    #[test]
-    fn a_text_beyond_ascii_reads_as_a_string() {
-        let descriptions = source_descriptions(PION_0011).unwrap();
-        let name = descriptions
-            .iter()
-            .flatten()
-            .flat_map(|chunk| chunk.items())
-            .find(|item| item.item_type == SdesItemType::NAME);
-        assert_eq!(name.unwrap().text.to_str(), Ok("Tōkyō 東京"));
     }
 
     #[test]

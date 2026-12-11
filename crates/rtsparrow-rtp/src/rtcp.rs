@@ -32,8 +32,8 @@ pub use reception_report_block::{
 };
 pub use sender_report::{SenderInformation, SenderReport, SendersOctetCount, SendersPacketCount};
 pub use source_description::{
-    Chunk, Chunks, InvalidPrivateExtension, Items, PrivateExtension, SdesItem, SdesItemType,
-    SdesItemTypeZero, SdesText, SdesTextTooLong, SourceDescriptionRef,
+    Chunk, Chunks, InvalidPrivateExtension, InvalidSdesItem, Items, PrivateExtension, SdesItem,
+    SdesItemType, SdesItemTypeZero, SdesText, SdesTextTooLong, SourceDescriptionRef,
 };
 
 /// Why a sequence of octets is not an RTCP packet, or an RTCP packet is not

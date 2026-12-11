@@ -10,44 +10,31 @@ use crate::codec::Reader;
 ///
 /// private extensions, RFC 3550 §6.5.8
 ///
-/// Every combination of field values whose prefix string, value string and
-/// the prefix length octet before them take at most 255 octets is a private
-/// extension. The prefix length is the length of the prefix string.
+/// Only its conversion from a [`SdesItem`] makes one. RFC 3550 §6.5 has its
+/// prefix string and its value string in UTF-8, but those of an item read may
+/// be other than UTF-8, and are kept as found. The prefix length is the length
+/// of the prefix string.
 #[doc(alias = "PRIV")]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the private extensions gain fields only with a new version of RTP"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PrivateExtension<'a> {
-    /// The name that tells this private extension from others.
-    pub prefix_string: SdesText<'a>,
-    /// The information.
-    pub value_string: SdesText<'a>,
+    prefix_string: SdesText<'a>,
+    value_string: SdesText<'a>,
 }
 
-impl<'a> TryFrom<SdesItem<'a>> for PrivateExtension<'a> {
-    type Error = InvalidPrivateExtension;
-
-    /// The private extension that `item` carries, or an error if it carries
-    /// none.
+impl<'a> PrivateExtension<'a> {
+    /// The private extension that `text`, the text of a [`SdesItemType::PRIV`]
+    /// item, holds.
     ///
-    /// The prefix string and the value string borrow the text of `item`.
+    /// Whether the prefix string and the value string are UTF-8 is not checked.
     ///
     /// # Errors
     ///
-    /// [`InvalidPrivateExtension::ItemType`] if the item type is not
-    /// [`SdesItemType::PRIV`]; [`InvalidPrivateExtension::TruncatedPrefix`] if
-    /// the text ends before the prefix length octet or the prefix string it
-    /// gives.
-    fn try_from(item: SdesItem<'a>) -> Result<Self, Self::Error> {
-        if item.item_type != SdesItemType::PRIV {
-            return Err(InvalidPrivateExtension::ItemType(item.item_type));
-        }
-        let text = item.text.as_bytes();
-        let mut reader = Reader::new(text);
+    /// [`TruncatedPrefix`] if the text ends before the prefix length octet or
+    /// the prefix string it gives.
+    pub(super) fn read(text: SdesText<'a>) -> Result<Self, TruncatedPrefix> {
+        let mut reader = Reader::new(text.as_bytes());
         let Some(prefix_length) = reader.read_u8() else {
-            return Err(InvalidPrivateExtension::TruncatedPrefix {
+            return Err(TruncatedPrefix {
                 needed: 1,
                 found: 0,
             });
@@ -61,7 +48,7 @@ impl<'a> TryFrom<SdesItem<'a>> for PrivateExtension<'a> {
             let needed = prefix_length
                 .checked_add(1)
                 .expect("the octets of a prefix should fit a usize");
-            return Err(InvalidPrivateExtension::TruncatedPrefix {
+            return Err(TruncatedPrefix {
                 needed,
                 found: text.len(),
             });
@@ -69,6 +56,65 @@ impl<'a> TryFrom<SdesItem<'a>> for PrivateExtension<'a> {
         Ok(Self {
             prefix_string: SdesText(prefix_string),
             value_string: SdesText(reader.rest()),
+        })
+    }
+
+    /// The prefix string: the name that tells this private extension from
+    /// others.
+    pub fn prefix_string(&self) -> SdesText<'a> {
+        self.prefix_string
+    }
+
+    /// The value string: the information.
+    pub fn value_string(&self) -> SdesText<'a> {
+        self.value_string
+    }
+}
+
+/// A text that ends before the prefix length octet or the prefix string that
+/// it gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct TruncatedPrefix {
+    /// The number of octets of the prefix length octet and the prefix string,
+    /// or of the prefix length octet when the text is empty.
+    pub(super) needed: usize,
+    /// The number of octets of the text.
+    pub(super) found: usize,
+}
+
+impl fmt::Display for TruncatedPrefix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { needed, found } = self;
+        write!(
+            formatter,
+            "truncated private extension prefix: {needed} octets needed, {found} found"
+        )
+    }
+}
+
+impl core::error::Error for TruncatedPrefix {}
+
+impl<'a> TryFrom<SdesItem<'a>> for PrivateExtension<'a> {
+    type Error = InvalidPrivateExtension;
+
+    /// The private extension that `item` carries, or an error if it carries
+    /// none.
+    ///
+    /// The prefix string and the value string borrow the text of `item`. Those
+    /// of an item read may be other than UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidPrivateExtension::ItemType`] if the item type is not
+    /// [`SdesItemType::PRIV`]; [`InvalidPrivateExtension::TruncatedPrefix`] if
+    /// the text ends before the prefix length octet or the prefix string it
+    /// gives, as that of an item read may.
+    fn try_from(item: SdesItem<'a>) -> Result<Self, Self::Error> {
+        if item.item_type() != SdesItemType::PRIV {
+            return Err(InvalidPrivateExtension::ItemType(item.item_type()));
+        }
+        Self::read(item.text()).map_err(|TruncatedPrefix { needed, found }| {
+            InvalidPrivateExtension::TruncatedPrefix { needed, found }
         })
     }
 }
@@ -96,10 +142,11 @@ impl fmt::Display for InvalidPrivateExtension {
             Self::ItemType(item_type) => {
                 write!(formatter, "unexpected item type {}", item_type.get())
             }
-            Self::TruncatedPrefix { needed, found } => write!(
-                formatter,
-                "truncated private extension prefix: {needed} octets needed, {found} found"
-            ),
+            Self::TruncatedPrefix { needed, found } => TruncatedPrefix {
+                needed: *needed,
+                found: *found,
+            }
+            .fmt(formatter),
         }
     }
 }
@@ -116,8 +163,8 @@ mod tests {
     use alloc::vec::Vec;
     use core::mem;
 
-    const AIORTC_0004: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0004.bin");
-    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
+    const AIORTC_0004: &[u8] = include_bytes!("../../../../../../fixtures/aiortc/rtcp/0004.bin");
+    const PION_0015: &[u8] = include_bytes!("../../../../../../fixtures/pion/rtcp/0015.bin");
 
     /// The private extension of `prefix_string` and `value_string`.
     fn private_extension<'a>(
@@ -127,6 +174,14 @@ mod tests {
         PrivateExtension {
             prefix_string: SdesText::try_from(prefix_string).unwrap(),
             value_string: SdesText::try_from(value_string).unwrap(),
+        }
+    }
+
+    /// The PRIV item of `text`, which may be one that [`SdesItem::new`] refuses.
+    fn priv_item(text: &[u8]) -> SdesItem<'_> {
+        SdesItem {
+            item_type: SdesItemType::PRIV,
+            text: SdesText::try_from(text).unwrap(),
         }
     }
 
@@ -198,14 +253,9 @@ mod tests {
             .unwrap();
         let text = [[0xff].as_slice(), &[b'p'; 128], b"value"].concat();
         assert_eq!(
+            (item, PrivateExtension::try_from(item)),
             (
-                item.item_type,
-                item.text.as_bytes(),
-                PrivateExtension::try_from(item)
-            ),
-            (
-                SdesItemType::PRIV,
-                text.as_slice(),
+                priv_item(&text),
                 Err(InvalidPrivateExtension::TruncatedPrefix {
                     needed: 256,
                     found: 134
@@ -214,27 +264,70 @@ mod tests {
         );
     }
 
+    /// The first PRIV item that Pion wrote in `0015` of `fixtures/pion`, with
+    /// the first octet of its prefix string, the octet at index 11 of the
+    /// file, changed from 0x70 to 0xff, and that of its value string, at index
+    /// 139, from 0x76 to 0xff, which no UTF-8 string has. RFC 3550 §6.5 has a
+    /// text in UTF-8.
     #[test]
-    fn a_priv_item_whose_text_ends_before_its_prefix_string_carries_none() {
-        let item = |text: &'static [u8]| SdesItem {
-            item_type: SdesItemType::PRIV,
-            text: SdesText::try_from(text).unwrap(),
-        };
+    fn deviation_priv_item_whose_strings_are_not_utf_8_is_read_and_kept_as_found() {
+        let mut octets = PION_0015.to_vec();
+        assert_eq!(
+            [11, 139].map(|index| {
+                octets
+                    .get_mut(index)
+                    .map(|octet: &mut u8| mem::replace(octet, 0xff))
+            }),
+            [Some(b'p'), Some(b'v')]
+        );
+        let (packet, _) = Packet::decode_prefix(&octets).unwrap();
+        let description = SourceDescriptionRef::try_from(packet).unwrap();
+        let item = description
+            .chunks()
+            .flat_map(|chunk| chunk.items())
+            .next()
+            .unwrap();
+        let prefix_string = [[0xff].as_slice(), &[b'p'; 127]].concat();
+        let value_string = b"\xffalue";
+        let text = [[0x80].as_slice(), &prefix_string, value_string].concat();
         assert_eq!(
             (
-                PrivateExtension::try_from(item(b"")),
-                PrivateExtension::try_from(item(b"\x05ab")),
+                item,
+                PrivateExtension::try_from(item),
+                PrivateExtension::try_from(item).map(|extension| {
+                    [extension.prefix_string(), extension.value_string()]
+                        .map(|string| string.to_str().ok())
+                })
             ),
             (
+                priv_item(&text),
+                Ok(private_extension(&prefix_string, value_string)),
+                Ok([None, None])
+            )
+        );
+    }
+
+    /// One PRIV item, of an octet count of zero. RFC 3550 §6.5.8 has a PRIV
+    /// item contain a prefix length.
+    #[test]
+    fn deviation_priv_item_with_no_text_is_read_and_kept_as_found() {
+        let (packet, _) =
+            Packet::decode_prefix(&[0x81, 202, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0]).unwrap();
+        let description = SourceDescriptionRef::try_from(packet).unwrap();
+        let read: Vec<_> = description
+            .chunks()
+            .flat_map(|chunk| chunk.items())
+            .map(|item| (item, PrivateExtension::try_from(item)))
+            .collect();
+        assert_eq!(
+            read,
+            [(
+                priv_item(b""),
                 Err(InvalidPrivateExtension::TruncatedPrefix {
                     needed: 1,
                     found: 0
-                }),
-                Err(InvalidPrivateExtension::TruncatedPrefix {
-                    needed: 6,
-                    found: 3
-                }),
-            )
+                })
+            )]
         );
     }
 
