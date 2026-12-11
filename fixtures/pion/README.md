@@ -739,3 +739,12 @@ func main() {
 ```
 
 `go run . write rtcp` writes the files.
+
+On 2026-12-11, aiortc 1.17.0 read the source description of `rtcp/0016.bin`
+with the program `aiortc_read.py` of `../ffmpeg/README.md`,
+`python aiortc_read.py rtcp/0016.bin`. Each chunk is its SSRC and its items as
+(type, text in hex):
+
+```
+{"file": "0016.bin", "packets": [{"type": "RtcpRrPacket"}, {"type": "SDES", "chunks": [["0x11131517", [[1, "7265636569766572406578616d706c652e636f6d"]]]]}]}
+```
