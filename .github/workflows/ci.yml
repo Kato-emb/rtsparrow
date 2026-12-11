@@ -238,6 +238,12 @@ jobs:
               fixtures/ffmpeg/rtcp
               fixtures/aiortc/rtcp
               fixtures/pion/rtcp
+          - target: rtcp_source_description
+            seeds: >-
+              fixtures/ffmpeg/rtcp
+              fixtures/aiortc/rtcp
+              fixtures/webrtc-rs/rtcp
+              fixtures/pion/rtcp
     runs-on: ubuntu-latest
     env:
       TARGET: ${{ matrix.target }}

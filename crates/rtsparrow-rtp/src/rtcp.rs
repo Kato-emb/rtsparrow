@@ -5,6 +5,9 @@
 //! report blocks and the profile-specific extensions.
 //!
 //! The sender report, read from an RTCP packet, and its sender information.
+//!
+//! The source description, read from an RTCP packet, and its parts: the
+//! chunks, the items, their item types and texts, and the private extensions.
 
 use core::fmt;
 
@@ -14,6 +17,7 @@ mod profile_specific_extensions;
 mod receiver_report;
 mod reception_report_block;
 mod sender_report;
+mod source_description;
 
 pub use packet::{Body, Count, CountOutOfRange, InvalidBodyLength, Packet, Padding};
 pub use packet_type::PacketType;
@@ -27,9 +31,13 @@ pub use reception_report_block::{
     ReceptionReportBlocks, ReceptionReportCountOutOfRange,
 };
 pub use sender_report::{SenderInformation, SenderReport, SendersOctetCount, SendersPacketCount};
+pub use source_description::{
+    Chunk, Chunks, InvalidPrivateExtension, Items, PrivateExtension, SdesItem, SdesItemType,
+    SdesItemTypeZero, SdesText, SdesTextTooLong, SourceDescriptionRef,
+};
 
 /// Why a sequence of octets is not an RTCP packet, or an RTCP packet is not
-/// the report it was read as.
+/// what it was read as.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Error {
@@ -51,7 +59,7 @@ pub enum Error {
     /// The last octet of the padded RTCP packet gives a number of padding
     /// octets that is zero, or greater than the octets after the first word.
     InvalidPaddingOctetCount(u8),
-    /// The packet type is not that of the report the packet was read as.
+    /// The packet type is not that of what the packet was read as.
     UnexpectedPacketType(PacketType),
     /// The body of the RTCP packet ends before the SSRC identifier of the
     /// sender and the reception report blocks that the count gives.
@@ -75,6 +83,22 @@ pub enum Error {
     /// The octets after the reception report blocks are not whole 32-bit
     /// words, as profile-specific extensions are.
     InvalidProfileSpecificExtensionsLength(InvalidProfileSpecificExtensionsLength),
+    /// The body of the RTCP packet ends before the chunks that the source
+    /// count gives: within an SSRC/CSRC identifier or an item, before the null
+    /// item type that ends the items of a chunk, or within the null octets
+    /// after it up to the next 32-bit boundary.
+    TruncatedSourceDescription {
+        /// The number of octets of the first word and the chunks up to the
+        /// end of the part being read: the SSRC/CSRC identifier, the item
+        /// type, the octet count or the text of an item, the null item type,
+        /// or the null octets up to the next 32-bit boundary.
+        needed: usize,
+        /// The number of octets of the first word and the body.
+        found: usize,
+    },
+    /// Octets follow the chunks that the source count gives. The value is the
+    /// number of those octets.
+    SourceDescriptionTooLong(usize),
 }
 
 impl fmt::Display for Error {
@@ -105,6 +129,14 @@ impl fmt::Display for Error {
                 "invalid profile-specific extensions length {}",
                 length.get()
             ),
+            Self::TruncatedSourceDescription { needed, found } => write!(
+                formatter,
+                "truncated source description: {needed} octets needed, {found} found"
+            ),
+            Self::SourceDescriptionTooLong(octets) => write!(
+                formatter,
+                "source description with {octets} octets after its chunks"
+            ),
         }
     }
 }
@@ -119,7 +151,9 @@ impl core::error::Error for Error {
             | Self::InvalidPaddingOctetCount(_)
             | Self::UnexpectedPacketType(_)
             | Self::TruncatedReceiverReport { .. }
-            | Self::TruncatedSenderReport { .. } => None,
+            | Self::TruncatedSenderReport { .. }
+            | Self::TruncatedSourceDescription { .. }
+            | Self::SourceDescriptionTooLong(_) => None,
         }
     }
 }
@@ -168,6 +202,17 @@ mod tests {
                     found: 76,
                 },
                 "truncated sender report: 100 octets needed, 76 found",
+            ),
+            (
+                Error::TruncatedSourceDescription {
+                    needed: 13,
+                    found: 12,
+                },
+                "truncated source description: 13 octets needed, 12 found",
+            ),
+            (
+                Error::SourceDescriptionTooLong(4),
+                "source description with 4 octets after its chunks",
             ),
         ];
         for (error, text) in cases {

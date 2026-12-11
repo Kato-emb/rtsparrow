@@ -177,6 +177,45 @@ and the sender's packet and octet counts:
 {"file": "0003.bin", "length": 64, "packets": [{"type": "RtcpSrPacket", "ssrc": "0x12345678", "sender_info": ["0xeeb80d9e8189374b", "0xe62a1f9d", 94, 96000], "reports": 0}, {"type": "RtcpSdesPacket"}, {"type": "RtcpByePacket"}]}
 ```
 
+### The source description
+
+On 2026-12-11, aiortc 1.17.0 read the source description of `rtcp/0000.bin`
+with this program, `python aiortc_read.py rtcp/0000.bin`:
+
+```python
+import json, pathlib, sys
+from aiortc import rtp
+
+def describe(packet):
+    if isinstance(packet, rtp.RtcpSdesPacket):
+        return {"type": "SDES", "chunks": [[f"0x{c.ssrc:08x}", [[t, v.hex()] for t, v in c.items]] for c in packet.chunks]}
+    if isinstance(packet, rtp.RtcpByePacket):
+        return {"type": "BYE", "sources": [f"0x{s:08x}" for s in packet.sources]}
+    return {"type": type(packet).__name__}
+
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    print(json.dumps({"file": path.name, "packets": [describe(p) for p in rtp.RtcpPacket.parse(path.read_bytes())]}))
+```
+
+For a source description, each chunk is its SSRC and its items as (type, text
+in hex):
+
+```
+{"file": "0000.bin", "packets": [{"type": "RtcpSrPacket"}, {"type": "SDES", "chunks": [["0x12345678", [[1, "727473706172726f772d74657374"]]]]}]}
+```
+
+Pion `rtcp` v1.2.20 read the same, with the program in "The source description
+of `0000`, read by Pion" in `../aiortc/README.md`:
+
+```
+0000.bin (56 octets):
+ *rtcp.SenderReport
+ SDES chunks 1
+  chunk 0x12345678 items 1
+   item 1 len 14 "rtsparrow-test"
+```
+
 ### The two parts of the NTP timestamp
 
 tcpdump prints the NTP timestamp of a sender report with two decimals, which

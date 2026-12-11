@@ -401,6 +401,66 @@ What aiortc read, in the form of the table of `0004`; each CNAME is
 {"file": "0013.bin", "length": 20, "packets": [{"type": "RR", "ssrc": "0x0a0b0c0d", "reports": 0}, {"type": "BYE", "sources": ["0x44444444"]}, {"type": "BYE", "sources": []}]}
 ```
 
+## The source description of `0000`, read by Pion
+
+On 2026-12-11, Pion `rtcp` v1.2.20 read `rtcp/0000.bin` with this program, in
+a module of its own made with `go mod init pion-read` and
+`go get github.com/pion/rtcp@v1.2.20` (go 1.27.4):
+
+```go
+// Reads each file named on the command line as a compound RTCP packet with
+// pion/rtcp, and prints the chunks and items of its source descriptions.
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pion/rtcp"
+)
+
+func main() {
+	for _, name := range os.Args[1:] {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			panic(err)
+		}
+		packets, err := rtcp.Unmarshal(data)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("%s (%d octets):\n", filepath.Base(name), len(data))
+		for _, packet := range packets {
+			p, ok := packet.(*rtcp.SourceDescription)
+			if !ok {
+				fmt.Printf(" %T\n", packet)
+				continue
+			}
+			fmt.Printf(" SDES chunks %d\n", len(p.Chunks))
+			for _, chunk := range p.Chunks {
+				fmt.Printf("  chunk 0x%08x items %d\n", chunk.Source, len(chunk.Items))
+				for _, item := range chunk.Items {
+					fmt.Printf("   item %d len %d %q\n", item.Type, len(item.Text), item.Text)
+				}
+			}
+		}
+	}
+}
+```
+
+`go run . rtcp/0000.bin` printed, for the source description, each chunk with
+its SSRC and each item as its type, its length and its text:
+
+```
+0000.bin (112 octets):
+ *rtcp.SenderReport
+ SDES chunks 1
+  chunk 0x12345678 items 1
+   item 1 len 14 "rtsparrow-test"
+ *rtcp.Goodbye
+```
+
 ## The middle 32 bits of an NTP timestamp
 
 When aiortc's `RTCRtpReceiver` receives a sender report, it keeps the middle 32

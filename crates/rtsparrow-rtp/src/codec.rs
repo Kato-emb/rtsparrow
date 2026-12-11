@@ -4,10 +4,12 @@
 //!
 //! The 16-bit and 32-bit integer fields that pass through this module lie at
 //! a multiple of their length from the first octet that the reader or the
-//! writer was made with, the first octet of the packet. The padding octets
-//! that pass through it are zero. The other operations move octets that no
-//! rule of RFC 3550 §4 governs: an 8-bit field, and octets that another part
-//! interprets.
+//! writer was made with. That octet lies at a 32-bit boundary of the packet
+//! wherever such a field is read or written, or a 32-bit boundary is found.
+//! The padding octets written through this module are zero; the reader skips
+//! padding up to the next 32-bit boundary without looking at its values. The
+//! other operations move octets that no rule of RFC 3550 §4 governs: an 8-bit
+//! field, and octets that another part interprets.
 
 /// Panics unless an integer field of `N` octets at `position` is aligned to
 /// its natural length.
@@ -24,15 +26,16 @@ fn assert_aligned<const N: usize>(position: usize) {
         .expect("an integer field should lie at a multiple of its length from the first octet");
 }
 
-/// The octets of a packet, read from the first.
+/// The octets of a packet, or of a part of it, read from the first.
 pub(crate) struct Reader<'a> {
     octets: &'a [u8],
     position: usize,
 }
 
 impl<'a> Reader<'a> {
-    /// The reader of `octets`, the first of which is the first octet of the
-    /// packet.
+    /// The reader of `octets`, the first of which lies at a 32-bit boundary
+    /// of the packet if a 16-bit or 32-bit field is read, or a 32-bit boundary
+    /// is found, with the reader.
     pub(crate) fn new(octets: &'a [u8]) -> Self {
         Self {
             octets,
@@ -92,6 +95,42 @@ impl<'a> Reader<'a> {
         let slice = self.octets.get(self.position..end)?;
         self.position = end;
         Some(slice)
+    }
+
+    /// The number of octets read, from the first octet the reader was made
+    /// with.
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The position of the next 32-bit boundary: the least multiple of four
+    /// octets from the first octet that is not before the octets read.
+    pub(crate) fn next_32_bit_boundary(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "the position is at most the length of a slice, of at most isize::MAX \
+                      octets, so the next multiple of four fits a usize"
+        )]
+        let boundary = self
+            .position
+            .checked_next_multiple_of(size_of::<u32>())
+            .expect("the next 32-bit boundary should fit a usize");
+        boundary
+    }
+
+    /// Skips the octets up to [`Reader::next_32_bit_boundary`] without
+    /// looking at their values, or returns `None`, and does not move, if fewer
+    /// are left.
+    pub(crate) fn skip_to_32_bit_boundary(&mut self) -> Option<()> {
+        #[expect(
+            clippy::expect_used,
+            reason = "next_32_bit_boundary is not before the position"
+        )]
+        let count = self
+            .next_32_bit_boundary()
+            .checked_sub(self.position)
+            .expect("the next 32-bit boundary should not be before the position");
+        self.read_slice(count).map(|_| ())
     }
 
     /// The octets not yet read.
@@ -226,6 +265,49 @@ mod tests {
         let mut reader = Reader::new(&[]);
         assert_eq!(reader.read_u8(), None);
         assert_eq!(Reader::new(&[]).rest(), [].as_slice());
+    }
+
+    #[test]
+    fn skipping_to_the_next_32_bit_boundary_passes_the_octets_before_it_whatever_their_values() {
+        let octets = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut reader = Reader::new(&octets);
+        let at_start = (reader.skip_to_32_bit_boundary(), reader.position());
+        reader.read_u8();
+        let after_one = (
+            reader.next_32_bit_boundary(),
+            reader.skip_to_32_bit_boundary(),
+            reader.position(),
+        );
+        reader.read_slice(3);
+        let after_seven = (
+            reader.next_32_bit_boundary(),
+            reader.skip_to_32_bit_boundary(),
+            reader.position(),
+        );
+        assert_eq!(
+            (at_start, after_one, after_seven, reader.rest()),
+            (
+                (Some(()), 0),
+                (4, Some(()), 4),
+                (8, Some(()), 8),
+                [9].as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn skipping_to_a_32_bit_boundary_past_the_last_octet_is_none_and_does_not_move() {
+        let octets = [0, 0, 0, 0, 0, 0];
+        let mut reader = Reader::new(&octets);
+        reader.read_slice(5);
+        assert_eq!(
+            (
+                reader.next_32_bit_boundary(),
+                reader.skip_to_32_bit_boundary(),
+                reader.position()
+            ),
+            (8, None, 5)
+        );
     }
 
     #[test]
