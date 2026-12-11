@@ -6,8 +6,9 @@
 //!
 //! The sender report, read from an RTCP packet, and its sender information.
 //!
-//! The source description, read from an RTCP packet, and its parts: the
-//! chunks, the items, their item types and texts, and the private extensions.
+//! The source description, read from an RTCP packet or, with the feature
+//! `alloc`, built chunk by chunk, and its parts: the chunks, the items, their
+//! item types and texts, and the private extensions.
 
 use core::fmt;
 
@@ -35,6 +36,8 @@ pub use source_description::{
     Chunk, Chunks, InvalidPrivateExtension, InvalidSdesItem, Items, PrivateExtension, SdesItem,
     SdesItemType, SdesItemTypeZero, SdesText, SdesTextTooLong, SourceDescriptionRef,
 };
+#[cfg(feature = "alloc")]
+pub use source_description::{SourceDescription, SourceDescriptionFull};
 
 /// Why a sequence of octets is not an RTCP packet, or an RTCP packet is not
 /// what it was read as.

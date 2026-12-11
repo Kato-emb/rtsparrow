@@ -27,19 +27,9 @@ fn assert_aligned<const N: usize>(position: usize) {
 }
 
 /// The least multiple of four octets that is not less than `position`: the
-/// next 32-bit boundary.
-///
-/// `position` is at most the length of a slice.
-fn next_32_bit_boundary(position: usize) -> usize {
-    #[expect(
-        clippy::expect_used,
-        reason = "the position is at most the length of a slice, of at most isize::MAX octets, \
-                  as the doc requires, so the next multiple of four fits a usize"
-    )]
-    let boundary = position
-        .checked_next_multiple_of(size_of::<u32>())
-        .expect("the next 32-bit boundary should fit a usize");
-    boundary
+/// next 32-bit boundary, or `None` if a `usize` does not hold it.
+pub(crate) fn next_32_bit_boundary(position: usize) -> Option<usize> {
+    position.checked_next_multiple_of(size_of::<u32>())
 }
 
 /// The octets of a packet, or of a part of it, read from the first.
@@ -122,7 +112,14 @@ impl<'a> Reader<'a> {
     /// The position of the next 32-bit boundary: the least multiple of four
     /// octets from the first octet that is not before the octets read.
     pub(crate) fn next_32_bit_boundary(&self) -> usize {
-        next_32_bit_boundary(self.position)
+        #[expect(
+            clippy::expect_used,
+            reason = "the position is at most the length of a slice, of at most isize::MAX \
+                      octets, so the next multiple of four fits a usize"
+        )]
+        let boundary = next_32_bit_boundary(self.position)
+            .expect("the next 32-bit boundary should fit a usize");
+        boundary
     }
 
     /// Skips the octets up to [`Reader::next_32_bit_boundary`] without
@@ -150,7 +147,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A buffer, written from its first octet, the first octet of the packet.
+/// A buffer for the octets of a packet, or of a part of it, written from the
+/// first.
 ///
 /// The buffer holds every octet written: the caller checks its length first,
 /// and a write past its end panics.
@@ -160,7 +158,9 @@ pub(crate) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    /// The writer of `buffer`, from its first octet.
+    /// The writer of `buffer`, from its first octet, which lies at a 32-bit
+    /// boundary of the packet if a 16-bit or 32-bit field is written, or a
+    /// 32-bit boundary is found, with the writer.
     pub(crate) fn new(buffer: &'a mut [u8]) -> Self {
         Self {
             buffer,
@@ -220,11 +220,13 @@ impl<'a> Writer<'a> {
     pub(crate) fn write_zeros_to_32_bit_boundary(&mut self) {
         #[expect(
             clippy::expect_used,
-            reason = "next_32_bit_boundary is not before the position"
+            reason = "the position is at most the length of a slice, of at most isize::MAX \
+                      octets, so the next multiple of four fits a usize, and it is not before \
+                      the position"
         )]
         let count = next_32_bit_boundary(self.position)
-            .checked_sub(self.position)
-            .expect("the next 32-bit boundary should not be before the position");
+            .and_then(|boundary| boundary.checked_sub(self.position))
+            .expect("the next 32-bit boundary should fit a usize and not be before the position");
         self.write_zeros(count);
     }
 

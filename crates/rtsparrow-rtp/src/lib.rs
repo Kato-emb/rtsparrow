@@ -2,7 +2,13 @@
 //!
 //! The feature `std` adds the conversions from the types of the standard
 //! library, such as the wallclock time from a `SystemTime`.
+//!
+//! The feature `alloc` adds the types that own octets on the heap: the source
+//! description that is built chunk by chunk.
 #![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 #[cfg(feature = "std")]
 extern crate std;
