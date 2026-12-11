@@ -321,9 +321,10 @@ impl fmt::Debug for Body<'_> {
 fn length_field(packet_length: usize) -> u16 {
     #[expect(
         clippy::expect_used,
-        reason = "the callers pass the length of a Packet, a SenderReport or a ReceiverReport, \
-                  each of which keeps its octets whole 32-bit words, its first word and at most \
-                  as many more as the 16-bit length field counts, as the doc requires"
+        reason = "the callers pass the length of a Packet, a SenderReport, a ReceiverReport or \
+                  a SourceDescriptionRef, each of which keeps its octets whole 32-bit words, its \
+                  first word and at most as many more as the 16-bit length field counts, as the \
+                  doc requires"
     )]
     let length = Some(packet_length)
         .filter(|&octets| is_whole_words(octets))

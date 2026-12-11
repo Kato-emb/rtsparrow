@@ -26,6 +26,22 @@ fn assert_aligned<const N: usize>(position: usize) {
         .expect("an integer field should lie at a multiple of its length from the first octet");
 }
 
+/// The least multiple of four octets that is not less than `position`: the
+/// next 32-bit boundary.
+///
+/// `position` is at most the length of a slice.
+fn next_32_bit_boundary(position: usize) -> usize {
+    #[expect(
+        clippy::expect_used,
+        reason = "the position is at most the length of a slice, of at most isize::MAX octets, \
+                  as the doc requires, so the next multiple of four fits a usize"
+    )]
+    let boundary = position
+        .checked_next_multiple_of(size_of::<u32>())
+        .expect("the next 32-bit boundary should fit a usize");
+    boundary
+}
+
 /// The octets of a packet, or of a part of it, read from the first.
 pub(crate) struct Reader<'a> {
     octets: &'a [u8],
@@ -106,16 +122,7 @@ impl<'a> Reader<'a> {
     /// The position of the next 32-bit boundary: the least multiple of four
     /// octets from the first octet that is not before the octets read.
     pub(crate) fn next_32_bit_boundary(&self) -> usize {
-        #[expect(
-            clippy::expect_used,
-            reason = "the position is at most the length of a slice, of at most isize::MAX \
-                      octets, so the next multiple of four fits a usize"
-        )]
-        let boundary = self
-            .position
-            .checked_next_multiple_of(size_of::<u32>())
-            .expect("the next 32-bit boundary should fit a usize");
-        boundary
+        next_32_bit_boundary(self.position)
     }
 
     /// Skips the octets up to [`Reader::next_32_bit_boundary`] without
@@ -205,6 +212,20 @@ impl<'a> Writer<'a> {
     /// Writes `count` padding octets, each zero.
     pub(crate) fn write_zeros(&mut self, count: usize) {
         self.next_octets(count).fill(0);
+    }
+
+    /// Writes padding octets, each zero, up to the next 32-bit boundary: the
+    /// least multiple of four octets from the first octet that is not before
+    /// the octets written.
+    pub(crate) fn write_zeros_to_32_bit_boundary(&mut self) {
+        #[expect(
+            clippy::expect_used,
+            reason = "next_32_bit_boundary is not before the position"
+        )]
+        let count = next_32_bit_boundary(self.position)
+            .checked_sub(self.position)
+            .expect("the next 32-bit boundary should not be before the position");
+        self.write_zeros(count);
     }
 
     /// Writes an octet.
@@ -337,6 +358,28 @@ mod tests {
         writer.write_slice(&[8, 9]);
         writer.write_zeros(2);
         assert_eq!(buffer, [1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 0, 0, 0xee, 0xee]);
+    }
+
+    #[test]
+    fn zeros_are_written_up_to_the_next_32_bit_boundary_and_none_at_one() {
+        let written = [0, 1, 2, 3, 4, 5].map(|count| {
+            let mut buffer = [0xee; 9];
+            let mut writer = Writer::new(&mut buffer);
+            writer.write_slice([1, 2, 3, 4, 5].get(..count).unwrap());
+            writer.write_zeros_to_32_bit_boundary();
+            buffer
+        });
+        assert_eq!(
+            written,
+            [
+                [0xee; 9],
+                [1, 0, 0, 0, 0xee, 0xee, 0xee, 0xee, 0xee],
+                [1, 2, 0, 0, 0xee, 0xee, 0xee, 0xee, 0xee],
+                [1, 2, 3, 0, 0xee, 0xee, 0xee, 0xee, 0xee],
+                [1, 2, 3, 4, 0xee, 0xee, 0xee, 0xee, 0xee],
+                [1, 2, 3, 4, 5, 0, 0, 0, 0xee],
+            ]
+        );
     }
 
     #[test]

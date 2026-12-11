@@ -7,7 +7,7 @@ use core::num::NonZeroU8;
 
 use super::sender_report::SSRC_OCTETS;
 use crate::SsrcIdentifier;
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
 
 mod private_extension;
 mod reference;
@@ -155,6 +155,19 @@ impl<'a> SdesText<'a> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The octet count that precedes the text in an item.
+    fn octet_count(&self) -> u8 {
+        #[expect(
+            clippy::expect_used,
+            reason = "a SdesText holds at most 255 octets: TryFrom checks it, read_item reads as \
+                      many as an 8-bit octet count gives, and the strings of a PrivateExtension \
+                      are parts of a text"
+        )]
+        let octet_count =
+            u8::try_from(self.0.len()).expect("the octets of a text should fit an octet count");
+        octet_count
+    }
 }
 
 impl<'a> TryFrom<&'a [u8]> for SdesText<'a> {
@@ -232,6 +245,16 @@ pub struct SdesItem<'a> {
     pub item_type: SdesItemType,
     /// The information.
     pub text: SdesText<'a>,
+}
+
+impl SdesItem<'_> {
+    /// Writes the item: its item type, the octet count of its text, and the
+    /// text.
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_u8(self.item_type.get());
+        writer.write_u8(self.text.octet_count());
+        writer.write_slice(self.text.as_bytes());
+    }
 }
 
 /// The next item of a list of items at `reader`, or `None` at the null item
@@ -346,6 +369,19 @@ impl<'a> Chunk<'a> {
             },
             reader.rest(),
         ))
+    }
+
+    /// Writes the chunk: its SSRC/CSRC identifier, its items, the null item
+    /// type, and null octets up to the next 32-bit boundary.
+    ///
+    /// `writer` is at a 32-bit boundary.
+    fn write(&self, writer: &mut Writer<'_>) {
+        writer.write_u32(self.ssrc.get());
+        for item in self.items() {
+            item.write(writer);
+        }
+        writer.write_u8(0);
+        writer.write_zeros_to_32_bit_boundary();
     }
 
     /// The SSRC or CSRC identifier of the source.
