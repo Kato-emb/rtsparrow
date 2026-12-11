@@ -255,16 +255,16 @@ impl<'a> SdesItem<'a> {
     /// item, or the text of any other item, is not UTF-8.
     pub fn new(item_type: SdesItemType, text: SdesText<'a>) -> Result<Self, InvalidSdesItem> {
         if item_type == SdesItemType::PRIV {
-            let PrivateExtension {
-                prefix_string,
-                value_string,
-            } = PrivateExtension::read(text).map_err(|TruncatedPrefix { needed, found }| {
-                InvalidSdesItem::TruncatedPrefix { needed, found }
-            })?;
-            prefix_string
+            let private_extension =
+                PrivateExtension::read(text).map_err(|TruncatedPrefix { needed, found }| {
+                    InvalidSdesItem::TruncatedPrefix { needed, found }
+                })?;
+            private_extension
+                .prefix_string()
                 .to_str()
                 .map_err(InvalidSdesItem::TextNotUtf8)?;
-            value_string
+            private_extension
+                .value_string()
                 .to_str()
                 .map_err(InvalidSdesItem::TextNotUtf8)?;
         } else {

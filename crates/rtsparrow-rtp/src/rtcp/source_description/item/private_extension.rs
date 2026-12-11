@@ -10,21 +10,15 @@ use crate::codec::Reader;
 ///
 /// private extensions, RFC 3550 §6.5.8
 ///
-/// A private extension is one that RFC 3550 allows when its prefix string and
-/// its value string are each UTF-8, and they and the prefix length octet
-/// before them take at most 255 octets. The strings of one read may be other
-/// than UTF-8. The prefix length is the length of the prefix string.
+/// Only its conversion from a [`SdesItem`] makes one. RFC 3550 §6.5 has its
+/// prefix string and its value string in UTF-8, but those of an item read may
+/// be other than UTF-8, and are kept as found. The prefix length is the length
+/// of the prefix string.
 #[doc(alias = "PRIV")]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the private extensions gain fields only with a new version of RTP"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PrivateExtension<'a> {
-    /// The name that tells this private extension from others.
-    pub prefix_string: SdesText<'a>,
-    /// The information.
-    pub value_string: SdesText<'a>,
+    prefix_string: SdesText<'a>,
+    value_string: SdesText<'a>,
 }
 
 impl<'a> PrivateExtension<'a> {
@@ -63,6 +57,17 @@ impl<'a> PrivateExtension<'a> {
             prefix_string: SdesText(prefix_string),
             value_string: SdesText(reader.rest()),
         })
+    }
+
+    /// The prefix string: the name that tells this private extension from
+    /// others.
+    pub fn prefix_string(&self) -> SdesText<'a> {
+        self.prefix_string
+    }
+
+    /// The value string: the information.
+    pub fn value_string(&self) -> SdesText<'a> {
+        self.value_string
     }
 }
 
@@ -287,7 +292,7 @@ mod tests {
                 item.text().as_bytes(),
                 PrivateExtension::try_from(item),
                 PrivateExtension::try_from(item).map(|extension| {
-                    [extension.prefix_string, extension.value_string]
+                    [extension.prefix_string(), extension.value_string()]
                         .map(|string| string.to_str().ok())
                 })
             ),

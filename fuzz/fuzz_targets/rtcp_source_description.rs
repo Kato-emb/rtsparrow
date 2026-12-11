@@ -148,8 +148,8 @@ fuzz_target!(|input: &[u8]| {
                             .map(|item| {
                                 let private = match rtcp::PrivateExtension::try_from(item) {
                                     Ok(extension) => Private::PrivateExtension {
-                                        prefix_string: extension.prefix_string.as_bytes(),
-                                        value_string: extension.value_string.as_bytes(),
+                                        prefix_string: extension.prefix_string().as_bytes(),
+                                        value_string: extension.value_string().as_bytes(),
                                     },
                                     Err(_) => Private::NotPrivateExtension,
                                 };
