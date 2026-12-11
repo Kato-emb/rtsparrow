@@ -217,8 +217,10 @@ impl core::error::Error for SdesTextTooLong {}
 ///
 /// SDES item, RFC 3550 §6.5
 ///
-/// Every combination of field values is an item. The octet count that
-/// precedes the text is the length of the text.
+/// Any item type goes with any text. The text of a [`SdesItemType::PRIV`] item
+/// read may then end before its prefix, and only its conversion to a
+/// [`PrivateExtension`] checks that. The octet count that precedes the text is
+/// the length of the text.
 #[doc(alias = "source description item")]
 #[expect(
     clippy::exhaustive_structs,

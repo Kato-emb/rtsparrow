@@ -114,6 +114,7 @@ mod tests {
     extern crate alloc;
     use alloc::string::ToString;
     use alloc::vec::Vec;
+    use core::mem;
 
     const AIORTC_0004: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0004.bin");
     const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
@@ -174,6 +175,42 @@ mod tests {
                 Err(InvalidPrivateExtension::ItemType(SdesItemType::LOC)),
                 Ok(private_extension(b"abc", b"xyz")),
             ]
+        );
+    }
+
+    /// The first PRIV item that Pion wrote in `0015` of `fixtures/pion`, with
+    /// its prefix length, the octet at index 10 of the file, changed from 0x80
+    /// to 0xff, more than the 133 octets after it in the text. RFC 3550 §6.5.8
+    /// has a PRIV item contain the prefix string that its prefix length gives.
+    #[test]
+    fn deviation_priv_item_whose_text_does_not_hold_its_prefix_is_read_and_kept_as_found() {
+        let mut octets = PION_0015.to_vec();
+        assert_eq!(
+            octets.get_mut(10).map(|octet| mem::replace(octet, 0xff)),
+            Some(0x80)
+        );
+        let (packet, _) = Packet::decode_prefix(&octets).unwrap();
+        let description = SourceDescriptionRef::try_from(packet).unwrap();
+        let item = description
+            .chunks()
+            .flat_map(|chunk| chunk.items())
+            .next()
+            .unwrap();
+        let text = [[0xff].as_slice(), &[b'p'; 128], b"value"].concat();
+        assert_eq!(
+            (
+                item.item_type,
+                item.text.as_bytes(),
+                PrivateExtension::try_from(item)
+            ),
+            (
+                SdesItemType::PRIV,
+                text.as_slice(),
+                Err(InvalidPrivateExtension::TruncatedPrefix {
+                    needed: 256,
+                    found: 134
+                })
+            )
         );
     }
 

@@ -40,10 +40,15 @@ impl<'a> TryFrom<Packet<'a>> for SourceDescriptionRef<'a> {
     /// The chunks borrow the body of `packet`. The padding of `packet` is not
     /// kept.
     ///
-    /// Two deviations from RFC 3550 §6.5 are accepted. The octets after the
+    /// Three deviations from RFC 3550 §6.5 are accepted. The octets after the
     /// null item type of a chunk, up to the next 32-bit boundary, may be other
     /// than zero, and their values are not kept. A text may be other than
-    /// UTF-8, and is kept as found.
+    /// UTF-8, and is kept as found. The text of a [`SdesItemType::PRIV`] item
+    /// may end before the prefix that §6.5.8 gives it, and is kept as found;
+    /// its conversion to a [`PrivateExtension`] fails.
+    ///
+    /// [`SdesItemType::PRIV`]: crate::rtcp::SdesItemType::PRIV
+    /// [`PrivateExtension`]: crate::rtcp::PrivateExtension
     ///
     /// # Errors
     ///
