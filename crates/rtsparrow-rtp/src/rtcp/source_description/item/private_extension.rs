@@ -116,8 +116,8 @@ mod tests {
     use alloc::vec::Vec;
     use core::mem;
 
-    const AIORTC_0004: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0004.bin");
-    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
+    const AIORTC_0004: &[u8] = include_bytes!("../../../../../../fixtures/aiortc/rtcp/0004.bin");
+    const PION_0015: &[u8] = include_bytes!("../../../../../../fixtures/pion/rtcp/0015.bin");
 
     /// The private extension of `prefix_string` and `value_string`.
     fn private_extension<'a>(
