@@ -302,23 +302,34 @@ mod tests {
         );
     }
 
-    /// One PRIV item, of an octet count of zero.
+    /// One PRIV item, of an octet count of zero. RFC 3550 §6.5.8 has a PRIV
+    /// item contain a prefix length.
     #[test]
-    fn a_priv_item_read_with_no_text_carries_none() {
+    fn deviation_priv_item_with_no_text_is_read_and_kept_as_found() {
         let (packet, _) =
             Packet::decode_prefix(&[0x81, 202, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0]).unwrap();
         let description = SourceDescriptionRef::try_from(packet).unwrap();
         let read: Vec<_> = description
             .chunks()
             .flat_map(|chunk| chunk.items())
-            .map(PrivateExtension::try_from)
+            .map(|item| {
+                (
+                    item.item_type(),
+                    item.text().as_bytes(),
+                    PrivateExtension::try_from(item),
+                )
+            })
             .collect();
         assert_eq!(
             read,
-            [Err(InvalidPrivateExtension::TruncatedPrefix {
-                needed: 1,
-                found: 0
-            })]
+            [(
+                SdesItemType::PRIV,
+                [].as_slice(),
+                Err(InvalidPrivateExtension::TruncatedPrefix {
+                    needed: 1,
+                    found: 0
+                })
+            )]
         );
     }
 
