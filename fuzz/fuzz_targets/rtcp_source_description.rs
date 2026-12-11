@@ -12,6 +12,12 @@
 //! octets as its prefix string and the rest of the text as its value string
 //! (RFC 3550 §6.5.8).
 //!
+//! Checks that an item type and a text read make an item when it is built
+//! exactly when, for an item type other than 8, the text is UTF-8 (RFC 3550
+//! §6.5), and for item type 8, the text holds its prefix (RFC 3550 §6.5.8) and
+//! its prefix string and value string are each UTF-8 (RFC 3550 §6.5); and that
+//! the item built is the one read.
+//!
 //! Checks with `check_packet_written` that a source description read is written
 //! as one RTCP packet with no padding, whose body is the chunks of the body
 //! read, each with every octet after its null item type up to the next 32-bit
@@ -37,8 +43,15 @@ enum Private<'a> {
     NotPrivateExtension,
 }
 
-/// An item: its item type, its text, and what it is as a private extension.
-type Item<'a> = (u8, &'a [u8], Private<'a>);
+/// An item.
+#[derive(Debug, PartialEq, Eq)]
+struct Item<'a> {
+    item_type: u8,
+    text: &'a [u8],
+    private: Private<'a>,
+    /// Whether the item type and the text make an item when it is built.
+    is_built: bool,
+}
 
 /// What an RTCP packet is when read as a source description.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,7 +98,20 @@ fn chunks(body: &[u8], count: u8) -> Option<(Vec<Chunk<'_>>, Vec<u8>)> {
                 }
                 _ => Private::NotPrivateExtension,
             };
-            items.push((item_type, text, private));
+            let is_utf_8 = |octets| std::str::from_utf8(octets).is_ok();
+            let is_built = match private {
+                Private::PrivateExtension {
+                    prefix_string,
+                    value_string,
+                } => is_utf_8(prefix_string) && is_utf_8(value_string),
+                Private::NotPrivateExtension => item_type != 8 && is_utf_8(text),
+            };
+            items.push(Item {
+                item_type,
+                text,
+                private,
+                is_built,
+            });
         }
         let read = body
             .len()
@@ -127,7 +153,16 @@ fuzz_target!(|input: &[u8]| {
                                     },
                                     Err(_) => Private::NotPrivateExtension,
                                 };
-                                (item.item_type.get(), item.text.as_bytes(), private)
+                                let built = rtcp::SdesItem::new(item.item_type(), item.text());
+                                if let Ok(built) = built {
+                                    assert_eq!(built, item);
+                                }
+                                Item {
+                                    item_type: item.item_type().get(),
+                                    text: item.text().as_bytes(),
+                                    private,
+                                    is_built: built.is_ok(),
+                                }
                             })
                             .collect();
                         (chunk.ssrc().get(), items)

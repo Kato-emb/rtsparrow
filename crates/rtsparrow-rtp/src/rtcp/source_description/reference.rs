@@ -103,13 +103,16 @@ impl<'a> TryFrom<Packet<'a>> for SourceDescriptionRef<'a> {
     ///
     /// Three deviations from RFC 3550 §6.5 are accepted. The octets after the
     /// null item type of a chunk, up to the next 32-bit boundary, may be other
-    /// than zero, and their values are not kept. A text may be other than
-    /// UTF-8, and is kept as found. The text of a [`SdesItemType::PRIV`] item
-    /// may end before the prefix that §6.5.8 gives it, and is kept as found;
-    /// its conversion to a [`PrivateExtension`] fails.
+    /// than zero, and their values are not kept. The prefix string or the value
+    /// string of a [`SdesItemType::PRIV`] item, or the text of any other item,
+    /// may be other than UTF-8, and is kept as found. The text of a
+    /// [`SdesItemType::PRIV`] item may end before the prefix that §6.5.8 gives
+    /// it, and is kept as found; its conversion to a [`PrivateExtension`] fails.
+    /// [`SdesItem::new`] makes no item with either of the last two.
     ///
     /// [`SdesItemType::PRIV`]: crate::rtcp::SdesItemType::PRIV
     /// [`PrivateExtension`]: crate::rtcp::PrivateExtension
+    /// [`SdesItem::new`]: crate::rtcp::SdesItem::new
     ///
     /// # Errors
     ///
@@ -231,7 +234,7 @@ mod tests {
             .map(|chunk| {
                 let items = chunk
                     .items()
-                    .map(|item| (item.item_type.get(), item.text.as_bytes()))
+                    .map(|item| (item.item_type().get(), item.text().as_bytes()))
                     .collect();
                 (chunk.ssrc().get(), items)
             })
@@ -518,9 +521,9 @@ mod tests {
             .flat_map(|chunk| chunk.items())
             .map(|item| {
                 (
-                    item.item_type,
-                    item.text.as_bytes(),
-                    item.text.to_str().ok(),
+                    item.item_type(),
+                    item.text().as_bytes(),
+                    item.text().to_str().ok(),
                 )
             })
             .collect();
@@ -539,8 +542,8 @@ mod tests {
             .iter()
             .flatten()
             .flat_map(|chunk| chunk.items())
-            .find(|item| item.item_type == SdesItemType::NAME);
-        assert_eq!(name.unwrap().text.to_str(), Ok("Tōkyō 東京"));
+            .find(|item| item.item_type() == SdesItemType::NAME);
+        assert_eq!(name.unwrap().text().to_str(), Ok("Tōkyō 東京"));
     }
 
     #[test]

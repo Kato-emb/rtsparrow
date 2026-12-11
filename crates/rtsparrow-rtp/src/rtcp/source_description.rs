@@ -13,8 +13,8 @@ mod reference;
 
 use item::read_item;
 pub use item::{
-    InvalidPrivateExtension, PrivateExtension, SdesItem, SdesItemType, SdesItemTypeZero, SdesText,
-    SdesTextTooLong,
+    InvalidPrivateExtension, InvalidSdesItem, PrivateExtension, SdesItem, SdesItemType,
+    SdesItemTypeZero, SdesText, SdesTextTooLong,
 };
 pub use reference::SourceDescriptionRef;
 

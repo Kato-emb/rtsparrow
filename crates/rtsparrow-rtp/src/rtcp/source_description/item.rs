@@ -9,6 +9,7 @@ use crate::codec::{Reader, Writer};
 
 mod private_extension;
 
+use private_extension::TruncatedPrefix;
 pub use private_extension::{InvalidPrivateExtension, PrivateExtension};
 
 /// What a source description item describes: its type field.
@@ -120,7 +121,8 @@ impl core::error::Error for SdesItemTypeZero {}
 ///
 /// RFC 3550 has a text in UTF-8, but the octets may be others: those of a text
 /// read that deviates from it are kept as found, and the text of a
-/// [`SdesItemType::PRIV`] item starts with its prefix length.
+/// [`SdesItemType::PRIV`] item starts with its prefix length. [`SdesItem::new`]
+/// checks the text of an item.
 /// [`SdesText::as_bytes`] gives the octets as they are, and
 /// [`SdesText::to_str`] reads them as UTF-8. Two values are equal when their
 /// octets are.
@@ -226,21 +228,60 @@ impl core::error::Error for SdesTextTooLong {}
 ///
 /// SDES item, RFC 3550 §6.5
 ///
-/// Any item type goes with any text. The text of a [`SdesItemType::PRIV`] item
-/// read may then end before its prefix, and only its conversion to a
-/// [`PrivateExtension`] checks that. The octet count that precedes the text is
-/// the length of the text.
+/// [`SdesItem::new`] makes one whose text is as RFC 3550 has it. An item read
+/// may deviate from that, and is kept as found. The octet count that precedes
+/// the text is the length of the text.
 #[doc(alias = "source description item")]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the SDES item gains fields only with a new version of RTP"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SdesItem<'a> {
+    item_type: SdesItemType,
+    text: SdesText<'a>,
+}
+
+impl<'a> SdesItem<'a> {
+    /// The item of `item_type` with `text`, or an error if an item of that
+    /// type cannot have the text.
+    ///
+    /// The text of a [`SdesItemType::PRIV`] item holds a prefix length, the
+    /// prefix string of that length, and a value string, and the two strings
+    /// are each UTF-8. The text of any other item is UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidSdesItem::TruncatedPrefix`] if the item type is
+    /// [`SdesItemType::PRIV`] and the text ends before its prefix length or
+    /// the prefix string that it gives; then [`InvalidSdesItem::TextNotUtf8`]
+    /// if the prefix string or the value string of a [`SdesItemType::PRIV`]
+    /// item, or the text of any other item, is not UTF-8.
+    pub fn new(item_type: SdesItemType, text: SdesText<'a>) -> Result<Self, InvalidSdesItem> {
+        if item_type == SdesItemType::PRIV {
+            let PrivateExtension {
+                prefix_string,
+                value_string,
+            } = PrivateExtension::read(text).map_err(|TruncatedPrefix { needed, found }| {
+                InvalidSdesItem::TruncatedPrefix { needed, found }
+            })?;
+            prefix_string
+                .to_str()
+                .map_err(InvalidSdesItem::TextNotUtf8)?;
+            value_string
+                .to_str()
+                .map_err(InvalidSdesItem::TextNotUtf8)?;
+        } else {
+            text.to_str().map_err(InvalidSdesItem::TextNotUtf8)?;
+        }
+        Ok(Self { item_type, text })
+    }
+
     /// What the item describes.
-    pub item_type: SdesItemType,
+    pub fn item_type(&self) -> SdesItemType {
+        self.item_type
+    }
+
     /// The information.
-    pub text: SdesText<'a>,
+    pub fn text(&self) -> SdesText<'a> {
+        self.text
+    }
 }
 
 impl SdesItem<'_> {
@@ -253,8 +294,54 @@ impl SdesItem<'_> {
     }
 }
 
+/// Why an item of an item type cannot have a text.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSdesItem {
+    /// The text of an item other than a [`SdesItemType::PRIV`] item is not
+    /// UTF-8, or the prefix string or the value string of a
+    /// [`SdesItemType::PRIV`] item is not. The error is then that of the prefix
+    /// string or, when that is UTF-8, of the value string, and counts octets
+    /// from the first of that string.
+    TextNotUtf8(core::str::Utf8Error),
+    /// The text of a [`SdesItemType::PRIV`] item ends before the prefix length
+    /// octet or the prefix string that it gives.
+    TruncatedPrefix {
+        /// The number of octets of the prefix length octet and the prefix
+        /// string, or of the prefix length octet when the text is empty.
+        needed: usize,
+        /// The number of octets of the text.
+        found: usize,
+    },
+}
+
+impl fmt::Display for InvalidSdesItem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TextNotUtf8(_) => formatter.write_str("text of an SDES item not in UTF-8"),
+            Self::TruncatedPrefix { needed, found } => TruncatedPrefix {
+                needed: *needed,
+                found: *found,
+            }
+            .fmt(formatter),
+        }
+    }
+}
+
+impl core::error::Error for InvalidSdesItem {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::TextNotUtf8(error) => Some(error),
+            Self::TruncatedPrefix { .. } => None,
+        }
+    }
+}
+
 /// The next item of a list of items at `reader`, or `None` at the null item
 /// type that ends the list.
+///
+/// The text is not checked as [`SdesItem::new`] does: an item that deviates
+/// from RFC 3550 is kept as found.
 ///
 /// # Errors
 ///
@@ -296,9 +383,124 @@ pub(super) fn read_item<'a>(reader: &mut Reader<'a>) -> Result<Option<SdesItem<'
 mod tests {
     use super::*;
 
+    use crate::rtcp::{Packet, SourceDescriptionRef};
+
     extern crate alloc;
     use alloc::format;
     use alloc::string::ToString;
+    use alloc::vec::Vec;
+    use core::error::Error as _;
+
+    const PION_0011: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0011.bin");
+    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
+
+    /// What [`SdesItem::new`] makes of the item type `item_type` and `text`.
+    fn new_item(item_type: u8, text: &[u8]) -> Result<SdesItem<'_>, InvalidSdesItem> {
+        SdesItem::new(
+            SdesItemType::try_from(item_type).unwrap(),
+            SdesText::try_from(text).unwrap(),
+        )
+    }
+
+    /// The items of every chunk of the source description that `input` is.
+    fn items_read(input: &[u8]) -> Vec<SdesItem<'_>> {
+        let (packet, _) = Packet::decode_prefix(input).unwrap();
+        let description = SourceDescriptionRef::try_from(packet).unwrap();
+        description
+            .chunks()
+            .flat_map(|chunk| chunk.items())
+            .collect()
+    }
+
+    /// The item types and texts are what Pion read of `0011` and `0015` in the
+    /// README of `fixtures/pion`.
+    #[test]
+    fn an_item_made_of_an_item_type_and_a_text_is_the_item_read_of_them() {
+        let mut long_prefix = Vec::from([0x80]);
+        long_prefix.extend([b'p'; 128]);
+        long_prefix.extend(b"value");
+        assert_eq!(
+            (
+                [
+                    new_item(1, b""),
+                    new_item(1, b"a"),
+                    new_item(1, b"ab"),
+                    new_item(1, b"abc"),
+                    new_item(2, "Tōkyō 東京".as_bytes()),
+                    new_item(4, b"+81 3 0000 0000"),
+                    new_item(5, b"Tokyo"),
+                    new_item(8, b"\x03abcxyz"),
+                    new_item(9, b"unregistered"),
+                    new_item(6, &[b'x'; 255]),
+                ]
+                .map(Result::unwrap)
+                .to_vec(),
+                [
+                    new_item(8, &long_prefix),
+                    new_item(8, b"\x00"),
+                    new_item(8, "\x03abcvalue ü".as_bytes()),
+                ]
+                .map(Result::unwrap)
+                .to_vec(),
+            ),
+            (items_read(PION_0011), items_read(PION_0015))
+        );
+    }
+
+    #[test]
+    fn an_item_is_not_made_of_a_text_that_is_not_utf_8() {
+        let not_utf_8 =
+            |octets| InvalidSdesItem::TextNotUtf8(core::str::from_utf8(octets).unwrap_err());
+        assert_eq!(
+            (
+                new_item(1, b"a\xff"),
+                new_item(9, b"\xff"),
+                new_item(8, b"\x02p\xffvalue"),
+                new_item(8, b"\x01pval\xff"),
+            ),
+            (
+                Err(not_utf_8(b"a\xff")),
+                Err(not_utf_8(b"\xff")),
+                Err(not_utf_8(b"p\xff")),
+                Err(not_utf_8(b"val\xff")),
+            )
+        );
+    }
+
+    #[test]
+    fn a_priv_item_is_not_made_of_a_text_that_ends_before_its_prefix_string() {
+        let truncated = |needed, found| Err(InvalidSdesItem::TruncatedPrefix { needed, found });
+        assert_eq!(
+            (
+                new_item(8, b""),
+                new_item(8, b"\x05ab"),
+                new_item(8, b"\x05\xff"),
+            ),
+            (truncated(1, 0), truncated(6, 3), truncated(6, 2))
+        );
+    }
+
+    #[test]
+    fn each_reason_an_item_is_not_made_names_what_is_wrong_and_the_utf_8_error_is_a_source() {
+        let text = SdesText::try_from([0xff].as_slice()).unwrap();
+        let reasons = [
+            new_item(1, b"\xff").unwrap_err(),
+            new_item(8, b"\x05ab").unwrap_err(),
+        ];
+        assert_eq!(
+            reasons.map(|reason| (reason.to_string(), reason.source().map(ToString::to_string))),
+            [
+                (
+                    "text of an SDES item not in UTF-8".to_string(),
+                    Some(text.to_str().unwrap_err().to_string())
+                ),
+                (
+                    "truncated private extension prefix: 6 octets needed, 3 found".to_string(),
+                    None
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn zero_is_no_item_type_and_every_other_value_is() {
