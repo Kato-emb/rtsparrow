@@ -122,7 +122,7 @@ impl core::error::Error for SdesItemTypeZero {}
 /// RFC 3550 has a text in UTF-8, but the octets may be others: those of a text
 /// read that deviates from it are kept as found, and the text of a
 /// [`SdesItemType::PRIV`] item starts with its prefix length. [`SdesItem::new`]
-/// checks the text of an item.
+/// checks the text of an item for UTF-8.
 /// [`SdesText::as_bytes`] gives the octets as they are, and
 /// [`SdesText::to_str`] reads them as UTF-8. Two values are equal when their
 /// octets are.
@@ -228,9 +228,10 @@ impl core::error::Error for SdesTextTooLong {}
 ///
 /// SDES item, RFC 3550 §6.5
 ///
-/// [`SdesItem::new`] makes one whose text is as RFC 3550 has it. An item read
-/// may deviate from that, and is kept as found. The octet count that precedes
-/// the text is the length of the text.
+/// [`SdesItem::new`] checks the text for UTF-8 and checks that a
+/// [`SdesItemType::PRIV`] item contains its declared prefix. For PRIV it
+/// checks the prefix string and value string separately for UTF-8. Reading
+/// keeps deviations as found. The octet count gives the length of the text.
 #[doc(alias = "source description item")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SdesItem<'a> {
@@ -239,12 +240,14 @@ pub struct SdesItem<'a> {
 }
 
 impl<'a> SdesItem<'a> {
-    /// The item of `item_type` with `text`, or an error if an item of that
-    /// type cannot have the text.
+    /// The item of `item_type` with `text`, or an error if the text is not
+    /// UTF-8 or does not contain the prefix of a [`SdesItemType::PRIV`] item.
     ///
     /// The text of a [`SdesItemType::PRIV`] item holds a prefix length, the
     /// prefix string of that length, and a value string, and the two strings
-    /// are each UTF-8. The text of any other item is UTF-8.
+    /// are each UTF-8. The text of any other item is UTF-8. Nothing else is
+    /// checked, such as the format that RFC 3550 §6.5.3 gives the address of a
+    /// [`SdesItemType::EMAIL`] item.
     ///
     /// # Errors
     ///
@@ -294,7 +297,7 @@ impl SdesItem<'_> {
     }
 }
 
-/// Why an item of an item type cannot have a text.
+/// Why [`SdesItem::new`] makes no item of an item type and a text.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidSdesItem {
@@ -390,7 +393,9 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec::Vec;
     use core::error::Error as _;
+    use core::mem;
 
+    const AIORTC_0001: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0001.bin");
     const PION_0011: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0011.bin");
     const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
 
@@ -402,7 +407,8 @@ mod tests {
         )
     }
 
-    /// The items of every chunk of the source description that `input` is.
+    /// The items of every chunk of the source description at the start of
+    /// `input`.
     fn items_read(input: &[u8]) -> Vec<SdesItem<'_>> {
         let (packet, _) = Packet::decode_prefix(input).unwrap();
         let description = SourceDescriptionRef::try_from(packet).unwrap();
@@ -410,6 +416,39 @@ mod tests {
             .chunks()
             .flat_map(|chunk| chunk.items())
             .collect()
+    }
+
+    /// The CNAME that aiortc wrote in `0001` of `fixtures/aiortc`, "receiver",
+    /// with its first octet, the octet at index 42 of the file, changed from
+    /// 0x72 to 0xff, which no UTF-8 text has. RFC 3550 §6.5 has a text in
+    /// UTF-8.
+    #[test]
+    fn deviation_text_that_is_not_utf_8_is_read_and_kept_as_found() {
+        let mut octets = AIORTC_0001.to_vec();
+        assert_eq!(
+            octets.get_mut(42).map(|octet| mem::replace(octet, 0xff)),
+            Some(b'r')
+        );
+        let (_, rest) = Packet::decode_prefix(&octets).unwrap();
+        let read: Vec<_> = items_read(rest)
+            .into_iter()
+            .map(|item| (item, item.text().to_str().ok()))
+            .collect();
+        let item = SdesItem {
+            item_type: SdesItemType::CNAME,
+            text: SdesText(b"\xffeceiver"),
+        };
+        assert_eq!(read, [(item, None)]);
+    }
+
+    /// The user name that Pion read of `0011` in the README of
+    /// `fixtures/pion`.
+    #[test]
+    fn a_text_beyond_ascii_reads_as_a_string() {
+        let name = items_read(PION_0011)
+            .into_iter()
+            .find(|item| item.item_type() == SdesItemType::NAME);
+        assert_eq!(name.unwrap().text().to_str(), Ok("Tōkyō 東京"));
     }
 
     /// The item types and texts are what Pion read of `0011` and `0015` in the

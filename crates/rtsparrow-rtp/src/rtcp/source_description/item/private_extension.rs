@@ -177,6 +177,14 @@ mod tests {
         }
     }
 
+    /// The PRIV item of `text`, which may be one that [`SdesItem::new`] refuses.
+    fn priv_item(text: &[u8]) -> SdesItem<'_> {
+        SdesItem {
+            item_type: SdesItemType::PRIV,
+            text: SdesText::try_from(text).unwrap(),
+        }
+    }
+
     /// The texts are what Pion read of `0015` in the README of
     /// `fixtures/pion`: "\x80" and 128 "p" then "value", "\x00", and
     /// "\x03abcvalue ü". The prefix strings and value strings are those texts
@@ -245,14 +253,9 @@ mod tests {
             .unwrap();
         let text = [[0xff].as_slice(), &[b'p'; 128], b"value"].concat();
         assert_eq!(
+            (item, PrivateExtension::try_from(item)),
             (
-                item.item_type(),
-                item.text().as_bytes(),
-                PrivateExtension::try_from(item)
-            ),
-            (
-                SdesItemType::PRIV,
-                text.as_slice(),
+                priv_item(&text),
                 Err(InvalidPrivateExtension::TruncatedPrefix {
                     needed: 256,
                     found: 134
@@ -286,10 +289,10 @@ mod tests {
             .unwrap();
         let prefix_string = [[0xff].as_slice(), &[b'p'; 127]].concat();
         let value_string = b"\xffalue";
+        let text = [[0x80].as_slice(), &prefix_string, value_string].concat();
         assert_eq!(
             (
-                item.item_type(),
-                item.text().as_bytes(),
+                item,
                 PrivateExtension::try_from(item),
                 PrivateExtension::try_from(item).map(|extension| {
                     [extension.prefix_string(), extension.value_string()]
@@ -297,10 +300,7 @@ mod tests {
                 })
             ),
             (
-                SdesItemType::PRIV,
-                [[0x80].as_slice(), &prefix_string, value_string]
-                    .concat()
-                    .as_slice(),
+                priv_item(&text),
                 Ok(private_extension(&prefix_string, value_string)),
                 Ok([None, None])
             )
@@ -317,19 +317,12 @@ mod tests {
         let read: Vec<_> = description
             .chunks()
             .flat_map(|chunk| chunk.items())
-            .map(|item| {
-                (
-                    item.item_type(),
-                    item.text().as_bytes(),
-                    PrivateExtension::try_from(item),
-                )
-            })
+            .map(|item| (item, PrivateExtension::try_from(item)))
             .collect();
         assert_eq!(
             read,
             [(
-                SdesItemType::PRIV,
-                [].as_slice(),
+                priv_item(b""),
                 Err(InvalidPrivateExtension::TruncatedPrefix {
                     needed: 1,
                     found: 0
