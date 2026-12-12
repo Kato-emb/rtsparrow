@@ -154,6 +154,15 @@ impl<'a> SdesText<'a> {
         self.0.is_empty()
     }
 
+    /// The text of the first `mid` octets and the text of the rest, or `None`
+    /// if there are fewer than `mid` octets.
+    ///
+    /// Each part is a part of this text, so it is at most as long.
+    fn split_at_checked(self, mid: usize) -> Option<(Self, Self)> {
+        let (first, rest) = self.0.split_at_checked(mid)?;
+        Some((Self(first), Self(rest)))
+    }
+
     /// The octet count that precedes the text in an item.
     fn octet_count(&self) -> u8 {
         #[expect(

@@ -66,15 +66,21 @@ impl SourceDescription {
         ssrc: SsrcIdentifier,
         items: &[SdesItem<'_>],
     ) -> Result<(), SourceDescriptionFull> {
-        // The source count is five bits, so a chunk is taken only when the
-        // number of the chunks with it fits a Count.
-        if self
+        #[expect(
+            clippy::expect_used,
+            clippy::missing_panics_doc,
+            reason = "the body holds at most as many chunks as a Count gives, as new, from_body \
+                      and push keep it, and push adds one at a time"
+        )]
+        let source_count = self
             .chunks()
             .count()
             .checked_add(1)
             .and_then(|count| u8::try_from(count).ok())
-            .is_none_or(|count| Count::try_from(count).is_err())
-        {
+            .expect("the chunks with one more should fit an octet");
+        // The source count is five bits, so a chunk is taken only when the
+        // number of the chunks with it fits a Count.
+        if Count::try_from(source_count).is_err() {
             return Err(SourceDescriptionFull::SourceCount);
         }
         let start = self.body.len();
