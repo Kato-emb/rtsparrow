@@ -7,7 +7,7 @@ use core::hash::{Hash, Hasher};
 
 #[cfg(feature = "alloc")]
 use super::SourceDescription;
-use super::{Chunk, Chunks};
+use super::chunk::{Chunk, Chunks};
 use crate::BufferTooSmall;
 use crate::codec::Writer;
 use crate::rtcp::packet::{FIRST_WORD_OCTETS, write_first_word};

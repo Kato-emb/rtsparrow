@@ -3,7 +3,8 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::{Chunk, Chunks, SdesItem, SourceDescriptionRef, chunk_encoded_len, write_chunk};
+use super::chunk::{Chunk, Chunks, chunk_encoded_len, write_chunk};
+use super::{SdesItem, SourceDescriptionRef};
 use crate::SsrcIdentifier;
 use crate::codec::Writer;
 use crate::rtcp::Count;
