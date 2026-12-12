@@ -155,6 +155,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf
       - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf --features rtsparrow-rtp-header-ext/alloc
+      - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf --features rtsparrow-rtp/alloc
 
   # Doctests run here, once: they are not instrumented in the coverage job
   # (that needs a nightly toolchain), and the code behaves the same on every host.

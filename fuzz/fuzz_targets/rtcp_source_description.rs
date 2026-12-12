@@ -18,10 +18,11 @@
 //! its prefix string and value string are each UTF-8 (RFC 3550 §6.5); and that
 //! the item built is the one read.
 //!
-//! Checks with `check_packet_written` that a source description read is written
-//! as one RTCP packet with no padding, whose body is the chunks of the body
-//! read, each with every octet after its null item type up to the next 32-bit
-//! boundary zero (RFC 3550 §6.5).
+//! Checks with `check_packet_written` that a source description read, the same
+//! made into one that owns its octets, and one built from the chunks and items
+//! read, are each written as one RTCP packet with no padding, whose body is the
+//! chunks of the body read, each with every octet after its null item type up
+//! to the next 32-bit boundary zero (RFC 3550 §6.5).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -174,14 +175,28 @@ fuzz_target!(|input: &[u8]| {
         assert_eq!(read, expected);
 
         if let (Ok(description), Some(body)) = (description, body) {
-            check_packet_written(
-                rest,
-                after_packet,
-                packet,
-                &body,
-                description.encoded_len(),
-                |buffer| description.encode(buffer),
-            );
+            let mut built = rtcp::SourceDescription::new();
+            for chunk in &description {
+                let items: Vec<_> = chunk.items().collect();
+                built
+                    .push(chunk.ssrc(), &items)
+                    .expect("the chunks of a source description read should fit one");
+            }
+            let owned = description.into_owned();
+            for description in [
+                description,
+                owned.as_source_description_ref(),
+                built.as_source_description_ref(),
+            ] {
+                check_packet_written(
+                    rest,
+                    after_packet,
+                    packet,
+                    &body,
+                    description.encoded_len(),
+                    |buffer| description.encode(buffer),
+                );
+            }
         }
         rest = after_packet;
     }

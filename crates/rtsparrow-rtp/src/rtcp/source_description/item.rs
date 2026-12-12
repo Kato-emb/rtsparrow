@@ -154,6 +154,15 @@ impl<'a> SdesText<'a> {
         self.0.is_empty()
     }
 
+    /// The text of the first `mid` octets and the text of the rest, or `None`
+    /// if there are fewer than `mid` octets.
+    ///
+    /// Each part is a part of this text, so it is at most as long.
+    fn split_at_checked(self, mid: usize) -> Option<(Self, Self)> {
+        let (first, rest) = self.0.split_at_checked(mid)?;
+        Some((Self(first), Self(rest)))
+    }
+
     /// The octet count that precedes the text in an item.
     fn octet_count(&self) -> u8 {
         #[expect(
@@ -288,6 +297,21 @@ impl<'a> SdesItem<'a> {
 }
 
 impl SdesItem<'_> {
+    /// The number of octets that [`SdesItem::write`] writes.
+    #[cfg(feature = "alloc")]
+    pub(super) fn encoded_len(&self) -> usize {
+        /// The item type and the octet count.
+        const HEADER_OCTETS: usize = 2;
+        #[expect(
+            clippy::expect_used,
+            reason = "a SdesText holds at most 255 octets, as many as octet_count counts"
+        )]
+        let encoded_len = HEADER_OCTETS
+            .checked_add(self.text.len())
+            .expect("the octets of an item should fit a usize");
+        encoded_len
+    }
+
     /// Writes the item: its item type, the octet count of its text, and the
     /// text.
     pub(super) fn write(&self, writer: &mut Writer<'_>) {

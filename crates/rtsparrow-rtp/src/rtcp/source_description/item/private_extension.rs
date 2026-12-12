@@ -3,7 +3,6 @@
 use core::fmt;
 
 use super::{SdesItem, SdesItemType, SdesText};
-use crate::codec::Reader;
 
 /// An experimental or application-specific description of a source: a prefix
 /// that names it, and its value.
@@ -32,15 +31,19 @@ impl<'a> PrivateExtension<'a> {
     /// [`TruncatedPrefix`] if the text ends before the prefix length octet or
     /// the prefix string it gives.
     pub(super) fn read(text: SdesText<'a>) -> Result<Self, TruncatedPrefix> {
-        let mut reader = Reader::new(text.as_bytes());
-        let Some(prefix_length) = reader.read_u8() else {
+        let Some((length_octet, after_length)) = text.split_at_checked(1) else {
             return Err(TruncatedPrefix {
                 needed: 1,
                 found: 0,
             });
         };
-        let prefix_length = usize::from(prefix_length);
-        let Some(prefix_string) = reader.read_slice(prefix_length) else {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "split_at_checked(1) gives a first part of one octet"
+        )]
+        let prefix_length = usize::from(length_octet.as_bytes()[0]);
+        let Some((prefix_string, value_string)) = after_length.split_at_checked(prefix_length)
+        else {
             #[expect(
                 clippy::expect_used,
                 reason = "a prefix length is 8 bits, so it and its octet are at most 256 octets"
@@ -54,8 +57,8 @@ impl<'a> PrivateExtension<'a> {
             });
         };
         Ok(Self {
-            prefix_string: SdesText(prefix_string),
-            value_string: SdesText(reader.rest()),
+            prefix_string,
+            value_string,
         })
     }
 

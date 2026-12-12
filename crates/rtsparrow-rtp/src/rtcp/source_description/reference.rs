@@ -1,16 +1,20 @@
-//! The source description, borrowed from the octets read.
+//! The source description, borrowed from the octets that hold it.
 
+#[cfg(feature = "alloc")]
+use alloc::vec;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use super::{Chunk, Chunks};
+#[cfg(feature = "alloc")]
+use super::SourceDescription;
+use super::chunk::{Chunk, Chunks};
 use crate::BufferTooSmall;
 use crate::codec::Writer;
 use crate::rtcp::packet::{FIRST_WORD_OCTETS, write_first_word};
 use crate::rtcp::{Count, Error, Packet, PacketType};
 
 /// The descriptions of sources, as items in one chunk for each source,
-/// borrowed from the octets read.
+/// borrowed from the octets that hold them.
 ///
 /// source description, RFC 3550 §6.5
 ///
@@ -24,11 +28,22 @@ pub struct SourceDescriptionRef<'a> {
     /// The body of the RTCP packet: chunks that `Chunk::read` reads one
     /// after another to its end. They are at most as many as a `Count` gives,
     /// and at most as many 32-bit words as the length field counts after the
-    /// first word: `TryFrom` takes both from a `Packet`.
+    /// first word: `TryFrom` takes both from a `Packet`, and `from_body` from a
+    /// `SourceDescription`.
     body: &'a [u8],
 }
 
 impl<'a> SourceDescriptionRef<'a> {
+    /// The source description whose body is `body`.
+    ///
+    /// `body` is chunks that [`Chunk::read`] reads one after another to its
+    /// end. They are at most as many as a [`Count`] gives, and at most as many
+    /// 32-bit words as the length field counts after the first word.
+    #[cfg(feature = "alloc")]
+    pub(super) fn from_body(body: &'a [u8]) -> Self {
+        Self { body }
+    }
+
     /// The chunks, in order.
     pub fn chunks(&self) -> Chunks<'a> {
         Chunks::new(self.body)
@@ -71,7 +86,8 @@ impl<'a> SourceDescriptionRef<'a> {
         #[expect(
             clippy::expect_used,
             clippy::missing_panics_doc,
-            reason = "TryFrom reads as many chunks as the five bits of a Count give"
+            reason = "TryFrom reads as many chunks as the five bits of a Count give, and \
+                      from_body requires at most as many"
         )]
         let source_count = u8::try_from(self.chunks().count())
             .ok()
@@ -89,6 +105,20 @@ impl<'a> SourceDescriptionRef<'a> {
             chunk.write(&mut writer);
         }
         Ok(())
+    }
+
+    /// The same source description, in octets that it owns.
+    ///
+    /// The two are equal: [`SourceDescription::as_source_description_ref`]
+    /// gives back the value.
+    #[cfg(feature = "alloc")]
+    pub fn into_owned(self) -> SourceDescription {
+        let mut body = vec![0; self.body.len()];
+        let mut writer = Writer::new(&mut body);
+        for chunk in self.chunks() {
+            chunk.write(&mut writer);
+        }
+        SourceDescription::from_body(body)
     }
 }
 
@@ -193,8 +223,7 @@ impl fmt::Debug for SourceDescriptionRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SsrcIdentifier;
-    use crate::rtcp::{SdesItem, SdesItemType, SdesText};
+    use crate::rtcp::source_description::tests::*;
 
     extern crate alloc;
     extern crate std;
@@ -203,56 +232,11 @@ mod tests {
     use core::mem;
     use std::hash::{BuildHasher, RandomState};
 
-    const AIORTC_0000: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0000.bin");
-    const AIORTC_0001: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0001.bin");
-    const FFMPEG_0000: &[u8] = include_bytes!("../../../../../fixtures/ffmpeg/rtcp/0000.bin");
-    const AIORTC_0004: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0004.bin");
-    const AIORTC_0007: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0007.bin");
-    const AIORTC_0011: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0011.bin");
-    const AIORTC_0012: &[u8] = include_bytes!("../../../../../fixtures/aiortc/rtcp/0012.bin");
-    const PION_0008: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0008.bin");
-    const PION_0011: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0011.bin");
-    const PION_0012: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0012.bin");
-    const PION_0015: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0015.bin");
-    const PION_0016: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0016.bin");
-    const PION_0029: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0029.bin");
-    const PION_0030: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0030.bin");
-    const PION_0031: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0031.bin");
-    const PION_0032: &[u8] = include_bytes!("../../../../../fixtures/pion/rtcp/0032.bin");
-    const WEBRTC_RS_0000: &[u8] = include_bytes!("../../../../../fixtures/webrtc-rs/rtcp/0000.bin");
-
-    /// The chunks of a source description, each its SSRC/CSRC identifier and
-    /// its items.
-    type ReadChunks<'a> = Vec<(SsrcIdentifier, Vec<SdesItem<'a>>)>;
-
-    /// The items of a chunk, each its item type and its text.
-    type ItemLiterals<'a> = &'a [(u8, &'a [u8])];
-
     /// The chunks of `description`.
     fn chunks_of<'a>(description: &SourceDescriptionRef<'a>) -> ReadChunks<'a> {
         description
             .chunks()
             .map(|chunk| (chunk.ssrc(), chunk.items().collect()))
-            .collect()
-    }
-
-    /// `chunks` as the chunks that [`chunks_of`] gives.
-    fn expected<'a>(chunks: &[(u32, ItemLiterals<'a>)]) -> ReadChunks<'a> {
-        chunks
-            .iter()
-            .map(|&(ssrc, items)| {
-                let items = items
-                    .iter()
-                    .map(|&(item_type, text)| {
-                        SdesItem::new(
-                            SdesItemType::try_from(item_type).unwrap(),
-                            SdesText::try_from(text).unwrap(),
-                        )
-                        .unwrap()
-                    })
-                    .collect();
-                (SsrcIdentifier::from(ssrc), items)
-            })
             .collect()
     }
 
@@ -280,26 +264,6 @@ mod tests {
             .collect()
     }
 
-    /// The text of 255 octets of the NOTE item that webrtc-rs wrote, as
-    /// webrtc-rs, aiortc and Pion read it.
-    const NOTE_OF_255_OCTETS: &[u8] = b"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu";
-
-    /// What webrtc-rs and aiortc read of `0000` in the README of
-    /// `fixtures/webrtc-rs`, and Pion of `0008` in the README of
-    /// `fixtures/pion`: the same values.
-    const WEBRTC_RS_0000_CHUNKS: &[(u32, ItemLiterals<'_>)] = &[
-        (
-            0x0a0b0c0d,
-            &[
-                (1, b"receiver@example.test"),
-                (2, b"Receiver"),
-                (6, b"webrtc-rs rtcp"),
-            ],
-        ),
-        (0x12345678, &[(1, b"a")]),
-        (0x87654321, &[(7, NOTE_OF_255_OCTETS), (3, b"")]),
-    ];
-
     /// What Pion read of `0000` in the README of `fixtures/aiortc`, aiortc
     /// and Pion of `0000` in the README of `fixtures/ffmpeg`, and aiortc of
     /// `0016` in the README of `fixtures/pion`.
@@ -312,9 +276,9 @@ mod tests {
                 chunks_in(PION_0016)
             ),
             (
-                Vec::from([expected(&[(0x12345678, &[(1, b"rtsparrow-test")])])]),
-                Vec::from([expected(&[(0x12345678, &[(1, b"rtsparrow-test")])])]),
-                Vec::from([expected(&[(0x11131517, &[(1, b"receiver@example.com")])])]),
+                Vec::from([expected(AIORTC_0000_CHUNKS)]),
+                Vec::from([expected(FFMPEG_0000_CHUNKS)]),
+                Vec::from([expected(PION_0016_CHUNKS)]),
             )
         );
     }
@@ -333,26 +297,12 @@ mod tests {
     /// `fixtures/aiortc`.
     #[test]
     fn a_source_description_of_aiortc_has_its_chunks_one_with_no_item() {
-        let aiortc_0004 = expected(&[
-            (
-                0x0a0b0c0d,
-                &[
-                    (1, b"aiortc@example.test"),
-                    (5, b"Tokyo"),
-                    (8, b"\x03abcxyz"),
-                ],
-            ),
-            (0x11111111, &[]),
-            (0x22222222, &[(1, b"ab")]),
-        ]);
-        let aiortc_0007 = expected(&[
-            (0x0a0b0c0d, &[(1, b"aiortc@example.test")]),
-            (0x11111111, &[]),
-            (0x22222222, &[(1, b"ab")]),
-        ]);
         assert_eq!(
             (chunks_in(AIORTC_0004), chunks_in(AIORTC_0007)),
-            (Vec::from([aiortc_0004]), Vec::from([aiortc_0007]))
+            (
+                Vec::from([expected(AIORTC_0004_CHUNKS)]),
+                Vec::from([expected(AIORTC_0007_CHUNKS)])
+            )
         );
     }
 
@@ -361,123 +311,27 @@ mod tests {
     /// one of 1 chunk.
     #[test]
     fn source_descriptions_of_aiortc_have_up_to_31_chunks_each_with_a_cname() {
-        let first = expected(&[
-            (0x03000000, &[(1, b"member-03000000")]),
-            (0x03000001, &[(1, b"member-03000001")]),
-            (0x03000002, &[(1, b"member-03000002")]),
-            (0x03000003, &[(1, b"member-03000003")]),
-            (0x03000004, &[(1, b"member-03000004")]),
-            (0x03000005, &[(1, b"member-03000005")]),
-            (0x03000006, &[(1, b"member-03000006")]),
-            (0x03000007, &[(1, b"member-03000007")]),
-            (0x03000008, &[(1, b"member-03000008")]),
-            (0x03000009, &[(1, b"member-03000009")]),
-            (0x0300000a, &[(1, b"member-0300000a")]),
-            (0x0300000b, &[(1, b"member-0300000b")]),
-            (0x0300000c, &[(1, b"member-0300000c")]),
-            (0x0300000d, &[(1, b"member-0300000d")]),
-            (0x0300000e, &[(1, b"member-0300000e")]),
-            (0x0300000f, &[(1, b"member-0300000f")]),
-            (0x03000010, &[(1, b"member-03000010")]),
-            (0x03000011, &[(1, b"member-03000011")]),
-            (0x03000012, &[(1, b"member-03000012")]),
-            (0x03000013, &[(1, b"member-03000013")]),
-            (0x03000014, &[(1, b"member-03000014")]),
-            (0x03000015, &[(1, b"member-03000015")]),
-            (0x03000016, &[(1, b"member-03000016")]),
-            (0x03000017, &[(1, b"member-03000017")]),
-            (0x03000018, &[(1, b"member-03000018")]),
-            (0x03000019, &[(1, b"member-03000019")]),
-            (0x0300001a, &[(1, b"member-0300001a")]),
-            (0x0300001b, &[(1, b"member-0300001b")]),
-            (0x0300001c, &[(1, b"member-0300001c")]),
-            (0x0300001d, &[(1, b"member-0300001d")]),
-            (0x0300001e, &[(1, b"member-0300001e")]),
-        ]);
-        let second = expected(&[
-            (0x0300001f, &[(1, b"member-0300001f")]),
-            (0x03000020, &[(1, b"member-03000020")]),
-            (0x03000021, &[(1, b"member-03000021")]),
-            (0x03000022, &[(1, b"member-03000022")]),
-            (0x03000023, &[(1, b"member-03000023")]),
-            (0x03000024, &[(1, b"member-03000024")]),
-            (0x03000025, &[(1, b"member-03000025")]),
-            (0x03000026, &[(1, b"member-03000026")]),
-            (0x03000027, &[(1, b"member-03000027")]),
-            (0x03000028, &[(1, b"member-03000028")]),
-            (0x03000029, &[(1, b"member-03000029")]),
-            (0x0300002a, &[(1, b"member-0300002a")]),
-            (0x0300002b, &[(1, b"member-0300002b")]),
-            (0x0300002c, &[(1, b"member-0300002c")]),
-            (0x0300002d, &[(1, b"member-0300002d")]),
-            (0x0300002e, &[(1, b"member-0300002e")]),
-            (0x0300002f, &[(1, b"member-0300002f")]),
-        ]);
-        let aiortc_0012 = expected(&[(0x03000030, &[(1, b"member-03000030")])]);
         assert_eq!(
             (chunks_in(AIORTC_0011), chunks_in(AIORTC_0012)),
-            (Vec::from([first, second]), Vec::from([aiortc_0012]))
+            (
+                Vec::from([
+                    expected(AIORTC_0011_FIRST_CHUNKS),
+                    expected(AIORTC_0011_SECOND_CHUNKS)
+                ]),
+                Vec::from([expected(AIORTC_0012_CHUNKS)])
+            )
         );
     }
 
     /// What Pion read of `0011` and `0012` in the README of `fixtures/pion`.
     #[test]
     fn a_source_description_of_pion_carries_items_of_any_type_and_texts_of_0_to_255_octets() {
-        const NAME: &[u8] = "Tōkyō 東京".as_bytes();
-        let pion_0011 = expected(&[
-            (0x00000001, &[]),
-            (0x00000002, &[(1, b"")]),
-            (0x00000003, &[(1, b"a")]),
-            (0x00000004, &[(1, b"ab")]),
-            (0x00000005, &[(1, b"abc")]),
-            (
-                0x00000006,
-                &[
-                    (2, NAME),
-                    (4, b"+81 3 0000 0000"),
-                    (5, b"Tokyo"),
-                    (8, b"\x03abcxyz"),
-                    (9, b"unregistered"),
-                ],
-            ),
-            (0x00000007, &[(6, &[b'x'; 255])]),
-        ]);
-        let pion_0012 = expected(&[
-            (0x03000000, &[(1, b"source-00")]),
-            (0x03000001, &[(1, b"source-01")]),
-            (0x03000002, &[(1, b"source-02")]),
-            (0x03000003, &[(1, b"source-03")]),
-            (0x03000004, &[(1, b"source-04")]),
-            (0x03000005, &[(1, b"source-05")]),
-            (0x03000006, &[(1, b"source-06")]),
-            (0x03000007, &[(1, b"source-07")]),
-            (0x03000008, &[(1, b"source-08")]),
-            (0x03000009, &[(1, b"source-09")]),
-            (0x0300000a, &[(1, b"source-10")]),
-            (0x0300000b, &[(1, b"source-11")]),
-            (0x0300000c, &[(1, b"source-12")]),
-            (0x0300000d, &[(1, b"source-13")]),
-            (0x0300000e, &[(1, b"source-14")]),
-            (0x0300000f, &[(1, b"source-15")]),
-            (0x03000010, &[(1, b"source-16")]),
-            (0x03000011, &[(1, b"source-17")]),
-            (0x03000012, &[(1, b"source-18")]),
-            (0x03000013, &[(1, b"source-19")]),
-            (0x03000014, &[(1, b"source-20")]),
-            (0x03000015, &[(1, b"source-21")]),
-            (0x03000016, &[(1, b"source-22")]),
-            (0x03000017, &[(1, b"source-23")]),
-            (0x03000018, &[(1, b"source-24")]),
-            (0x03000019, &[(1, b"source-25")]),
-            (0x0300001a, &[(1, b"source-26")]),
-            (0x0300001b, &[(1, b"source-27")]),
-            (0x0300001c, &[(1, b"source-28")]),
-            (0x0300001d, &[(1, b"source-29")]),
-            (0x0300001e, &[(1, b"source-30")]),
-        ]);
         assert_eq!(
             (chunks_in(PION_0011), chunks_in(PION_0012)),
-            (Vec::from([pion_0011]), Vec::from([pion_0012]))
+            (
+                Vec::from([expected(PION_0011_CHUNKS)]),
+                Vec::from([expected(PION_0012_CHUNKS)])
+            )
         );
     }
 
@@ -652,23 +506,9 @@ mod tests {
         );
     }
 
-    /// The source description of `0001` of `fixtures/aiortc`, with the first
-    /// octet of its CNAME, the octet at index 42 of the file, changed from 0x72
-    /// to 0xff, which no UTF-8 text has; and `0015` of `fixtures/pion`, with the
-    /// prefix length of its first PRIV item, the octet at index 10, changed
-    /// from 0x80 to 0xff, more than the octets after it in the text.
     #[test]
     fn deviation_texts_not_in_utf_8_or_without_their_prefix_are_written_as_found() {
-        let descriptions = [(AIORTC_0001, 32, 42, 0x72), (PION_0015, 0, 10, 0x80)].map(
-            |(file, start, index, found)| {
-                let mut octets = file.to_vec();
-                assert_eq!(
-                    octets.get_mut(index).map(|octet| mem::replace(octet, 0xff)),
-                    Some(found)
-                );
-                octets.split_off(start)
-            },
-        );
+        let descriptions = descriptions_with_texts_that_deviate();
         assert_eq!(
             descriptions.each_ref().map(|octets| written(octets)),
             descriptions
