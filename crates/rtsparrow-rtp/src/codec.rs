@@ -1,13 +1,6 @@
 //! Reading and writing of the wire format, in network byte order.
 //!
-//! Alignment is not checked. The position of a [`Reader`] counts from the start
-//! of the slice it was given, so it does not know the offset in the packet; and
-//! the structures of RFC 3550 are all naturally aligned by the order of their
-//! fields, so a check would be a branch that is never taken.
-//!
-//! The position never exceeds the length of the buffer. Where the code rests on
-//! that, the impossible case folds into the failure the operation already has,
-//! or into an empty value, rather than a panic.
+//! Alignment is not checked.
 
 #![cfg_attr(
     not(test),
@@ -55,6 +48,9 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_array<const N: usize>(&mut self) -> Result<&'a [u8; N], DecodeError> {
+        // No alignment check: `pos` counts from the start of the slice given to
+        // `new`, not of the packet. The structures of RFC 3550 are all naturally
+        // aligned by the order of their fields, so a check would never fail.
         let array = self
             .as_slice()
             .first_chunk()
@@ -82,6 +78,8 @@ impl<'a> Reader<'a> {
 
     /// The octets not yet read.
     pub(crate) fn as_slice(&self) -> &'a [u8] {
+        // Not `expect`, although `pos` never exceeds the length: if that broke,
+        // input from the network could panic the caller.
         self.buf.get(self.pos..).unwrap_or(&[])
     }
 }
