@@ -7,6 +7,10 @@ use core::ops::Deref;
 use crate::codec::{Reader, Writer};
 use crate::{Error, SsrcIdentifier};
 
+mod packet;
+
+pub use packet::{HeaderExtension, Packet};
+
 const CSRC_LEN: usize = 4;
 const MAX_CSRC_BYTES: usize = CsrcList::MAX_COUNT * CSRC_LEN;
 
