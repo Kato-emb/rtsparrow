@@ -24,12 +24,6 @@ impl SsrcIdentifier {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "alloc")]
-    #[test]
-    fn fails_on_purpose() {
-        assert_eq!(SsrcIdentifier::new(0).get(), 1);
-    }
-
     #[test]
     fn ssrc_identifier_keeps_its_value() {
         assert_eq!(SsrcIdentifier::new(0).get(), 0);
