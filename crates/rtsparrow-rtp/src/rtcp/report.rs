@@ -425,7 +425,9 @@ impl<'a> TryFrom<Packet<'a>> for SenderReport<'a> {
                 packet_count: r.read_u32()?,
                 octet_count: r.read_u32()?,
             },
-            report_blocks: read_report_blocks(&mut r, packet.count)?,
+            report_blocks: ReportBlocks::from_bytes(
+                r.read_slice(usize::from(packet.count).saturating_mul(BLOCK_LEN))?,
+            )?,
             extension: r.as_slice(),
         })
     }
@@ -441,12 +443,14 @@ impl Encode for SenderReport<'_> {
     }
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
-        write_header(
-            w,
-            PacketType::SENDER_REPORT,
-            self.report_blocks,
-            self.encoded_len(),
-        )?;
+        Header {
+            padding: false,
+            count: u8::try_from(self.report_blocks.len())
+                .map_err(|_| Error::TooManyReportBlocks)?,
+            packet_type: PacketType::SENDER_REPORT,
+            packet_len: self.encoded_len(),
+        }
+        .encode(w)?;
         w.write_u32(self.ssrc.get())?;
         w.write_u32(self.sender_info.ntp_timestamp.seconds())?;
         w.write_u32(self.sender_info.ntp_timestamp.fraction())?;
@@ -541,7 +545,9 @@ impl<'a> TryFrom<Packet<'a>> for ReceiverReport<'a> {
         let mut r = Reader::new(packet.body);
         Ok(Self {
             ssrc: SsrcIdentifier::new(r.read_u32()?),
-            report_blocks: read_report_blocks(&mut r, packet.count)?,
+            report_blocks: ReportBlocks::from_bytes(
+                r.read_slice(usize::from(packet.count).saturating_mul(BLOCK_LEN))?,
+            )?,
             extension: r.as_slice(),
         })
     }
@@ -557,36 +563,19 @@ impl Encode for ReceiverReport<'_> {
     }
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
-        write_header(
-            w,
-            PacketType::RECEIVER_REPORT,
-            self.report_blocks,
-            self.encoded_len(),
-        )?;
+        Header {
+            padding: false,
+            count: u8::try_from(self.report_blocks.len())
+                .map_err(|_| Error::TooManyReportBlocks)?,
+            packet_type: PacketType::RECEIVER_REPORT,
+            packet_len: self.encoded_len(),
+        }
+        .encode(w)?;
         w.write_u32(self.ssrc.get())?;
         w.write_slice(self.report_blocks.as_bytes())?;
         w.write_slice(self.extension)?;
         Ok(())
     }
-}
-
-fn read_report_blocks<'a>(r: &mut Reader<'a>, count: u8) -> Result<&'a ReportBlocks, Error> {
-    ReportBlocks::from_bytes(r.read_slice(usize::from(count).saturating_mul(BLOCK_LEN))?)
-}
-
-fn write_header(
-    w: &mut Writer<'_>,
-    packet_type: PacketType,
-    report_blocks: &ReportBlocks,
-    packet_len: usize,
-) -> Result<(), Error> {
-    Header {
-        padding: false,
-        count: u8::try_from(report_blocks.len()).map_err(|_| Error::TooManyReportBlocks)?,
-        packet_type,
-        packet_len,
-    }
-    .encode(w)
 }
 
 #[cfg(test)]
