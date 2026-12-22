@@ -30,6 +30,10 @@ pub(crate) struct Reader<'a> {
     pos: usize,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that converts octets to integers"
+)]
 impl<'a> Reader<'a> {
     pub(crate) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
@@ -92,6 +96,10 @@ pub(crate) struct Writer<'a> {
     pos: usize,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that converts integers to octets"
+)]
 impl<'a> Writer<'a> {
     pub(crate) const fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, pos: 0 }

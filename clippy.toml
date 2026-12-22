@@ -14,14 +14,13 @@ upper-case-acronyms-aggressive = true
 # what those lints are for, and before a release there is no API to keep.
 avoid-breaking-exported-api = false
 
-# A test of a library crate does no I/O and reads no clock: it drives a state
-# machine with the time and the bytes it chooses. The library itself is no_std
-# and cannot name these.
+# Integers and octets are converted in one place, the reader and writer of
+# `codec`. A shift written by hand is not caught.
 disallowed-methods = [
-    { path = "std::time::Instant::now", reason = "time is an input: take `now` as an argument" },
-    { path = "std::time::SystemTime::now", reason = "time is an input: take it as an argument" },
-    { path = "std::thread::sleep", reason = "a test advances time by the value it passes, not by waiting" },
-    { path = "std::net::UdpSocket::bind", reason = "the library crates do no I/O" },
-    { path = "std::net::TcpStream::connect", reason = "the library crates do no I/O" },
-    { path = "std::net::TcpListener::bind", reason = "the library crates do no I/O" },
+    { path = "u8::from_be_bytes", reason = "read integers through `codec::Reader`" },
+    { path = "u16::from_be_bytes", reason = "read integers through `codec::Reader`" },
+    { path = "u32::from_be_bytes", reason = "read integers through `codec::Reader`" },
+    { path = "u8::to_be_bytes", reason = "write integers through `codec::Writer`" },
+    { path = "u16::to_be_bytes", reason = "write integers through `codec::Writer`" },
+    { path = "u32::to_be_bytes", reason = "write integers through `codec::Writer`" },
 ]
