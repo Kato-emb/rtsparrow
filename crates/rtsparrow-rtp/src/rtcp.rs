@@ -2,9 +2,11 @@
 
 mod packet;
 mod report;
+mod sdes;
 
 pub use packet::{CompoundPacket, CompoundPacketIter, Packet, PacketType};
 pub use report::{
     CumulativeLost, ExtendedSequenceNumber, ReceiverReport, ReportBlock, ReportBlocks,
     ReportBlocksBuf, ReportBlocksIter, SenderInformation, SenderReport,
 };
+pub use sdes::{SdesItem, SdesItemType};
