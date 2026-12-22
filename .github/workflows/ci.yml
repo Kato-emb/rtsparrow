@@ -26,11 +26,27 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
+    env:
+      CARGO_LLVM_COV_VERSION: 0.9.4
     steps:
       - uses: *checkout
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}-ubuntu-24.04
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
       - run: cargo test
-      - run: cargo test --all-features
+      - run: cargo llvm-cov --all-features --no-report
+      - name: Write the coverage of each file to the job summary
+        run: |
+          {
+            echo '```'
+            cargo llvm-cov report
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   msrv:
     runs-on: ubuntu-24.04
