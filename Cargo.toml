@@ -91,10 +91,8 @@ little_endian_bytes = "deny"
 # iterating a hash type would make them differ between runs.
 iter_over_hash_type = "deny"
 
-# No I/O, clock or sleep in the tests of a library crate: the library itself is
-# no_std and cannot name them, but its tests link std and could. No
-# conversion between integers and octets outside `codec` either. The list is
-# `disallowed-methods` in clippy.toml.
+# One place for byte order: integers and octets are converted only in `codec`.
+# The list is `disallowed-methods` in clippy.toml.
 disallowed_methods = "deny"
 
 # Debugging leftovers: dbg! is reachable from tests, which link std, and must
