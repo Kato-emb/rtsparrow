@@ -2,11 +2,6 @@
 //!
 //! Alignment is not checked.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first user, the RTP packet, is not in yet")
-)]
-
 /// Why reading failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DecodeError {
@@ -70,10 +65,6 @@ impl<'a> Reader<'a> {
             .ok_or(DecodeError::UnexpectedEnd)?;
         self.pos = self.pos.saturating_add(len);
         Ok(slice)
-    }
-
-    pub(crate) const fn position(&self) -> usize {
-        self.pos
     }
 
     pub(crate) const fn remaining(&self) -> usize {
@@ -143,10 +134,6 @@ impl<'a> Writer<'a> {
     pub(crate) const fn position(&self) -> usize {
         self.pos
     }
-
-    pub(crate) const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
-    }
 }
 
 /// A value read from the wire format.
@@ -214,7 +201,6 @@ mod tests {
         assert_eq!(r.read_u16(), Ok(0x0203));
         assert_eq!(r.read_u32(), Ok(0x0405_0607));
         assert_eq!(r.read_array(), Ok(&[8, 9]));
-        assert_eq!(r.position(), 9);
         assert_eq!(r.remaining(), 3);
         assert_eq!(r.as_slice(), [10, 11, 12]);
         assert_eq!(r.read_slice(2), Ok([10, 11].as_slice()));
@@ -232,12 +218,10 @@ mod tests {
         assert_eq!(r.read_array::<4>(), Err(DecodeError::UnexpectedEnd));
         assert_eq!(r.read_slice(4), Err(DecodeError::UnexpectedEnd));
         assert_eq!(r.read_slice(usize::MAX), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.position(), 1);
         assert_eq!(r.read_u16(), Ok(0x0203));
         assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEnd));
         assert_eq!(r.read_u8(), Ok(4));
         assert_eq!(r.read_u8(), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.position(), 4);
     }
 
     #[test]
@@ -250,7 +234,6 @@ mod tests {
         assert_eq!(w.write_slice(&[8, 9]), Ok(()));
         assert_eq!(w.write_zeros(2), Ok(()));
         assert_eq!(w.position(), 11);
-        assert_eq!(w.remaining(), 1);
         assert_eq!(buf, [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0xff]);
     }
 
@@ -265,7 +248,6 @@ mod tests {
         assert_eq!(w.write_zeros(2), Err(EncodeError::BufferTooSmall));
         assert_eq!(w.write_zeros(usize::MAX), Err(EncodeError::BufferTooSmall));
         assert_eq!(w.position(), 1);
-        assert_eq!(w.remaining(), 1);
         assert_eq!(buf, [1, 0xff]);
     }
 

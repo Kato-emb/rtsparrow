@@ -1,10 +1,11 @@
 //! The RTP packet (RFC 3550 §5.1 and §5.3.1).
 
 use super::{CSRC_LEN, CsrcList, PayloadType, SequenceNumber, Timestamp};
-use crate::codec::{Decode, Reader};
+use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::{Error, SsrcIdentifier};
 
 const VERSION: u8 = 2;
+const HEADER_LEN: usize = 12;
 
 /// The header extension of an RTP data packet (RFC 3550 §5.3.1).
 ///
@@ -72,6 +73,42 @@ impl<'a> Packet<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
         <Self as Decode<'a>>::from_bytes(bytes)
     }
+
+    /// The number of octets the packet takes when encoded.
+    pub fn encoded_len(&self) -> usize {
+        <Self as Encode>::encoded_len(self)
+    }
+
+    /// Writes the packet to the start of `buf` and returns the length written.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::BufferTooSmall`] if `buf` is shorter than
+    ///   [`encoded_len`](Self::encoded_len).
+    /// - [`Error::IncompleteExtensionWord`] if the header extension is not a
+    ///   whole number of 32-bit words.
+    /// - [`Error::TooManyExtensionWords`] if the header extension has more than
+    ///   65535 words.
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        <Self as Encode>::encode_into(self, buf)
+    }
+
+    /// Returns the encoded packet.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::IncompleteExtensionWord`] if the header extension is not a
+    ///   whole number of 32-bit words.
+    /// - [`Error::TooManyExtensionWords`] if the header extension has more than
+    ///   65535 words.
+    #[cfg(feature = "alloc")]
+    pub fn to_vec(self) -> Result<alloc::vec::Vec<u8>, Error> {
+        <Self as Encode>::to_vec(&self)
+    }
 }
 
 impl<'a> Decode<'a> for Packet<'a> {
@@ -128,8 +165,56 @@ impl<'a> Decode<'a> for Packet<'a> {
     }
 }
 
+impl Encode for Packet<'_> {
+    type Error = Error;
+
+    fn encoded_len(&self) -> usize {
+        let extension_len = self
+            .extension
+            .map_or(0, |extension| extension.data.len().saturating_add(4));
+        HEADER_LEN
+            .saturating_add(self.csrc_list.as_bytes().len())
+            .saturating_add(extension_len)
+            .saturating_add(self.payload.len())
+            .saturating_add(usize::from(self.padding))
+    }
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        let csrc_count =
+            u8::try_from(self.csrc_list.len()).map_err(|_| Error::TooManyCsrcIdentifiers)?;
+        let padding_bit = u8::from(self.padding != 0);
+        let extension_bit = u8::from(self.extension.is_some());
+        w.write_u8((VERSION << 6) | (padding_bit << 5) | (extension_bit << 4) | csrc_count)?;
+        w.write_u8((u8::from(self.marker) << 7) | self.payload_type.get())?;
+        w.write_u16(self.sequence_number.get())?;
+        w.write_u32(self.timestamp.get())?;
+        w.write_u32(self.ssrc.get())?;
+        w.write_slice(self.csrc_list.as_bytes())?;
+        if let Some(extension) = self.extension {
+            if extension.data.len() % 4 != 0 {
+                return Err(Error::IncompleteExtensionWord);
+            }
+            let words = u16::try_from(extension.data.len() / 4)
+                .map_err(|_| Error::TooManyExtensionWords)?;
+            w.write_u16(extension.defined_by_profile)?;
+            w.write_u16(words)?;
+            w.write_slice(extension.data)?;
+        }
+        w.write_slice(self.payload)?;
+        if let Some(zeros) = self.padding.checked_sub(1) {
+            w.write_zeros(usize::from(zeros))?;
+            w.write_u8(self.padding)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec;
+
     use super::*;
 
     /// V=2, and every other field zero or empty.
@@ -279,5 +364,101 @@ mod tests {
             let octets = [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, count];
             assert_eq!(Packet::from_bytes(&octets), Err(error));
         }
+    }
+
+    #[test]
+    fn encodes_the_fixed_header_alone() {
+        let mut buf = [0xff; 12];
+        assert_eq!(minimal().encoded_len(), 12);
+        assert_eq!(minimal().encode_into(&mut buf), Ok(12));
+        assert_eq!(buf, MINIMAL);
+    }
+
+    #[test]
+    fn encodes_every_field_and_leaves_the_rest_of_the_buffer() {
+        let mut buf = [0x5a; 32];
+        assert_eq!(full().encoded_len(), 30);
+        assert_eq!(full().encode_into(&mut buf), Ok(30));
+        let (written, rest) = buf.split_at(30);
+        assert_eq!(written, FULL);
+        assert_eq!(rest, [0x5a; 2]);
+    }
+
+    #[test]
+    fn encodes_one_padding_octet_as_the_count_alone() {
+        let packet = Packet {
+            padding: 1,
+            ..minimal()
+        };
+        let mut buf = [0xff; 13];
+        assert_eq!(packet.encode_into(&mut buf), Ok(13));
+        assert_eq!(buf, [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+    }
+
+    #[test]
+    fn encodes_zeros_for_padding_decoded_with_other_content() {
+        let octets = [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbb, 0x03];
+        let mut buf = [0xff; 15];
+        let packet = Packet::from_bytes(&octets).unwrap();
+        assert_eq!(packet.encode_into(&mut buf), Ok(15));
+        assert_eq!(
+            buf,
+            [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x03]
+        );
+    }
+
+    fn with_extension_data(data: &[u8]) -> Packet<'_> {
+        Packet {
+            extension: Some(HeaderExtension {
+                defined_by_profile: 0,
+                data,
+            }),
+            ..minimal()
+        }
+    }
+
+    #[test]
+    fn rejects_a_buffer_one_octet_short() {
+        let mut buf = [0xff; 29];
+        assert_eq!(full().encode_into(&mut buf), Err(Error::BufferTooSmall));
+        assert_eq!(buf, [0xff; 29]);
+    }
+
+    #[test]
+    fn rejects_incomplete_extension_words_after_a_short_buffer() {
+        let packet = with_extension_data(&[0; 3]);
+        assert_eq!(packet.encoded_len(), 19);
+        assert_eq!(packet.encode_into(&mut [0; 18]), Err(Error::BufferTooSmall));
+        assert_eq!(
+            packet.encode_into(&mut [0; 19]),
+            Err(Error::IncompleteExtensionWord)
+        );
+    }
+
+    #[test]
+    fn encodes_up_to_65535_words_of_header_extension() {
+        let data = vec![0; 65536 * 4];
+        let mut buf = vec![0xff; 16 + 65536 * 4];
+        assert_eq!(
+            with_extension_data(&data).encode_into(&mut buf),
+            Err(Error::TooManyExtensionWords)
+        );
+
+        let longest = data.get(..65535 * 4).unwrap();
+        assert_eq!(
+            with_extension_data(longest).encode_into(&mut buf),
+            Ok(16 + 65535 * 4)
+        );
+        assert_eq!(buf.get(12..16), Some([0, 0, 0xff, 0xff].as_slice()));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn to_vec_holds_the_encoding() {
+        assert_eq!(full().to_vec(), Ok(FULL.to_vec()));
+        assert_eq!(
+            with_extension_data(&[0; 3]).to_vec(),
+            Err(Error::IncompleteExtensionWord)
+        );
     }
 }
