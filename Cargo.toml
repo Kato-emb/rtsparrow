@@ -122,7 +122,7 @@ allow_attributes_without_reason = "deny"
 wildcard_enum_match_arm = "deny"
 
 # State as types: a struct or a signature that lines up bools is usually a
-# state encoded as flags, which AGENTS.md "State machines" rules out.
+# state encoded as flags.
 struct_excessive_bools = "deny"
 fn_params_excessive_bools = "deny"
 
