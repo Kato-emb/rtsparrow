@@ -5,5 +5,6 @@ mod report;
 
 pub use packet::{CompoundPacket, CompoundPacketIter, Packet, PacketType};
 pub use report::{
-    CumulativeLost, ExtendedSequenceNumber, ReportBlock, ReportBlocks, ReportBlocksIter,
+    CumulativeLost, ExtendedSequenceNumber, ReportBlock, ReportBlocks, ReportBlocksBuf,
+    ReportBlocksIter,
 };

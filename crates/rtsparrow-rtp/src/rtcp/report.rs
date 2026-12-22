@@ -3,8 +3,9 @@
 
 use core::fmt;
 use core::iter::FusedIterator;
+use core::ops::Deref;
 
-use crate::codec::{Decode, DecodeError, Reader};
+use crate::codec::{Decode, DecodeError, Encode, EncodeError, Reader, Writer};
 use crate::{Error, SsrcIdentifier, ntp};
 
 const BLOCK_LEN: usize = 24;
@@ -48,6 +49,11 @@ impl CumulativeLost {
         } else {
             Self(value)
         }
+    }
+
+    /// The two's complement in the low 24 bits, with the high eight bits zero.
+    fn to_low_24_bits(self) -> u32 {
+        u32::try_from(self.0 & 0x00ff_ffff).unwrap_or(0)
     }
 }
 
@@ -118,6 +124,23 @@ impl Decode<'_> for ReportBlock {
             last_sr: ntp::CompactTimestamp::new(r.read_u32()?),
             delay_since_last_sr: ntp::CompactDuration::new(r.read_u32()?),
         })
+    }
+}
+
+impl Encode for ReportBlock {
+    type Error = EncodeError;
+
+    fn encoded_len(&self) -> usize {
+        BLOCK_LEN
+    }
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
+        w.write_u32(self.ssrc.get())?;
+        w.write_u32((u32::from(self.fraction_lost) << 24) | self.cumulative_lost.to_low_24_bits())?;
+        w.write_u32(self.extended_highest_sequence_number.get())?;
+        w.write_u32(self.interarrival_jitter)?;
+        w.write_u32(self.last_sr.get())?;
+        w.write_u32(self.delay_since_last_sr.get())
     }
 }
 
@@ -228,6 +251,68 @@ impl Iterator for ReportBlocksIter<'_> {
 impl ExactSizeIterator for ReportBlocksIter<'_> {}
 
 impl FusedIterator for ReportBlocksIter<'_> {}
+
+/// Owned [`ReportBlocks`], stored inline, with room for `N` blocks.
+#[derive(Clone, Copy)]
+pub struct ReportBlocksBuf<const N: usize> {
+    len: usize,
+    blocks: [[u8; BLOCK_LEN]; N],
+}
+
+impl<const N: usize> ReportBlocksBuf<N> {
+    /// Creates an empty buffer.
+    ///
+    /// It does not compile if `N` is above [`ReportBlocks::MAX_COUNT`].
+    pub const fn new() -> Self {
+        const { assert!(N <= ReportBlocks::MAX_COUNT) };
+        Self {
+            len: 0,
+            blocks: [[0; BLOCK_LEN]; N],
+        }
+    }
+
+    /// Appends a block.
+    ///
+    /// # Errors
+    ///
+    /// Returns `block` back, and leaves the report blocks unchanged, if there
+    /// are already `N`.
+    pub fn push(&mut self, block: ReportBlock) -> Result<(), ReportBlock> {
+        let octets = self.blocks.get_mut(self.len).ok_or(block)?;
+        block.encode_into(octets).map_err(|_| block)?;
+        self.len = self.len.saturating_add(1);
+        Ok(())
+    }
+}
+
+impl<const N: usize> Default for ReportBlocksBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Deref for ReportBlocksBuf<N> {
+    type Target = ReportBlocks;
+
+    fn deref(&self) -> &ReportBlocks {
+        let used = self.blocks.get(..self.len).unwrap_or(&[]);
+        ReportBlocks::from_bytes_unchecked(used.as_flattened())
+    }
+}
+
+impl<const N: usize> fmt::Debug for ReportBlocksBuf<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<const N: usize> PartialEq for ReportBlocksBuf<N> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<const N: usize> Eq for ReportBlocksBuf<N> {}
 
 #[cfg(test)]
 mod tests {
@@ -385,5 +470,64 @@ mod tests {
     fn report_blocks_debug_shows_blocks() {
         let blocks = ReportBlocks::from_bytes(&TWO_BLOCKS).unwrap();
         assert_eq!(format!("{blocks:?}"), format!("{:?}", two_blocks()));
+    }
+
+    #[test]
+    fn new_report_blocks_buf_is_empty() {
+        assert_eq!(&*ReportBlocksBuf::<2>::new(), ReportBlocks::EMPTY);
+        assert_eq!(&*ReportBlocksBuf::<2>::default(), ReportBlocks::EMPTY);
+    }
+
+    #[test]
+    fn report_blocks_buf_writes_every_field_and_returns_the_block_after_the_last() {
+        let [first, second] = two_blocks();
+        let mut buf = ReportBlocksBuf::<2>::new();
+        assert_eq!(buf.push(first), Ok(()));
+        assert_eq!(Some(buf.as_bytes()), TWO_BLOCKS.get(..24));
+        assert_eq!(buf.push(second), Ok(()));
+        assert_eq!(buf.as_bytes(), TWO_BLOCKS);
+
+        assert_eq!(buf.push(first), Err(first));
+        assert_eq!(buf.as_bytes(), TWO_BLOCKS);
+    }
+
+    #[test]
+    fn report_blocks_buf_joins_the_two_loss_fields() {
+        for (word, fraction_lost, cumulative_lost) in LOST {
+            let [block, _] = two_blocks();
+            let mut buf = ReportBlocksBuf::<1>::new();
+            let block = ReportBlock {
+                fraction_lost,
+                cumulative_lost: CumulativeLost::saturating(cumulative_lost),
+                ..block
+            };
+            assert_eq!(buf.push(block), Ok(()));
+            assert_eq!(buf.as_bytes().get(4..8), Some(word.as_slice()));
+        }
+    }
+
+    #[test]
+    fn report_blocks_buf_has_room_for_none_and_for_31() {
+        let [block, _] = two_blocks();
+        assert_eq!(ReportBlocksBuf::<0>::new().push(block), Err(block));
+
+        let mut buf = ReportBlocksBuf::<31>::new();
+        for _ in 0..31 {
+            assert_eq!(buf.push(block), Ok(()));
+        }
+        assert_eq!(buf.push(block), Err(block));
+        assert_eq!(buf.len(), 31);
+    }
+
+    #[test]
+    fn report_blocks_buf_compares_and_prints_as_its_report_blocks() {
+        let [first, second] = two_blocks();
+        let mut one = ReportBlocksBuf::<3>::new();
+        assert_eq!(one.push(first), Ok(()));
+        let mut two = one;
+        assert_eq!(one, two);
+        assert_eq!(two.push(second), Ok(()));
+        assert_ne!(one, two);
+        assert_eq!(format!("{two:?}"), format!("{:?}", two_blocks()));
     }
 }
