@@ -55,6 +55,29 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  fuzz:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+      RUSTUP_TOOLCHAIN: nightly-2026-10-13
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ_VERSION }}-ubuntu-24.04
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      - run: cargo fuzz build
+      - run: cargo fuzz run rtp_packet -- -max_total_time=60
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   msrv:
     runs-on: ubuntu-24.04
     steps:
@@ -79,7 +102,7 @@ jobs:
   # passed, so without it a failure above would not block the merge.
   ci-success:
     if: always()
-    needs: [fmt, clippy, test, coverage, msrv, no_std]
+    needs: [fmt, clippy, test, coverage, fuzz, msrv, no_std]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job to have succeeded
