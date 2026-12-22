@@ -54,7 +54,7 @@ jobs:
 
   # The one required status check. `always()` because a skipped job counts as
   # passed, so without it a failure above would not block the merge.
-  ci:
+  ci-success:
     if: always()
     needs: [fmt, clippy, test, msrv, no_std]
     runs-on: ubuntu-24.04
