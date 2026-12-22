@@ -203,7 +203,7 @@ impl Encode for Packet<'_> {
         w.write_slice(self.payload)?;
         if let Some(zeros) = self.padding.checked_sub(1) {
             w.write_zeros(usize::from(zeros))?;
-            w.write_u8(self.padding)?;
+            w.write_u8(self.padding.wrapping_add(u8::from(self.padding > 3)))?;
         }
         Ok(())
     }
