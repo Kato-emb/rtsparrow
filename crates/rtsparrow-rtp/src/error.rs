@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use crate::codec::{DecodeError, EncodeError};
+
 /// Why octets or a value were rejected as the wire format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -10,6 +12,24 @@ pub enum Error {
     IncompleteCsrcIdentifier,
     /// The CSRC list has more than 15 identifiers.
     TooManyCsrcIdentifiers,
+    /// The octets end before the structure does.
+    UnexpectedEnd,
+    /// Octets are left after the structure.
+    TrailingBytes,
+    /// The buffer is shorter than the encoded length.
+    BufferTooSmall,
+    /// The version is not 2.
+    UnsupportedVersion,
+    /// The payload type is 72 or 73.
+    ReservedPayloadType,
+    /// The padding bit is set and the count of padding octets is zero.
+    MissingPadding,
+    /// The count of padding octets exceeds the octets after the header.
+    TooManyPaddingOctets,
+    /// The header extension is not a whole number of 32-bit words.
+    IncompleteExtensionWord,
+    /// The header extension has more than 65535 words.
+    TooManyExtensionWords,
 }
 
 impl fmt::Display for Error {
@@ -19,11 +39,43 @@ impl fmt::Display for Error {
                 "the CSRC list is not a whole number of 32-bit identifiers"
             }
             Self::TooManyCsrcIdentifiers => "the CSRC list has more than 15 identifiers",
+            Self::UnexpectedEnd => "the octets end before the structure does",
+            Self::TrailingBytes => "octets are left after the structure",
+            Self::BufferTooSmall => "the buffer is shorter than the encoded length",
+            Self::UnsupportedVersion => "the version is not 2",
+            Self::ReservedPayloadType => "the payload type is 72 or 73",
+            Self::MissingPadding => {
+                "the padding bit is set and the count of padding octets is zero"
+            }
+            Self::TooManyPaddingOctets => {
+                "the count of padding octets exceeds the octets after the header"
+            }
+            Self::IncompleteExtensionWord => {
+                "the header extension is not a whole number of 32-bit words"
+            }
+            Self::TooManyExtensionWords => "the header extension has more than 65535 words",
         })
     }
 }
 
 impl core::error::Error for Error {}
+
+impl From<DecodeError> for Error {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::UnexpectedEnd => Self::UnexpectedEnd,
+            DecodeError::TrailingBytes => Self::TrailingBytes,
+        }
+    }
+}
+
+impl From<EncodeError> for Error {
+    fn from(error: EncodeError) -> Self {
+        match error {
+            EncodeError::BufferTooSmall => Self::BufferTooSmall,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -35,13 +87,60 @@ mod tests {
 
     #[test]
     fn display_names_the_broken_rule() {
+        for (error, text) in [
+            (
+                Error::IncompleteCsrcIdentifier,
+                "the CSRC list is not a whole number of 32-bit identifiers",
+            ),
+            (
+                Error::TooManyCsrcIdentifiers,
+                "the CSRC list has more than 15 identifiers",
+            ),
+            (
+                Error::UnexpectedEnd,
+                "the octets end before the structure does",
+            ),
+            (Error::TrailingBytes, "octets are left after the structure"),
+            (
+                Error::BufferTooSmall,
+                "the buffer is shorter than the encoded length",
+            ),
+            (Error::UnsupportedVersion, "the version is not 2"),
+            (Error::ReservedPayloadType, "the payload type is 72 or 73"),
+            (
+                Error::MissingPadding,
+                "the padding bit is set and the count of padding octets is zero",
+            ),
+            (
+                Error::TooManyPaddingOctets,
+                "the count of padding octets exceeds the octets after the header",
+            ),
+            (
+                Error::IncompleteExtensionWord,
+                "the header extension is not a whole number of 32-bit words",
+            ),
+            (
+                Error::TooManyExtensionWords,
+                "the header extension has more than 65535 words",
+            ),
+        ] {
+            assert_eq!(format!("{error}"), text);
+        }
+    }
+
+    #[test]
+    fn codec_errors_keep_their_meaning() {
         assert_eq!(
-            format!("{}", Error::IncompleteCsrcIdentifier),
-            "the CSRC list is not a whole number of 32-bit identifiers"
+            Error::from(DecodeError::UnexpectedEnd),
+            Error::UnexpectedEnd
         );
         assert_eq!(
-            format!("{}", Error::TooManyCsrcIdentifiers),
-            "the CSRC list has more than 15 identifiers"
+            Error::from(DecodeError::TrailingBytes),
+            Error::TrailingBytes
+        );
+        assert_eq!(
+            Error::from(EncodeError::BufferTooSmall),
+            Error::BufferTooSmall
         );
     }
 }
