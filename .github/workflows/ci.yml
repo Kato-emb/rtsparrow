@@ -26,6 +26,14 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test
+      - run: cargo test --all-features
+
+  coverage:
+    runs-on: ubuntu-24.04
     env:
       CARGO_LLVM_COV_VERSION: 0.9.4
     steps:
@@ -38,13 +46,12 @@ jobs:
           key: cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}-ubuntu-24.04
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
-      - run: cargo test
       - run: cargo llvm-cov --all-features --no-report
-      - name: Write the coverage of each file to the job summary
+      - name: Write the coverage report to the job summary
         run: |
           {
             echo '```'
-            cargo llvm-cov report
+            cargo llvm-cov report --show-missing-lines
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -72,7 +79,7 @@ jobs:
   # passed, so without it a failure above would not block the merge.
   ci-success:
     if: always()
-    needs: [fmt, clippy, test, msrv, no_std]
+    needs: [fmt, clippy, test, coverage, msrv, no_std]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job to have succeeded
