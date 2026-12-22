@@ -38,6 +38,8 @@ pub enum Error {
     IncompleteRtcpWord,
     /// The RTCP packet has more than 65536 32-bit words.
     TooManyRtcpWords,
+    /// The packet type is not that of the packet being read.
+    UnexpectedPacketType,
     /// The report blocks are not a whole number of 24-octet blocks.
     IncompleteReportBlock,
     /// There are more than 31 report blocks.
@@ -72,6 +74,7 @@ impl fmt::Display for Error {
             Self::CountTooLarge => "the count of the RTCP packet does not fit in five bits",
             Self::IncompleteRtcpWord => "the RTCP packet is not a whole number of 32-bit words",
             Self::TooManyRtcpWords => "the RTCP packet has more than 65536 32-bit words",
+            Self::UnexpectedPacketType => "the packet type is not that of the packet being read",
             Self::IncompleteReportBlock => {
                 "the report blocks are not a whole number of 24-octet blocks"
             }
@@ -160,6 +163,10 @@ mod tests {
             (
                 Error::TooManyRtcpWords,
                 "the RTCP packet has more than 65536 32-bit words",
+            ),
+            (
+                Error::UnexpectedPacketType,
+                "the packet type is not that of the packet being read",
             ),
             (
                 Error::IncompleteReportBlock,
