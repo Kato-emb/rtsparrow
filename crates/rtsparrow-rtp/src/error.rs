@@ -30,6 +30,14 @@ pub enum Error {
     IncompleteExtensionWord,
     /// The header extension has more than 65535 words.
     TooManyExtensionWords,
+    /// The padding of the RTCP packet is not a whole number of 32-bit words.
+    IncompletePaddingWord,
+    /// The count of the RTCP packet does not fit in five bits.
+    CountTooLarge,
+    /// The RTCP packet is not a whole number of 32-bit words.
+    IncompleteRtcpWord,
+    /// The RTCP packet has more than 65536 32-bit words.
+    TooManyRtcpWords,
 }
 
 impl fmt::Display for Error {
@@ -54,6 +62,12 @@ impl fmt::Display for Error {
                 "the header extension is not a whole number of 32-bit words"
             }
             Self::TooManyExtensionWords => "the header extension has more than 65535 words",
+            Self::IncompletePaddingWord => {
+                "the padding of the RTCP packet is not a whole number of 32-bit words"
+            }
+            Self::CountTooLarge => "the count of the RTCP packet does not fit in five bits",
+            Self::IncompleteRtcpWord => "the RTCP packet is not a whole number of 32-bit words",
+            Self::TooManyRtcpWords => "the RTCP packet has more than 65536 32-bit words",
         })
     }
 }
@@ -122,6 +136,22 @@ mod tests {
             (
                 Error::TooManyExtensionWords,
                 "the header extension has more than 65535 words",
+            ),
+            (
+                Error::IncompletePaddingWord,
+                "the padding of the RTCP packet is not a whole number of 32-bit words",
+            ),
+            (
+                Error::CountTooLarge,
+                "the count of the RTCP packet does not fit in five bits",
+            ),
+            (
+                Error::IncompleteRtcpWord,
+                "the RTCP packet is not a whole number of 32-bit words",
+            ),
+            (
+                Error::TooManyRtcpWords,
+                "the RTCP packet has more than 65536 32-bit words",
             ),
         ] {
             assert_eq!(format!("{error}"), text);
