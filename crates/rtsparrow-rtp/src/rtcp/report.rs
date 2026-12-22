@@ -1,14 +1,16 @@
-//! The report blocks of the sender report and the receiver report (RFC 3550
-//! §6.4.1 and §6.4.2).
+//! The sender report and the receiver report (RFC 3550 §6.4).
 
 use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::packet::{Header, Packet, PacketType};
 use crate::codec::{Decode, DecodeError, Encode, EncodeError, Reader, Writer};
-use crate::{Error, SsrcIdentifier, ntp};
+use crate::{Error, SsrcIdentifier, ntp, rtp};
 
 const BLOCK_LEN: usize = 24;
+/// The octets of a sender report before its report blocks.
+const SENDER_REPORT_LEN: usize = 28;
 
 /// The cumulative number of packets lost: the packets expected less the packets
 /// received, since the beginning of reception (RFC 3550 §6.4.1).
@@ -314,11 +316,171 @@ impl<const N: usize> PartialEq for ReportBlocksBuf<N> {
 
 impl<const N: usize> Eq for ReportBlocksBuf<N> {}
 
+/// The sender information of a sender report (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SenderInformation {
+    /// The wallclock time when the report was sent.
+    ///
+    /// A sender without a notion of wallclock time may give a time relative to
+    /// another clock, or zero.
+    pub ntp_timestamp: ntp::Timestamp,
+    /// The same time as the NTP timestamp, in the units and with the random
+    /// offset of the RTP timestamps in data packets.
+    pub rtp_timestamp: rtp::Timestamp,
+    /// The sender's packet count: the RTP data packets transmitted since starting
+    /// transmission.
+    pub packet_count: u32,
+    /// The sender's octet count: the payload octets, without header or padding,
+    /// transmitted since starting transmission.
+    pub octet_count: u32,
+}
+
+/// The sender report (RFC 3550 §6.4.1).
+#[doc(alias = "SR")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderReport<'a> {
+    /// The synchronization source that sends the report.
+    pub ssrc: SsrcIdentifier,
+    /// The sender information.
+    pub sender_info: SenderInformation,
+    /// The report blocks, one for each source reported on.
+    pub report_blocks: &'a ReportBlocks,
+    /// The profile-specific extensions (RFC 3550 §6.4.3), which this crate does
+    /// not interpret.
+    ///
+    /// They are a whole number of 32-bit words. This is checked when encoding,
+    /// and not when converting from a [`Packet`].
+    pub extension: &'a [u8],
+}
+
+impl SenderReport<'_> {
+    /// The number of octets the packet takes when encoded.
+    pub fn encoded_len(&self) -> usize {
+        <Self as Encode>::encoded_len(self)
+    }
+
+    /// Writes the packet to the start of `buf` and returns the length written.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::BufferTooSmall`] if `buf` is shorter than
+    ///   [`encoded_len`](Self::encoded_len).
+    /// - [`Error::IncompleteRtcpWord`] if `extension` is not a whole number of
+    ///   32-bit words.
+    /// - [`Error::TooManyRtcpWords`] if the packet has more than 65536 32-bit
+    ///   words, counting the header.
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        <Self as Encode>::encode_into(self, buf)
+    }
+
+    /// Returns the encoded packet.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::IncompleteRtcpWord`] if `extension` is not a whole number of
+    ///   32-bit words.
+    /// - [`Error::TooManyRtcpWords`] if the packet has more than 65536 32-bit
+    ///   words, counting the header.
+    #[cfg(feature = "alloc")]
+    pub fn to_vec(self) -> Result<alloc::vec::Vec<u8>, Error> {
+        <Self as Encode>::to_vec(&self)
+    }
+}
+
+impl<'a> TryFrom<Packet<'a>> for SenderReport<'a> {
+    type Error = Error;
+
+    /// Reads the packet as a sender report.
+    ///
+    /// The padding is discarded, so the report encodes without it. To send
+    /// padding, use [`Packet`].
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::UnexpectedPacketType`] if the packet type is not
+    ///   [`PacketType::SENDER_REPORT`].
+    /// - [`Error::UnexpectedEnd`] if `body` ends within the SSRC, the sender
+    ///   information or the `count` report blocks.
+    /// - [`Error::TooManyReportBlocks`] if `count` is above
+    ///   [`ReportBlocks::MAX_COUNT`]. A packet of a
+    ///   [`CompoundPacket`](super::CompoundPacket) never fails with this error.
+    fn try_from(packet: Packet<'a>) -> Result<Self, Error> {
+        if packet.packet_type != PacketType::SENDER_REPORT {
+            return Err(Error::UnexpectedPacketType);
+        }
+        let mut r = Reader::new(packet.body);
+        Ok(Self {
+            ssrc: SsrcIdentifier::new(r.read_u32()?),
+            sender_info: SenderInformation {
+                ntp_timestamp: ntp::Timestamp::new(r.read_u32()?, r.read_u32()?),
+                rtp_timestamp: rtp::Timestamp::new(r.read_u32()?),
+                packet_count: r.read_u32()?,
+                octet_count: r.read_u32()?,
+            },
+            report_blocks: read_report_blocks(&mut r, packet.count)?,
+            extension: r.as_slice(),
+        })
+    }
+}
+
+impl Encode for SenderReport<'_> {
+    type Error = Error;
+
+    fn encoded_len(&self) -> usize {
+        SENDER_REPORT_LEN
+            .saturating_add(self.report_blocks.as_bytes().len())
+            .saturating_add(self.extension.len())
+    }
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        write_header(
+            w,
+            PacketType::SENDER_REPORT,
+            self.report_blocks,
+            self.encoded_len(),
+        )?;
+        w.write_u32(self.ssrc.get())?;
+        w.write_u32(self.sender_info.ntp_timestamp.seconds())?;
+        w.write_u32(self.sender_info.ntp_timestamp.fraction())?;
+        w.write_u32(self.sender_info.rtp_timestamp.get())?;
+        w.write_u32(self.sender_info.packet_count)?;
+        w.write_u32(self.sender_info.octet_count)?;
+        w.write_slice(self.report_blocks.as_bytes())?;
+        w.write_slice(self.extension)?;
+        Ok(())
+    }
+}
+
+fn read_report_blocks<'a>(r: &mut Reader<'a>, count: u8) -> Result<&'a ReportBlocks, Error> {
+    ReportBlocks::from_bytes(r.read_slice(usize::from(count).saturating_mul(BLOCK_LEN))?)
+}
+
+fn write_header(
+    w: &mut Writer<'_>,
+    packet_type: PacketType,
+    report_blocks: &ReportBlocks,
+    packet_len: usize,
+) -> Result<(), Error> {
+    Header {
+        padding: false,
+        count: u8::try_from(report_blocks.len()).map_err(|_| Error::TooManyReportBlocks)?,
+        packet_type,
+        packet_len,
+    }
+    .encode(w)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
-    use std::format;
+    use std::{format, vec};
 
     use super::*;
 
@@ -529,5 +691,209 @@ mod tests {
         assert_eq!(two.push(second), Ok(()));
         assert_ne!(one, two);
         assert_eq!(format!("{two:?}"), format!("{:?}", two_blocks()));
+    }
+
+    fn unpadded(packet_type: PacketType, count: u8, body: &[u8]) -> Packet<'_> {
+        Packet {
+            packet_type,
+            count,
+            body,
+            padding: 0,
+        }
+    }
+
+    #[rustfmt::skip]
+    const SR_WITHOUT_BLOCKS: [u8; 28] = [
+        0x80, 0xc8, 0x00, 0x06,
+        0xa1, 0xa2, 0xa3, 0xa4,
+        0xb4, 0x4d, 0xb7, 0x05,
+        0x20, 0x00, 0x00, 0x00,
+        0xc1, 0xc2, 0xc3, 0xc4,
+        0xd1, 0xd2, 0xd3, 0xd4,
+        0xe1, 0xe2, 0xe3, 0xe4,
+    ];
+
+    #[rustfmt::skip]
+    const SR_WITH_ONE_BLOCK: [u8; 52] = [
+        0x81, 0xc8, 0x00, 0x0c,
+        0xa1, 0xa2, 0xa3, 0xa4,
+        0xb4, 0x4d, 0xb7, 0x05,
+        0x20, 0x00, 0x00, 0x00,
+        0xc1, 0xc2, 0xc3, 0xc4,
+        0xd1, 0xd2, 0xd3, 0xd4,
+        0xe1, 0xe2, 0xe3, 0xe4,
+
+        0x11, 0x22, 0x33, 0x44,
+        0x55, 0xff, 0xff, 0xfe,
+        0x66, 0x77, 0x88, 0x99,
+        0xaa, 0xbb, 0xcc, 0xdd,
+        0xb7, 0x05, 0x20, 0x00,
+        0x00, 0x05, 0x40, 0x00,
+    ];
+
+    #[rustfmt::skip]
+    const SR_WITH_TWO_BLOCKS_AND_EXTENSION: [u8; 80] = [
+        0x82, 0xc8, 0x00, 0x13,
+        0xa1, 0xa2, 0xa3, 0xa4,
+        0xb4, 0x4d, 0xb7, 0x05,
+        0x20, 0x00, 0x00, 0x00,
+        0xc1, 0xc2, 0xc3, 0xc4,
+        0xd1, 0xd2, 0xd3, 0xd4,
+        0xe1, 0xe2, 0xe3, 0xe4,
+
+        0x11, 0x22, 0x33, 0x44,
+        0x55, 0xff, 0xff, 0xfe,
+        0x66, 0x77, 0x88, 0x99,
+        0xaa, 0xbb, 0xcc, 0xdd,
+        0xb7, 0x05, 0x20, 0x00,
+        0x00, 0x05, 0x40, 0x00,
+
+        0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10,
+        0x11, 0x12, 0x13, 0x14,
+        0x15, 0x16, 0x17, 0x18,
+
+        0xf1, 0xf2, 0xf3, 0xf4,
+    ];
+
+    fn sender_report<'a>(blocks: &'a [u8], extension: &'a [u8]) -> SenderReport<'a> {
+        SenderReport {
+            ssrc: SsrcIdentifier::new(0xa1a2_a3a4),
+            sender_info: SenderInformation {
+                ntp_timestamp: ntp::Timestamp::new(0xb44d_b705, 0x2000_0000),
+                rtp_timestamp: rtp::Timestamp::new(0xc1c2_c3c4),
+                packet_count: 0xd1d2_d3d4,
+                octet_count: 0xe1e2_e3e4,
+            },
+            report_blocks: ReportBlocks::from_bytes(blocks).unwrap(),
+            extension,
+        }
+    }
+
+    /// Sender reports with zero, one and two blocks, and their octets. The NTP
+    /// timestamp is that of RFC 3550 §6.4.1, Figure 2.
+    fn sender_reports() -> [(SenderReport<'static>, &'static [u8]); 3] {
+        let (one_block, _) = TWO_BLOCKS.split_at(24);
+        [
+            (sender_report(&[], &[]), &SR_WITHOUT_BLOCKS),
+            (sender_report(one_block, &[]), &SR_WITH_ONE_BLOCK),
+            (
+                sender_report(&TWO_BLOCKS, &[0xf1, 0xf2, 0xf3, 0xf4]),
+                &SR_WITH_TWO_BLOCKS_AND_EXTENSION,
+            ),
+        ]
+    }
+
+    #[test]
+    fn sender_report_reads_every_field() {
+        for (report, octets) in sender_reports() {
+            assert_eq!(
+                SenderReport::try_from(Packet::from_bytes(octets).unwrap()),
+                Ok(report)
+            );
+        }
+    }
+
+    #[test]
+    fn sender_report_writes_every_field_and_leaves_the_rest_of_the_buffer() {
+        for (report, octets) in sender_reports() {
+            let mut buf = [0x5a; 82];
+            assert_eq!(report.encoded_len(), octets.len());
+            assert_eq!(report.encode_into(&mut buf), Ok(octets.len()));
+            let (written, rest) = buf.split_at(octets.len());
+            assert_eq!(written, octets);
+            assert!(rest.iter().all(|&octet| octet == 0x5a));
+        }
+    }
+
+    #[test]
+    fn sender_report_drops_the_padding() {
+        let padded = Packet {
+            padding: 4,
+            ..Packet::from_bytes(&SR_WITHOUT_BLOCKS).unwrap()
+        };
+        let report = SenderReport::try_from(padded).unwrap();
+        let mut buf = [0xff; 28];
+        assert_eq!(report.encode_into(&mut buf), Ok(28));
+        assert_eq!(buf, SR_WITHOUT_BLOCKS);
+    }
+
+    #[test]
+    fn sender_report_rejects_another_packet_type_first() {
+        for packet_type in [PacketType::RECEIVER_REPORT, PacketType::SOURCE_DESCRIPTION] {
+            for body in [&[][..], &[0; 24]] {
+                let packet = unpadded(packet_type, 0, body);
+                assert_eq!(
+                    SenderReport::try_from(packet),
+                    Err(Error::UnexpectedPacketType)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sender_report_rejects_a_short_body_before_too_many_blocks() {
+        for (count, len, error) in [
+            (0, 23, Error::UnexpectedEnd),
+            (1, 24 + 23, Error::UnexpectedEnd),
+            (32, 24 + 32 * 24 - 1, Error::UnexpectedEnd),
+            (32, 24 + 32 * 24, Error::TooManyReportBlocks),
+        ] {
+            let body = vec![0; len];
+            let packet = unpadded(PacketType::SENDER_REPORT, count, &body);
+            assert_eq!(SenderReport::try_from(packet), Err(error), "{len} octets");
+        }
+    }
+
+    #[test]
+    fn sender_report_checks_the_words_of_the_extension_only_when_encoding() {
+        let packet = unpadded(PacketType::SENDER_REPORT, 0, &[0; 24 + 2]);
+        let report = SenderReport::try_from(packet).unwrap();
+        assert_eq!(report.extension, [0; 2]);
+        assert_eq!(
+            report.encode_into(&mut [0; 30]),
+            Err(Error::IncompleteRtcpWord)
+        );
+    }
+
+    #[test]
+    fn sender_report_rejects_an_incomplete_word_after_a_short_buffer() {
+        let report = sender_report(&[], &[0; 3]);
+        assert_eq!(report.encode_into(&mut [0; 30]), Err(Error::BufferTooSmall));
+        assert_eq!(
+            report.encode_into(&mut [0; 31]),
+            Err(Error::IncompleteRtcpWord)
+        );
+    }
+
+    #[test]
+    fn sender_report_encodes_up_to_65536_words() {
+        let octets = vec![0; 65536 * 4];
+        let mut buf = vec![0xff; 65537 * 4];
+        let (longest, _) = octets.split_at(65536 * 4 - 28);
+        let (too_long, _) = octets.split_at(65537 * 4 - 28);
+        assert_eq!(
+            sender_report(&[], longest).encode_into(&mut buf),
+            Ok(65536 * 4)
+        );
+        assert_eq!(buf.get(..4), Some([0x80, 0xc8, 0xff, 0xff].as_slice()));
+        assert_eq!(
+            sender_report(&[], too_long).encode_into(&mut buf),
+            Err(Error::TooManyRtcpWords)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn sender_report_to_vec_holds_the_encoding() {
+        for (report, octets) in sender_reports() {
+            assert_eq!(report.to_vec().as_deref(), Ok(octets));
+        }
+        assert_eq!(
+            sender_report(&[], &[0; 3]).to_vec(),
+            Err(Error::IncompleteRtcpWord)
+        );
     }
 }
