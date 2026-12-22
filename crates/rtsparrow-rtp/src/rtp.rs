@@ -2,8 +2,9 @@
 
 use core::fmt;
 use core::iter::FusedIterator;
+use core::ops::Deref;
 
-use crate::codec::Reader;
+use crate::codec::{Reader, Writer};
 use crate::{Error, SsrcIdentifier};
 
 const CSRC_LEN: usize = 4;
@@ -178,6 +179,75 @@ impl ExactSizeIterator for CsrcListIter<'_> {}
 
 impl FusedIterator for CsrcListIter<'_> {}
 
+/// An owned [`CsrcList`], stored inline.
+#[derive(Clone, Copy)]
+pub struct CsrcListBuf {
+    len: usize,
+    bytes: [u8; MAX_CSRC_BYTES],
+}
+
+impl CsrcListBuf {
+    /// Creates a list without identifiers.
+    pub const fn new() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; MAX_CSRC_BYTES],
+        }
+    }
+
+    /// Appends an identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `csrc` back, and leaves the list unchanged, if the list already
+    /// holds [`CsrcList::MAX_COUNT`] identifiers.
+    pub fn push(&mut self, csrc: SsrcIdentifier) -> Result<(), SsrcIdentifier> {
+        let mut w = Writer::new(self.bytes.get_mut(self.len..).unwrap_or(&mut []));
+        w.write_u32(csrc.get()).map_err(|_| csrc)?;
+        self.len = self.len.saturating_add(CSRC_LEN);
+        Ok(())
+    }
+}
+
+impl Default for CsrcListBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deref for CsrcListBuf {
+    type Target = CsrcList;
+
+    fn deref(&self) -> &CsrcList {
+        CsrcList::from_bytes_unchecked(self.bytes.get(..self.len).unwrap_or(&[]))
+    }
+}
+
+impl From<&CsrcList> for CsrcListBuf {
+    fn from(list: &CsrcList) -> Self {
+        let mut buf = Self::new();
+        if let Some(dst) = buf.bytes.get_mut(..list.0.len()) {
+            dst.copy_from_slice(&list.0);
+            buf.len = list.0.len();
+        }
+        buf
+    }
+}
+
+impl fmt::Debug for CsrcListBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for CsrcListBuf {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for CsrcListBuf {}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -272,5 +342,53 @@ mod tests {
         assert_eq!(iter.len(), 0);
         assert_eq!(iter.next(), None);
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn new_csrc_list_buf_is_empty() {
+        assert_eq!(&*CsrcListBuf::new(), CsrcList::EMPTY);
+        assert_eq!(&*CsrcListBuf::default(), CsrcList::EMPTY);
+    }
+
+    #[test]
+    fn csrc_list_buf_holds_fifteen_identifiers_and_returns_the_next() {
+        #[rustfmt::skip]
+        let octets = [
+            0x12, 0x34, 0x56, 0x01,  0x12, 0x34, 0x56, 0x02,  0x12, 0x34, 0x56, 0x03,
+            0x12, 0x34, 0x56, 0x04,  0x12, 0x34, 0x56, 0x05,  0x12, 0x34, 0x56, 0x06,
+            0x12, 0x34, 0x56, 0x07,  0x12, 0x34, 0x56, 0x08,  0x12, 0x34, 0x56, 0x09,
+            0x12, 0x34, 0x56, 0x0a,  0x12, 0x34, 0x56, 0x0b,  0x12, 0x34, 0x56, 0x0c,
+            0x12, 0x34, 0x56, 0x0d,  0x12, 0x34, 0x56, 0x0e,  0x12, 0x34, 0x56, 0x0f,
+        ];
+        let mut buf = CsrcListBuf::new();
+        for value in 0x1234_5601..=0x1234_560f {
+            assert_eq!(buf.push(SsrcIdentifier::new(value)), Ok(()));
+        }
+        assert_eq!(buf.len(), 15);
+        assert_eq!(buf.as_bytes(), octets);
+
+        let next = SsrcIdentifier::new(0x1234_5610);
+        assert_eq!(buf.push(next), Err(next));
+        assert_eq!(buf.as_bytes(), octets);
+    }
+
+    #[test]
+    fn csrc_list_buf_copies_a_csrc_list() {
+        for octets in [&[][..], &TWO_CSRCS, &[0xff; 60]] {
+            let list = CsrcList::from_bytes(octets).unwrap();
+            assert_eq!(CsrcListBuf::from(list).as_bytes(), octets);
+        }
+    }
+
+    #[test]
+    fn csrc_list_buf_compares_and_prints_as_its_csrc_list() {
+        let list = CsrcList::from_bytes(&TWO_CSRCS).unwrap();
+        let copied = CsrcListBuf::from(list);
+        let mut pushed = CsrcListBuf::new();
+        assert_eq!(pushed.push(SsrcIdentifier::new(0x1234_5678)), Ok(()));
+        assert_ne!(pushed, copied);
+        assert_eq!(pushed.push(SsrcIdentifier::new(0x9abc_def0)), Ok(()));
+        assert_eq!(pushed, copied);
+        assert_eq!(format!("{copied:?}"), format!("{list:?}"));
     }
 }
