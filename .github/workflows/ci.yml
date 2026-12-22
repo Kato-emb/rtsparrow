@@ -71,14 +71,12 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
       - run: cargo fuzz build
-        working-directory: crates/rtsparrow-rtp
       - run: cargo fuzz run rtp_packet -- -max_total_time=60
-        working-directory: crates/rtsparrow-rtp
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts
-          path: crates/rtsparrow-rtp/fuzz/artifacts
+          path: fuzz/artifacts
 
   msrv:
     runs-on: ubuntu-24.04

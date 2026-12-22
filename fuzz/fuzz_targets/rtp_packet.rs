@@ -1,7 +1,7 @@
 //! Decodes arbitrary octets as an RTP packet, and checks that a packet it
 //! accepts encodes to octets that decode to the same packet.
 //!
-//! Run it in `crates/rtsparrow-rtp`, with `cargo-fuzz` installed:
+//! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
 //! ```sh
 //! cargo +nightly-2026-10-13 fuzz run rtp_packet -- -max_total_time=60
