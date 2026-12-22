@@ -96,7 +96,8 @@ mod tests {
     #[test]
     fn compact_is_the_middle_32_bits() {
         for (seconds, fraction, compact) in [
-            // RFC 3550 §6.4.1, Figure 2.
+            // Use RFC 3550 §6.4.1, Figure 2 to avoid repeating a shift error in
+            // the expected value.
             (0xb44d_b705, 0x2000_0000, 0xb705_2000),
             (0x0001_0000, 0x0000_ffff, 0),
             (0x0000_ffff, 0xffff_0000, 0xffff_ffff),
