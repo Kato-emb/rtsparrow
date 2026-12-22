@@ -124,7 +124,11 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn write_slice(&mut self, slice: &[u8]) -> Result<(), EncodeError> {
-        self.take_mut(slice.len())?.copy_from_slice(slice);
+        // Not `copy_from_slice`: it panics if the lengths differ, and that they
+        // are equal rests on `take_mut`, not on a signature.
+        for (to, from) in self.take_mut(slice.len())?.iter_mut().zip(slice) {
+            *to = *from;
+        }
         Ok(())
     }
 
