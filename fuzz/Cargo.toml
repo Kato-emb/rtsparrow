@@ -23,3 +23,10 @@ path = "fuzz_targets/rtp_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rtcp_compound_packet"
+path = "fuzz_targets/rtcp_compound_packet.rs"
+test = false
+doc = false
+bench = false
