@@ -44,6 +44,11 @@ pub enum Error {
     IncompleteReportBlock,
     /// There are more than 31 report blocks.
     TooManyReportBlocks,
+    /// An octet between the end of an SDES item list and the next 32-bit
+    /// boundary is not null.
+    NonNullSdesPadding,
+    /// There are more than 31 SDES chunks.
+    TooManySdesChunks,
 }
 
 impl fmt::Display for Error {
@@ -79,6 +84,10 @@ impl fmt::Display for Error {
                 "the report blocks are not a whole number of 24-octet blocks"
             }
             Self::TooManyReportBlocks => "there are more than 31 report blocks",
+            Self::NonNullSdesPadding => {
+                "an octet between the end of an SDES item list and the next 32-bit boundary is not null"
+            }
+            Self::TooManySdesChunks => "there are more than 31 SDES chunks",
         })
     }
 }
@@ -175,6 +184,14 @@ mod tests {
             (
                 Error::TooManyReportBlocks,
                 "there are more than 31 report blocks",
+            ),
+            (
+                Error::NonNullSdesPadding,
+                "an octet between the end of an SDES item list and the next 32-bit boundary is not null",
+            ),
+            (
+                Error::TooManySdesChunks,
+                "there are more than 31 SDES chunks",
             ),
         ] {
             assert_eq!(format!("{error}"), text);

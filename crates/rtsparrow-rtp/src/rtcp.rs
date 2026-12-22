@@ -9,4 +9,6 @@ pub use report::{
     CumulativeLost, ExtendedSequenceNumber, ReceiverReport, ReportBlock, ReportBlocks,
     ReportBlocksBuf, ReportBlocksIter, SenderInformation, SenderReport,
 };
-pub use sdes::{SdesItem, SdesItemType};
+pub use sdes::{
+    SdesChunk, SdesChunks, SdesChunksIter, SdesItem, SdesItemType, SdesItems, SdesItemsIter,
+};

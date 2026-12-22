@@ -71,6 +71,11 @@ impl<'a> Reader<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
+    /// The number of octets read.
+    pub(crate) const fn position(&self) -> usize {
+        self.pos
+    }
+
     /// The octets not yet read.
     pub(crate) fn as_slice(&self) -> &'a [u8] {
         // Not `expect`, although `pos` never exceeds the length: if that broke,
@@ -222,6 +227,25 @@ mod tests {
         assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEnd));
         assert_eq!(r.read_u8(), Ok(4));
         assert_eq!(r.read_u8(), Err(DecodeError::UnexpectedEnd));
+    }
+
+    #[test]
+    fn reader_position_counts_the_octets_read() {
+        let mut r = Reader::new(&[0; 10]);
+        assert_eq!(r.position(), 0);
+        assert_eq!(r.read_u8(), Ok(0));
+        assert_eq!(r.position(), 1);
+        assert_eq!(r.read_u16(), Ok(0));
+        assert_eq!(r.position(), 3);
+        assert_eq!(r.read_u32(), Ok(0));
+        assert_eq!(r.position(), 7);
+        assert_eq!(r.read_slice(2), Ok([0, 0].as_slice()));
+        assert_eq!(r.position(), 9);
+        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.read_slice(2), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.position(), 9);
+        assert_eq!(r.read_array(), Ok(&[0]));
+        assert_eq!(r.position(), 10);
     }
 
     #[test]
