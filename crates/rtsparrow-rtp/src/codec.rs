@@ -109,10 +109,14 @@ impl<'a> Writer<'a> {
         self.write_slice(&value.to_be_bytes())
     }
 
+    /// The octets not yet written.
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.get_mut(self.pos..).unwrap_or(&mut [])
+    }
+
     pub(crate) fn write_slice(&mut self, slice: &[u8]) -> Result<(), EncodeError> {
-        self.buf
-            .get_mut(self.pos..)
-            .and_then(|unfilled| unfilled.get_mut(..slice.len()))
+        self.as_mut_slice()
+            .get_mut(..slice.len())
             .ok_or(EncodeError::BufferTooSmall)?
             .copy_from_slice(slice);
         self.pos = self.pos.saturating_add(slice.len());
@@ -120,9 +124,8 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn write_zeros(&mut self, len: usize) -> Result<(), EncodeError> {
-        self.buf
-            .get_mut(self.pos..)
-            .and_then(|unfilled| unfilled.get_mut(..len))
+        self.as_mut_slice()
+            .get_mut(..len)
             .ok_or(EncodeError::BufferTooSmall)?
             .fill(0);
         self.pos = self.pos.saturating_add(len);
