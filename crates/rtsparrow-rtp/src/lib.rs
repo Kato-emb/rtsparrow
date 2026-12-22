@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod codec;
 mod error;
+pub mod ntp;
 pub mod rtp;
 mod ssrc;
 
