@@ -109,32 +109,22 @@ impl<'a> Writer<'a> {
         self.write_slice(&value.to_be_bytes())
     }
 
-    /// The first `len` octets of the unfilled part of the buffer.
-    fn unfilled_mut(&mut self, len: usize) -> Result<&mut [u8], EncodeError> {
+    pub(crate) fn write_slice(&mut self, slice: &[u8]) -> Result<(), EncodeError> {
         self.buf
             .get_mut(self.pos..)
-            .and_then(|rest| rest.get_mut(..len))
-            .ok_or(EncodeError::BufferTooSmall)
-    }
-
-    pub(crate) fn write_slice(&mut self, slice: &[u8]) -> Result<(), EncodeError> {
-        let unfilled = self.unfilled_mut(slice.len())?;
-        // `copy_from_slice` panics if the lengths differ, and no signature shows
-        // that they are equal.
-        if unfilled.len() != slice.len() {
-            return Err(EncodeError::BufferTooSmall);
-        }
-        unfilled.copy_from_slice(slice);
+            .and_then(|unfilled| unfilled.get_mut(..slice.len()))
+            .ok_or(EncodeError::BufferTooSmall)?
+            .copy_from_slice(slice);
         self.pos = self.pos.saturating_add(slice.len());
         Ok(())
     }
 
     pub(crate) fn write_zeros(&mut self, len: usize) -> Result<(), EncodeError> {
-        let unfilled = self.unfilled_mut(len)?;
-        if unfilled.len() != len {
-            return Err(EncodeError::BufferTooSmall);
-        }
-        unfilled.fill(0);
+        self.buf
+            .get_mut(self.pos..)
+            .and_then(|unfilled| unfilled.get_mut(..len))
+            .ok_or(EncodeError::BufferTooSmall)?
+            .fill(0);
         self.pos = self.pos.saturating_add(len);
         Ok(())
     }
