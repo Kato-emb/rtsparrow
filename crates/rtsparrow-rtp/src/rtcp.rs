@@ -2,4 +2,4 @@
 
 mod packet;
 
-pub use packet::{Packet, PacketType};
+pub use packet::{CompoundPacket, CompoundPacketIter, Packet, PacketType};

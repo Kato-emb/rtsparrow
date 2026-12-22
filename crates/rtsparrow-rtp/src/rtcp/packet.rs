@@ -1,5 +1,8 @@
 //! The part that every RTCP packet has in common (RFC 3550 §6.1 and §6.4.1).
 
+use core::fmt;
+use core::iter::FusedIterator;
+
 use crate::Error;
 use crate::codec::{Decode, Encode, Reader, Writer};
 
@@ -105,10 +108,11 @@ impl Encode for Header {
 
 /// An RTCP packet of any packet type (RFC 3550 §6.1).
 ///
-/// A received packet is read as a `Packet` first, because its packet type is
-/// not known before. A type for the packets of one packet type converts from it
-/// with [`TryFrom`]. A packet whose packet type this crate does not know stays
-/// a `Packet`, for the caller to ignore or to read.
+/// A received packet comes out of a [`CompoundPacket`] as a `Packet` first,
+/// because its packet type is not known before. A type for the packets of one
+/// packet type converts from it with [`TryFrom`]. A packet whose packet type
+/// this crate does not know stays a `Packet`, for the caller to ignore or to
+/// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
     /// The packet type.
@@ -235,11 +239,112 @@ impl Encode for Packet<'_> {
     }
 }
 
+/// A compound RTCP packet: the RTCP packets of one datagram, one or more
+/// (RFC 3550 §6.1).
+///
+/// It holds the octets of the wire format. Of each packet, the version, the
+/// length and the count of padding octets are checked, so iterating over the
+/// packets does not fail.
+///
+/// Not checked are the content of each packet, which depends on its type, and
+/// the combination of the packets: that there are at least two, that the first
+/// is a report packet, that an SDES packet with a CNAME item is included, and
+/// that only the last has padding.
+#[derive(PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct CompoundPacket([u8]);
+
+impl CompoundPacket {
+    /// Checks that `bytes` is a sequence of RTCP packets and borrows it as one.
+    ///
+    /// # Errors
+    ///
+    /// The packets are checked one after another. For each, in the order of the
+    /// checks:
+    ///
+    /// - [`Error::UnsupportedVersion`] if the version is not 2.
+    /// - [`Error::UnexpectedEnd`] if `bytes` ends within the header or before the
+    ///   length of the packet, or if the padding bit is set and no octet follows
+    ///   the header. Empty input fails with this error too: a compound packet has
+    ///   at least one packet.
+    /// - [`Error::MissingPadding`] if the padding bit is set and the count of
+    ///   padding octets is zero.
+    /// - [`Error::IncompletePaddingWord`] if that count is not a multiple of
+    ///   four.
+    /// - [`Error::TooManyPaddingOctets`] if that count exceeds the octets after
+    ///   the header.
+    pub fn from_bytes(bytes: &[u8]) -> Result<&CompoundPacket, Error> {
+        let mut r = Reader::new(bytes);
+        loop {
+            Packet::decode(&mut r)?;
+            if r.remaining() == 0 {
+                return Ok(Self::from_bytes_unchecked(bytes));
+            }
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "a reference to a dynamically sized type over octets can only be made by a cast"
+    )]
+    const fn from_bytes_unchecked(bytes: &[u8]) -> &CompoundPacket {
+        // SAFETY: `CompoundPacket` is `#[repr(transparent)]` over `[u8]`, so the
+        // two references have the same layout and the same validity. Without that
+        // attribute this cast is unsound. The lifetime is that of `bytes`.
+        unsafe { &*(core::ptr::from_ref(bytes) as *const CompoundPacket) }
+    }
+
+    /// The octets of the wire format.
+    pub const fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Iterates over the packets in the order of the wire format.
+    pub fn iter(&self) -> CompoundPacketIter<'_> {
+        CompoundPacketIter {
+            r: Reader::new(&self.0),
+        }
+    }
+}
+
+// Not derived: that would print the octets, and this type exists to read them
+// as packets.
+impl fmt::Debug for CompoundPacket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> IntoIterator for &'a CompoundPacket {
+    type Item = Packet<'a>;
+    type IntoIter = CompoundPacketIter<'a>;
+
+    fn into_iter(self) -> CompoundPacketIter<'a> {
+        self.iter()
+    }
+}
+
+/// An iterator over the packets of a [`CompoundPacket`].
+#[derive(Debug, Clone)]
+pub struct CompoundPacketIter<'a> {
+    r: Reader<'a>,
+}
+
+impl<'a> Iterator for CompoundPacketIter<'a> {
+    type Item = Packet<'a>;
+
+    fn next(&mut self) -> Option<Packet<'a>> {
+        Packet::decode(&mut self.r).ok()
+    }
+}
+
+impl FusedIterator for CompoundPacketIter<'_> {}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
 
-    use std::vec;
+    use std::{format, vec};
 
     use super::*;
 
@@ -460,5 +565,94 @@ mod tests {
             ..minimal()
         };
         assert_eq!(packet.to_vec(), Err(Error::CountTooLarge));
+    }
+
+    /// An empty receiver report and a goodbye with one source.
+    #[rustfmt::skip]
+    const TWO_PACKETS: [u8; 16] = [
+        0x80, 0xc9, 0x00, 0x01,
+        0x12, 0x34, 0x56, 0x78,
+        0x81, 0xcb, 0x00, 0x01,
+        0x9a, 0xbc, 0xde, 0xf0,
+    ];
+
+    fn two_packets() -> [Packet<'static>; 2] {
+        [
+            Packet {
+                packet_type: PacketType::RECEIVER_REPORT,
+                count: 0,
+                body: &[0x12, 0x34, 0x56, 0x78],
+                padding: 0,
+            },
+            Packet {
+                packet_type: PacketType::GOODBYE,
+                count: 1,
+                body: &[0x9a, 0xbc, 0xde, 0xf0],
+                padding: 0,
+            },
+        ]
+    }
+
+    #[test]
+    fn compound_packet_reads_its_packets_in_order_and_stays_exhausted() {
+        let compound = CompoundPacket::from_bytes(&TWO_PACKETS).unwrap();
+        assert_eq!(compound.as_bytes(), TWO_PACKETS);
+
+        let [first, second] = two_packets();
+        let mut iter = compound.iter();
+        assert_eq!(iter.next(), Some(first));
+        assert_eq!(iter.next(), Some(second));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn compound_packet_takes_a_single_packet() {
+        let compound = CompoundPacket::from_bytes(&FULL).unwrap();
+        assert!(compound.iter().eq([full()]));
+    }
+
+    #[test]
+    fn compound_packet_is_iterated_by_reference() {
+        let mut expected = two_packets().into_iter();
+        for packet in CompoundPacket::from_bytes(&TWO_PACKETS).unwrap() {
+            assert_eq!(Some(packet), expected.next());
+        }
+        assert_eq!(expected.next(), None);
+    }
+
+    #[test]
+    fn compound_packet_debug_shows_packets() {
+        let compound = CompoundPacket::from_bytes(&TWO_PACKETS).unwrap();
+        assert_eq!(
+            format!("{compound:?}"),
+            "[Packet { packet_type: PacketType(201), count: 0, body: [18, 52, 86, 120], padding: 0 }, \
+             Packet { packet_type: PacketType(203), count: 1, body: [154, 188, 222, 240], padding: 0 }]"
+        );
+    }
+
+    #[test]
+    fn compound_packet_rejects_every_length_but_that_of_whole_packets() {
+        for len in (0..TWO_PACKETS.len()).filter(|&len| len != 8) {
+            assert_eq!(
+                CompoundPacket::from_bytes(TWO_PACKETS.get(..len).unwrap()),
+                Err(Error::UnexpectedEnd),
+                "{len} octets"
+            );
+        }
+    }
+
+    #[test]
+    fn compound_packet_checks_the_version_of_every_packet() {
+        for octets in [
+            &[0x40, 0, 0, 0, 0x80, 0, 0, 0][..],
+            &[0x80, 0, 0, 0, 0x40, 0, 0, 0],
+            &[0x80, 0, 0, 0, 0x40],
+        ] {
+            assert_eq!(
+                CompoundPacket::from_bytes(octets),
+                Err(Error::UnsupportedVersion)
+            );
+        }
     }
 }
