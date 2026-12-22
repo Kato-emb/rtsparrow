@@ -92,7 +92,8 @@ little_endian_bytes = "deny"
 iter_over_hash_type = "deny"
 
 # No I/O, clock or sleep in the tests of a library crate: the library itself is
-# no_std and cannot name them, but its tests link std and could. The list is
+# no_std and cannot name them, but its tests link std and could. No
+# conversion between integers and octets outside `codec` either. The list is
 # `disallowed-methods` in clippy.toml.
 disallowed_methods = "deny"
 
