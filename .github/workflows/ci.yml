@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test
+      - run: cargo test --all-features
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: *checkout
+      - name: Install the toolchain named by rust-version
+        run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].rust_version')
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - run: cargo check --all-targets
+      - run: cargo check --all-targets --all-features
+
+  no_std:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+      - run: cargo check --target thumbv7em-none-eabihf
+      - run: cargo check --target thumbv7em-none-eabihf --features alloc
+
+  # The one required status check. `always()` because a skipped job counts as
+  # passed, so without it a failure above would not block the merge.
+  ci:
+    if: always()
+    needs: [fmt, clippy, test, msrv, no_std]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
