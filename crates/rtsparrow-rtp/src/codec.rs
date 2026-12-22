@@ -109,31 +109,33 @@ impl<'a> Writer<'a> {
         self.write_slice(&value.to_be_bytes())
     }
 
-    /// Advances over the next `len` octets and returns them to be filled in.
-    fn take_mut(&mut self, len: usize) -> Result<&mut [u8], EncodeError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(EncodeError::BufferTooSmall)?;
-        let slice = self
-            .buf
-            .get_mut(self.pos..end)
-            .ok_or(EncodeError::BufferTooSmall)?;
-        self.pos = end;
-        Ok(slice)
+    /// The next `len` octets, to be filled in. Does not move the position.
+    fn next_mut(&mut self, len: usize) -> Result<&mut [u8], EncodeError> {
+        self.buf
+            .get_mut(self.pos..)
+            .and_then(|rest| rest.get_mut(..len))
+            .ok_or(EncodeError::BufferTooSmall)
     }
 
     pub(crate) fn write_slice(&mut self, slice: &[u8]) -> Result<(), EncodeError> {
-        // Not `copy_from_slice`: it panics if the lengths differ, and that they
-        // are equal rests on `take_mut`, not on a signature.
-        for (to, from) in self.take_mut(slice.len())?.iter_mut().zip(slice) {
-            *to = *from;
+        let next = self.next_mut(slice.len())?;
+        // `copy_from_slice` panics if the lengths differ, and no signature shows
+        // that they are equal.
+        if next.len() != slice.len() {
+            return Err(EncodeError::BufferTooSmall);
         }
+        next.copy_from_slice(slice);
+        self.pos = self.pos.saturating_add(slice.len());
         Ok(())
     }
 
     pub(crate) fn write_zeros(&mut self, len: usize) -> Result<(), EncodeError> {
-        self.take_mut(len)?.fill(0);
+        let next = self.next_mut(len)?;
+        if next.len() != len {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        next.fill(0);
+        self.pos = self.pos.saturating_add(len);
         Ok(())
     }
 
