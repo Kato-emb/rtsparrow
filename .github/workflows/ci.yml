@@ -54,7 +54,6 @@ jobs:
             cargo llvm-cov report --show-missing-lines
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          cat "$GITHUB_STEP_SUMMARY"
 
   msrv:
     runs-on: ubuntu-24.04
