@@ -6,3 +6,9 @@
 extern crate alloc;
 
 mod codec;
+mod error;
+pub mod rtp;
+mod ssrc;
+
+pub use error::Error;
+pub use ssrc::SsrcIdentifier;
