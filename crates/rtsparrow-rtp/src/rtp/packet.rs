@@ -222,14 +222,14 @@ mod tests {
 
     #[rustfmt::skip]
     const FULL: [u8; 30] = [
-        0xb1, 0xe0, 0x12, 0x34, // V=2 P=1 X=1 CC=1, M=1 PT=96, sequence number
-        0x56, 0x78, 0x9a, 0xbc, // timestamp
-        0xde, 0xf0, 0x11, 0x22, // SSRC
-        0x33, 0x44, 0x55, 0x66, // CSRC
-        0x77, 0x88, 0x00, 0x01, // defined by profile, length
-        0x99, 0xaa, 0xbb, 0xcc, // header extension
-        0xdd, 0xee, 0xff, // payload
-        0x00, 0x00, 0x03, // padding
+        0xb1, 0xe0, 0x12, 0x34,
+        0x56, 0x78, 0x9a, 0xbc,
+        0xde, 0xf0, 0x11, 0x22,
+        0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88, 0x00, 0x01,
+        0x99, 0xaa, 0xbb, 0xcc,
+        0xdd, 0xee, 0xff,
+        0x00, 0x00, 0x03,
     ];
 
     fn minimal() -> Packet<'static> {
@@ -278,8 +278,8 @@ mod tests {
         #[rustfmt::skip]
         let octets = [
             0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0xbe, 0xde, 0x00, 0x00, // defined by profile, length
-            0x01, // payload
+            0xbe, 0xde, 0x00, 0x00,
+            0x01,
         ];
         let expected = Packet {
             extension: Some(HeaderExtension {
@@ -300,7 +300,7 @@ mod tests {
             0, 0, 0, 1,  0, 0, 0, 2,  0, 0, 0, 3,  0, 0, 0, 4,  0, 0, 0, 5,
             0, 0, 0, 6,  0, 0, 0, 7,  0, 0, 0, 8,  0, 0, 0, 9,  0, 0, 0, 10,
             0, 0, 0, 11, 0, 0, 0, 12, 0, 0, 0, 13, 0, 0, 0, 14, 0, 0, 0, 15,
-            0xff, // payload
+            0xff,
         ];
         let packet = Packet::from_bytes(&octets).unwrap();
         assert!(packet.csrc_list.iter().map(SsrcIdentifier::get).eq(1..=15));
@@ -341,9 +341,9 @@ mod tests {
         #[rustfmt::skip]
         let header = [
             0x91, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, // CSRC
-            0, 0, 0, 1, // defined by profile, length
-            0, 0, 0, 0, // header extension
+            0, 0, 0, 0,
+            0, 0, 0, 1,
+            0, 0, 0, 0,
         ];
         assert!(Packet::from_bytes(&header).is_ok());
         for len in 0..header.len() {
