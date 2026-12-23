@@ -11,5 +11,5 @@ pub use report::{
 };
 pub use sdes::{
     SdesChunk, SdesChunks, SdesChunksBuf, SdesChunksIter, SdesItem, SdesItemType, SdesItems,
-    SdesItemsIter, SourceDescription,
+    SdesItemsIter, SdesPrivateExtension, SourceDescription,
 };

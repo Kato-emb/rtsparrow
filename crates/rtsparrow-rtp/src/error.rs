@@ -51,6 +51,8 @@ pub enum Error {
     TooManySdesChunks,
     /// The text of an SDES item has more than 255 octets.
     SdesTextTooLong,
+    /// The SDES item type is not that of the item being read.
+    UnexpectedSdesItemType,
 }
 
 impl fmt::Display for Error {
@@ -91,6 +93,9 @@ impl fmt::Display for Error {
             }
             Self::TooManySdesChunks => "there are more than 31 SDES chunks",
             Self::SdesTextTooLong => "the text of an SDES item has more than 255 octets",
+            Self::UnexpectedSdesItemType => {
+                "the SDES item type is not that of the item being read"
+            }
         })
     }
 }
@@ -199,6 +204,10 @@ mod tests {
             (
                 Error::SdesTextTooLong,
                 "the text of an SDES item has more than 255 octets",
+            ),
+            (
+                Error::UnexpectedSdesItemType,
+                "the SDES item type is not that of the item being read",
             ),
         ] {
             assert_eq!(format!("{error}"), text);
