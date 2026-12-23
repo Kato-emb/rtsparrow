@@ -22,9 +22,9 @@ impl ClockRate {
     /// It is zero if the clock rate is zero.
     pub const fn ticks(self, duration: Duration) -> u32 {
         let rate = self.0 as u64;
-        // Not the whole seconds: their product with the clock rate can overflow
-        // a `u64`. The high bits do not change the result modulo 2^32.
-        let from_secs = (duration.as_secs() & 0xffff_ffff).wrapping_mul(rate);
+        // Not `saturating_mul`: if the product overflows, only wrapping keeps its
+        // low 32 bits.
+        let from_secs = duration.as_secs().wrapping_mul(rate);
         let from_nanos = (duration.subsec_nanos() as u64).wrapping_mul(rate) / NANOS_PER_SEC;
         (from_secs.wrapping_add(from_nanos) & 0xffff_ffff) as u32
     }
