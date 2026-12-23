@@ -1,3 +1,6 @@
+use core::net::SocketAddr;
+
+use super::linear_map::LinearMap;
 use super::member::Member;
 use crate::SsrcIdentifier;
 
@@ -7,179 +10,76 @@ use crate::SsrcIdentifier;
 /// The SSRC identifier of this participant is not in the table; the caller must
 /// not insert it.
 ///
-/// The table holds at most `N` members. A search is linear: it looks at all `N`
-/// entries in the worst case.
-///
 /// A full table takes no new member. This is provisional: members beyond the
 /// capacity are missing from the count of members.
-#[derive(Debug)]
-pub(crate) struct MemberTable<const N: usize> {
-    entries: [Option<(SsrcIdentifier, Member)>; N],
-}
+pub(crate) type MemberTable<const N: usize> = LinearMap<SsrcIdentifier, Entry, N>;
 
-impl<const N: usize> MemberTable<N> {
-    /// Creates an empty table.
-    pub(crate) const fn new() -> Self {
-        Self { entries: [None; N] }
-    }
-
-    /// The member with the SSRC or CSRC identifier `ssrc`, or `None` if it is
-    /// not in the table.
-    pub(crate) fn get_mut(&mut self, ssrc: SsrcIdentifier) -> Option<&mut Member> {
-        self.entries
-            .iter_mut()
-            .flatten()
-            .find(|(key, _)| *key == ssrc)
-            .map(|(_, member)| member)
-    }
-
-    /// Adds a member to the table (RFC 3550 §6.3.3).
+/// A table entry: the source transport addresses for an SSRC or CSRC
+/// identifier, "along with other state for that source" (RFC 3550 §8.2).
+///
+/// The addresses are not part of [`Member`]: a packet whose source transport
+/// address does not match the one saved here is not from the member, so it must
+/// not reach `member`. The caller compares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// The source transport address of the first RTP packet received with the
+    /// identifier, or `None` if only RTCP packets have been received with it.
     ///
-    /// Returns `Ok(None)` if `ssrc` was not in the table. If it was, `member`
-    /// replaces the member there, which is returned as `Ok(Some(_))`.
-    ///
-    /// # Errors
-    ///
-    /// Gives `ssrc` and `member` back if `ssrc` is not in the table and the
-    /// table is full.
-    pub(crate) fn insert(
-        &mut self,
-        ssrc: SsrcIdentifier,
-        member: Member,
-    ) -> Result<Option<Member>, (SsrcIdentifier, Member)> {
-        // Not looking for a free entry first: a replacement needs none, so it must
-        // not fail when the table is full.
-        if let Some(existing) = self.get_mut(ssrc) {
-            return Ok(Some(core::mem::replace(existing, member)));
-        }
-        match self.entries.iter_mut().find(|entry| entry.is_none()) {
-            Some(entry) => {
-                *entry = Some((ssrc, member));
-                Ok(None)
-            }
-            None => Err((ssrc, member)),
-        }
-    }
-
-    /// Removes the members for which `f` returns `false` (RFC 3550 §6.3.5).
-    pub(crate) fn retain(&mut self, mut f: impl FnMut(&SsrcIdentifier, &mut Member) -> bool) {
-        for entry in &mut self.entries {
-            // Not `if let ... && ...`: let chains do not compile on Rust 1.85, the
-            // minimum supported version.
-            let keep = match entry {
-                Some((ssrc, member)) => f(ssrc, member),
-                None => true,
-            };
-            if !keep {
-                *entry = None;
-            }
-        }
-    }
-
-    /// The members in the table with their SSRC or CSRC identifiers, in no
-    /// particular order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&SsrcIdentifier, &Member)> {
-        self.entries
-            .iter()
-            .flatten()
-            .map(|(ssrc, member)| (ssrc, member))
-    }
+    /// For a CSRC identifier, it is the address of the mixer that sent the
+    /// packet.
+    pub(crate) rtp_address: Option<SocketAddr>,
+    /// The source transport address of the first RTCP packet received with the
+    /// identifier, or `None` if only RTP packets have been received with it.
+    pub(crate) rtcp_address: Option<SocketAddr>,
+    /// The other state for the source.
+    pub(crate) member: Member,
 }
 
 #[cfg(test)]
 mod tests {
+    use core::net::{IpAddr, Ipv4Addr};
     use core::time::Duration;
 
     use super::*;
     use crate::session::Instant;
 
     const SSRC_1: SsrcIdentifier = SsrcIdentifier::new(1);
-    const SSRC_2: SsrcIdentifier = SsrcIdentifier::new(2);
-    const SSRC_3: SsrcIdentifier = SsrcIdentifier::new(3);
+
+    const ADDRESS_A: SocketAddr = address(1, 5004);
+    const ADDRESS_B: SocketAddr = address(2, 5004);
+    const ADDRESS_C: SocketAddr = address(1, 5005);
+
+    const fn address(host: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)), port)
+    }
 
     const fn at(ms: u64) -> Instant {
         Instant::new(Duration::from_millis(ms))
     }
 
-    /// A table of capacity 2 with SSRC 1, created at 1 ms, and SSRC 2, created
-    /// at 2 ms.
-    fn full() -> MemberTable<2> {
-        let mut table = MemberTable::new();
-        assert_eq!(table.insert(SSRC_1, Member::new(at(1))), Ok(None));
-        assert_eq!(table.insert(SSRC_2, Member::new(at(2))), Ok(None));
-        table
+    /// An entry created on receipt of an RTP packet from `from`.
+    const fn entry(from: SocketAddr, arrival: Instant) -> Entry {
+        Entry {
+            rtp_address: Some(from),
+            rtcp_address: None,
+            member: Member::new(arrival),
+        }
     }
 
-    #[test]
-    fn a_new_table_is_empty() {
-        let mut table = MemberTable::<2>::new();
-        assert_eq!(table.iter().count(), 0);
-        assert_eq!(table.get_mut(SSRC_1), None);
-    }
-
-    #[test]
-    fn an_inserted_member_is_found_by_its_ssrc() {
-        let mut table = MemberTable::<2>::new();
-        assert_eq!(table.insert(SSRC_1, Member::new(at(0))), Ok(None));
-        table.get_mut(SSRC_1).unwrap().handle_cname(at(0));
-        assert!(table.get_mut(SSRC_1).unwrap().is_valid());
-        assert_eq!(table.get_mut(SSRC_2), None);
-    }
-
-    #[test]
-    fn inserting_an_ssrc_again_replaces_the_member() {
-        let (first, mut second) = (Member::new(at(0)), Member::new(at(20)));
-        let mut table = MemberTable::<2>::new();
-        assert_eq!(table.insert(SSRC_1, first), Ok(None));
-        assert_eq!(table.insert(SSRC_1, second), Ok(Some(first)));
-        assert_eq!(table.iter().count(), 1);
-        assert_eq!(table.get_mut(SSRC_1), Some(&mut second));
-    }
-
-    #[test]
-    fn a_full_table_gives_a_new_member_back() {
-        let mut table = full();
-        let member = Member::new(at(3));
-        assert_eq!(table.insert(SSRC_3, member), Err((SSRC_3, member)));
-        assert!(table.iter().eq([
-            (&SSRC_1, &Member::new(at(1))),
-            (&SSRC_2, &Member::new(at(2))),
-        ]));
-    }
-
-    #[test]
-    fn a_full_table_replaces_a_member() {
-        let mut table = full();
-        let mut member = Member::new(at(3));
-        assert_eq!(table.insert(SSRC_2, member), Ok(Some(Member::new(at(2)))));
-        assert_eq!(table.get_mut(SSRC_2), Some(&mut member));
-    }
-
-    #[test]
-    fn a_removed_member_makes_room() {
-        let mut table = full();
-        table.retain(|ssrc, _| *ssrc != SSRC_1);
-        assert_eq!(table.get_mut(SSRC_1), None);
-        assert_eq!(table.insert(SSRC_3, Member::new(at(3))), Ok(None));
-        assert!(table.iter().map(|(ssrc, _)| *ssrc).eq([SSRC_3, SSRC_2]));
-    }
-
-    #[test]
-    fn retain_can_change_the_members_it_keeps() {
-        let mut table = full();
-        table.retain(|_, member| {
-            member.handle_cname(at(20));
-            true
-        });
-        assert_eq!(table.iter().count(), 2);
-        assert!(table.iter().all(|(_, member)| member.is_valid()));
-    }
-
-    #[test]
-    fn a_table_of_capacity_zero_takes_no_member() {
-        let mut table = MemberTable::<0>::new();
-        let member = Member::new(at(0));
-        assert_eq!(table.insert(SSRC_1, member), Err((SSRC_1, member)));
+    /// The procedure of RFC 3550 §8.2 for the SSRC identifier of an RTP packet
+    /// that is not the participant's own. Returns whether the packet is
+    /// processed further.
+    fn check_rtp_address(table: &mut MemberTable<2>, from: SocketAddr, arrival: Instant) -> bool {
+        let Some(entry) = table.get_mut(&SSRC_1) else {
+            return table.insert(SSRC_1, entry(from, arrival)).is_ok();
+        };
+        match entry.rtp_address {
+            None => {
+                entry.rtp_address = Some(from);
+                true
+            }
+            Some(saved) => saved == from,
+        }
     }
 
     #[test]
@@ -187,12 +87,37 @@ mod tests {
         let mut table = MemberTable::<2>::new();
         for (arrival_ms, valid) in [(0, false), (20, true)] {
             let arrival = at(arrival_ms);
-            if let Some(member) = table.get_mut(SSRC_1) {
-                member.handle_csrc(arrival);
+            if let Some(entry) = table.get_mut(&SSRC_1) {
+                entry.member.handle_csrc(arrival);
             } else {
-                assert_eq!(table.insert(SSRC_1, Member::new(arrival)), Ok(None));
+                assert_eq!(table.insert(SSRC_1, entry(ADDRESS_A, arrival)), Ok(None));
             }
-            assert_eq!(table.get_mut(SSRC_1).unwrap().is_valid(), valid);
+            assert_eq!(table.get_mut(&SSRC_1).unwrap().member.is_valid(), valid);
         }
+    }
+
+    #[test]
+    fn an_entry_keeps_the_address_of_the_first_packet() {
+        let mut table = MemberTable::<2>::new();
+        assert!(check_rtp_address(&mut table, ADDRESS_A, at(0)));
+        assert!(check_rtp_address(&mut table, ADDRESS_A, at(20)));
+        assert!(!check_rtp_address(&mut table, ADDRESS_B, at(40)));
+        let entry = table.get_mut(&SSRC_1).unwrap();
+        assert_eq!(entry.rtp_address, Some(ADDRESS_A));
+        assert_eq!(entry.rtcp_address, None);
+    }
+
+    #[test]
+    fn an_entry_can_be_changed_in_the_table() {
+        let mut table = MemberTable::<2>::new();
+        assert_eq!(table.insert(SSRC_1, entry(ADDRESS_A, at(0))), Ok(None));
+        let entry = table.get_mut(&SSRC_1).unwrap();
+        entry.rtcp_address = Some(ADDRESS_C);
+        entry.member.handle_cname(at(20));
+
+        let (_, entry) = table.iter().next().unwrap();
+        assert_eq!(entry.rtp_address, Some(ADDRESS_A));
+        assert_eq!(entry.rtcp_address, Some(ADDRESS_C));
+        assert!(entry.member.is_valid());
     }
 }
