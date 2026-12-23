@@ -1407,7 +1407,7 @@ mod tests {
         let after = joined(&participant);
         assert_eq!(after.pmembers, 1);
         assert_eq!(after.tn, at_nanos(25_000_000_001));
-        // One fifth of the time since tp, which was 0 seconds.
+        // Rounding down four fifths of the elapsed time would put tp one nanosecond too early.
         assert_eq!(after.tp, at_nanos(20_000_000_001));
     }
 
