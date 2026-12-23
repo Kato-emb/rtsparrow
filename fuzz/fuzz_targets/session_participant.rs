@@ -10,7 +10,11 @@
 //! with its error, or when the first packet is not a report.
 //!
 //! For a time, checks that the next timeout is later than it if the first RTCP
-//! packet was scheduled and the participant had the random numbers it needs.
+//! packet was scheduled and the participant had the random numbers it needs. Then
+//! asks for the compound RTCP packet to transmit, with a buffer as long as the
+//! content of the record. Checks that what is written is a compound RTCP packet that
+//! starts with a receiver report, that there is nothing more to transmit after it,
+//! and that the only error is that the buffer is too small.
 //!
 //! After every record, checks that there is a next timeout.
 //!
@@ -20,8 +24,8 @@
 //! octet with the milliseconds since the previous record, one octet with the length
 //! of the content, and the content. The content is the packet, or the random number
 //! in its first four octets, with zeros for those missing. A time is that of the
-//! record, and its content is not used. The input ends at the first record that is
-//! not complete.
+//! record, and only the length of its content is used. The input ends at the first
+//! record that is not complete.
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -99,6 +103,19 @@ fuzz_target!(|data: &[u8]| {
                 scheduled = random;
                 if expires {
                     assert!(participant.poll_timeout().unwrap() > arrival);
+                }
+
+                let mut buf = [0; u8::MAX as usize];
+                let buf = &mut buf[..octets.len()];
+                match participant.poll_transmit(buf) {
+                    Ok(Some(len)) => {
+                        let compound = expected_compound(&buf[..len]).unwrap();
+                        let first = compound.iter().next().unwrap().packet_type;
+                        assert_eq!(first, PacketType::RECEIVER_REPORT);
+                        assert_eq!(participant.poll_transmit(buf), Ok(None));
+                    }
+                    Ok(None) => {}
+                    Err(error) => assert_eq!(error, Error::BufferTooSmall),
                 }
             }
             _ => {
