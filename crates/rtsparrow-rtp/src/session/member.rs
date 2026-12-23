@@ -107,18 +107,21 @@ impl Member {
         counted
     }
 
-    /// Handles another appearance of the member in the CSRC list of an RTP
-    /// data packet (RFC 3550 §6.3.3).
+    /// Handles the appearance of the member in the CSRC list of a validated RTP
+    /// packet (RFC 3550 §6.3.3).
     ///
-    /// The first appearance creates the entry with [`new`](Self::new) alone.
+    /// A member that is not yet valid becomes valid: this is another packet that
+    /// carries its identifier, whether the earlier one carried it as the SSRC or
+    /// as a CSRC (RFC 3550 §6.2.1). Do not call it for the packet that created
+    /// the entry; [`new`](Self::new) is enough there.
     pub(crate) fn handle_csrc(&mut self, arrival: Instant) {
-        self.state = self.state.handle_csrc(&mut self.context, arrival);
+        self.state = self.state.validate(&mut self.context, arrival);
     }
 
     /// Handles an SDES chunk that contains the CNAME of the member
     /// (RFC 3550 §6.2.1).
     pub(crate) fn handle_cname(&mut self, arrival: Instant) {
-        self.state = self.state.handle_cname(&mut self.context, arrival);
+        self.state = self.state.validate(&mut self.context, arrival);
     }
 
     /// Handles a BYE packet from the member (RFC 3550 §6.2.1).
@@ -196,14 +199,6 @@ impl State {
             // from its BYE packet, and a packet that arrives late must not move that.
             Self::Left(_) => (self, false),
         }
-    }
-
-    fn handle_csrc(self, context: &mut Context, arrival: Instant) -> Self {
-        self.validate(context, arrival)
-    }
-
-    fn handle_cname(self, context: &mut Context, arrival: Instant) -> Self {
-        self.validate(context, arrival)
     }
 
     fn handle_bye(self, arrival: Instant) -> Self {
@@ -373,6 +368,16 @@ mod tests {
         assert!(!member.is_active_sender(at(20), SENDER_TIMEOUT));
         assert!(!member.is_timed_out(at(25_020), MEMBER_TIMEOUT));
         assert!(member.is_timed_out(at(25_021), MEMBER_TIMEOUT));
+    }
+
+    #[test]
+    fn a_first_appearance_as_a_csrc_after_an_rtp_packet_makes_a_member_valid() {
+        let mut member = Member::new(SSRC, at(0));
+        assert!(!receive(&mut member, 0, 10));
+        assert!(!member.is_valid());
+        member.handle_csrc(at(20));
+        assert!(member.is_valid());
+        assert!(!member.is_active_sender(at(20), SENDER_TIMEOUT));
     }
 
     #[test]
