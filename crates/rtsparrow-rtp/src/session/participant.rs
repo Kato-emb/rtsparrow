@@ -471,10 +471,10 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// packets, so that all sources are reported in turn (RFC 3550 §6.4). Make `buf`
     /// as long as the largest packet that the network path takes.
     ///
-    /// After [`leave`](Self::leave), the compound packet is a receiver report without
-    /// blocks, the SDES packet, and a BYE packet with the SSRC identifier of the
-    /// participant: 8 octets more than the smallest compound packet before that. The
-    /// participant has left the session once it is written.
+    /// After [`leave`](Self::leave), the compound packet also has a BYE packet with
+    /// the SSRC identifier of the participant at its end, which takes 8 octets of
+    /// `buf`. It is the last one: the participant has left the session once it is
+    /// written, and the blocks that do not fit are not sent.
     ///
     /// # Errors
     ///
@@ -760,13 +760,30 @@ impl<const N: usize, const P: usize> Context<N, P> {
         self.cname.get(..self.cname_len).unwrap_or(&[])
     }
 
-    /// Writes an SDES packet with the CNAME of the participant, whose SSRC identifier
-    /// is `ssrc`, to the start of `buf`, and returns its length.
-    fn encode_cname_description(
+    /// Writes a receiver report and an SDES packet with the CNAME of the participant,
+    /// whose SSRC identifier is `ssrc`, to the start of `buf`. Returns their length and
+    /// the reception report blocks in the report, which are those that fit in `buf`.
+    fn encode_report(
         &self,
         ssrc: SsrcIdentifier,
         buf: &mut [u8],
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), Error> {
+        let free = buf
+            .len()
+            .checked_sub(smallest_compound_packet_size(self.cname_len))
+            .ok_or(Error::BufferTooSmall)?;
+        // Not an error when a block does not fit, and no additional receiver report
+        // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
+        // be included in each interval", and the subsets are "selected round-robin"
+        // (RFC 3550 §6.4).
+        let max_count = (free / REPORT_BLOCK_SIZE).min(ReportBlocks::MAX_COUNT);
+        let report_blocks = self.report_blocks(max_count);
+        let report_len = ReceiverReport {
+            ssrc,
+            report_blocks: &report_blocks,
+            extension: &[],
+        }
+        .encode_into(buf)?;
         let mut chunks = SdesChunksBuf::<MAX_CNAME_CHUNK_SIZE>::new();
         chunks.push(
             ssrc,
@@ -775,7 +792,9 @@ impl<const N: usize, const P: usize> Context<N, P> {
                 text: self.cname(),
             }],
         )?;
-        SourceDescription { chunks: &chunks }.encode_into(buf)
+        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let description_len = SourceDescription { chunks: &chunks }.encode_into(rest)?;
+        Ok((report_len.saturating_add(description_len), report_blocks))
     }
 
     /// The reception report blocks of the next report, at most `max_count` of
@@ -901,29 +920,9 @@ impl Joined {
         if !self.transmit_pending {
             return Ok(None);
         }
-        let free = buf
-            .len()
-            .checked_sub(smallest_compound_packet_size(context.cname_len))
-            .ok_or(Error::BufferTooSmall)?;
-        // Not an error when a block does not fit, and no additional receiver report
-        // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
-        // be included in each interval", and the subsets are "selected round-robin"
-        // (RFC 3550 §6.4).
-        let max_count = (free / REPORT_BLOCK_SIZE).min(ReportBlocks::MAX_COUNT);
-        let report_blocks = context.report_blocks(max_count);
-
         // Not changing any state before the whole compound packet is written: after an
         // error, the reporting intervals would have started without a report.
-        let report_len = ReceiverReport {
-            ssrc: self.ssrc,
-            report_blocks: &report_blocks,
-            extension: &[],
-        }
-        .encode_into(buf)?;
-        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
-        let description_len = context.encode_cname_description(self.ssrc, rest)?;
-        let len = report_len.saturating_add(description_len);
-
+        let (len, report_blocks) = context.encode_report(self.ssrc, buf)?;
         for block in &*report_blocks {
             if let Some(entry) = context.members.get_mut(&block.ssrc) {
                 entry.member.handle_report_sent();
@@ -952,7 +951,10 @@ impl Joined {
             return State::Left;
         }
         let avg_rtcp_size = packet_size(
-            goodbye_compound_packet_size(context.cname_len),
+            goodbye_compound_packet_size(
+                context.cname_len,
+                context.report_blocks(ReportBlocks::MAX_COUNT).len(),
+            ),
             context.lower_layer_header_size,
         )
         .saturating_mul(AVG_RTCP_SIZE_SCALE);
@@ -1113,20 +1115,15 @@ impl Leaving {
         if !self.transmit_pending {
             return Ok(None);
         }
-        if buf.len() < goodbye_compound_packet_size(context.cname_len) {
-            return Err(Error::BufferTooSmall);
-        }
-        let report_len = ReceiverReport {
-            ssrc: self.ssrc,
-            report_blocks: ReportBlocks::EMPTY,
-            extension: &[],
-        }
-        .encode_into(buf)?;
-        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
-        let description_len = context.encode_cname_description(self.ssrc, rest)?;
-        let rest = rest
-            .get_mut(description_len..)
+        // Not all of `buf` for the report: its blocks would leave no room for the BYE
+        // packet.
+        let report_buf = buf
+            .len()
+            .checked_sub(GOODBYE_SIZE)
+            .and_then(|len| buf.get_mut(..len))
             .ok_or(Error::BufferTooSmall)?;
+        let (report_len, _) = context.encode_report(self.ssrc, report_buf)?;
+        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
         let mut sources = ByeSourcesBuf::new();
         sources
             .push(self.ssrc)
@@ -1136,11 +1133,7 @@ impl Leaving {
             reason: &[],
         }
         .encode_into(rest)?;
-        Ok(Some(
-            report_len
-                .saturating_add(description_len)
-                .saturating_add(goodbye_len),
-        ))
+        Ok(Some(report_len.saturating_add(goodbye_len)))
     }
 
     /// Schedules the BYE packet (RFC 3550 §6.3.7), if it is not to be transmitted
@@ -1195,15 +1188,19 @@ const fn updated_avg_rtcp_size(avg_rtcp_size: u32, packet_size: u32) -> u32 {
         .saturating_add(packet_size)
 }
 
-/// The octets of the compound RTCP packet with the BYE packet: a receiver report,
-/// an SDES packet with a CNAME of `cname_len` octets, and the BYE packet.
+/// The octets of the compound RTCP packet with the BYE packet: a receiver report
+/// with `report_block_count` blocks, an SDES packet with a CNAME of `cname_len`
+/// octets, and the BYE packet. A report must be first, the CNAME must be there, and
+/// the BYE packet should be last (RFC 3550 §6.1).
 ///
-/// The compound packet must start with a report and include the CNAME, and the BYE
-/// packet should be last (RFC 3550 §6.1). The receiver report has no report blocks,
-/// so that the size is known when the participant decides to leave: `avg_rtcp_size`
-/// "is set to the size of the compound BYE packet" then (RFC 3550 §6.3.7).
-fn goodbye_compound_packet_size(cname_len: usize) -> usize {
-    smallest_compound_packet_size(cname_len).saturating_add(GOODBYE_SIZE)
+/// It is an estimate when the participant decides to leave, which is when
+/// `avg_rtcp_size` "is set to the size of the compound BYE packet"
+/// (RFC 3550 §6.3.7): the length of the buffer is not known yet, and packets that
+/// arrive during the backoff can add blocks.
+fn goodbye_compound_packet_size(cname_len: usize, report_block_count: usize) -> usize {
+    smallest_compound_packet_size(cname_len)
+        .saturating_add(report_block_count.saturating_mul(REPORT_BLOCK_SIZE))
+        .saturating_add(GOODBYE_SIZE)
 }
 
 /// The octets of the smallest compound RTCP packet that the participant sends: a
@@ -2646,8 +2643,6 @@ mod tests {
     #[test]
     fn the_bye_packet_is_the_last_of_three_packets() {
         let mut participant = reporting(1);
-        // Not for a report block: there must be none, although there is a source to
-        // report.
         receive_all(&mut participant, 3_000, 1, [10, 11]);
         participant.leave(LEAVE);
         let mut buf = [0; 128];
@@ -2656,7 +2651,8 @@ mod tests {
         let mut packets = compound.iter();
 
         let report = ReceiverReport::try_from(packets.next().unwrap()).unwrap();
-        assert_eq!(report, receiver_report(OWN));
+        assert_eq!(report.ssrc, SsrcIdentifier::new(OWN));
+        assert!(sources(report.report_blocks).eq([1]));
         let description = SourceDescription::try_from(packets.next().unwrap()).unwrap();
         let mut chunks = description.chunks.iter();
         let chunk = chunks.next().unwrap();
@@ -2669,6 +2665,36 @@ mod tests {
         let last = Goodbye::try_from(packets.next().unwrap()).unwrap();
         assert_eq!(last, goodbye(&[0, 0, 0, 100]));
         assert!(packets.next().is_none());
+    }
+
+    #[test]
+    fn the_report_blocks_leave_room_for_the_bye_packet() {
+        for (buf_len, len, reported) in [(55, 32, 0), (56, 56, 1), (79, 56, 1), (80, 80, 2)] {
+            let mut participant = reporting(1);
+            receive_all(&mut participant, 3_000, 1, [10, 11]);
+            receive_all(&mut participant, 3_000, 2, [10, 11]);
+            participant.leave(LEAVE);
+            let mut buf = [0; 80];
+            let buf = buf.get_mut(..buf_len).unwrap();
+            assert_eq!(participant.poll_transmit(buf), Ok(Some(len)));
+            let compound = CompoundPacket::from_bytes(buf.get(..len).unwrap()).unwrap();
+            let report = ReceiverReport::try_from(compound.iter().next().unwrap()).unwrap();
+            assert!(sources(report.report_blocks).eq([1, 2].into_iter().take(reported)));
+            let last = Goodbye::try_from(compound.iter().last().unwrap()).unwrap();
+            assert_eq!(last, goodbye(&[0, 0, 0, 100]));
+        }
+    }
+
+    #[test]
+    fn the_first_average_size_includes_at_most_31_report_blocks() {
+        for (heard, avg_rtcp_size) in [(2, 1_728), (31, 12_864), (32, 12_864)] {
+            let mut participant = reporting(51);
+            for ssrc in 1..=heard {
+                receive_all(&mut participant, 3_000, ssrc, [10, 11]);
+            }
+            participant.leave(LEAVE);
+            assert_eq!(leaving(&participant).avg_rtcp_size, avg_rtcp_size);
+        }
     }
 
     #[test]
