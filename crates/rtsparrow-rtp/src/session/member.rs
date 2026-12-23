@@ -75,8 +75,9 @@ struct NotYetValid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DataReceived {
     statistics: ReceptionStatistics,
-    /// When the last RTP data packet arrived.
-    last_data: Instant,
+    /// When the last RTP data packet arrived, or `None` if the member has timed
+    /// out as a sender since.
+    last_data: Option<Instant>,
 }
 
 /// A member from which a BYE packet has been received.
@@ -179,6 +180,16 @@ impl Member {
         self.state = self.state.handle_bye(arrival);
     }
 
+    /// Handles the check of the sender timeout (RFC 3550 §6.3.5): the member is
+    /// no longer a sender if no RTP data packet has been received from it for
+    /// longer than `timeout`.
+    ///
+    /// It keeps its reception statistics, which are cumulative since the beginning
+    /// of reception.
+    pub(crate) fn handle_sender_timeout(&mut self, now: Instant, timeout: Duration) {
+        self.state = self.state.handle_sender_timeout(now, timeout);
+    }
+
     /// Whether the member is valid and has not left, and so counts as a member
     /// (RFC 3550 §6.3.3).
     pub(crate) const fn is_valid(&self) -> bool {
@@ -189,13 +200,12 @@ impl Member {
     }
 
     /// Whether the member is a sender: valid, with an RTP data packet received
-    /// within `timeout` before `now` (RFC 3550 §6.3.5).
-    ///
-    /// A member that is no longer a sender keeps its reception statistics,
-    /// which are cumulative since the beginning of reception.
-    pub(crate) fn is_active_sender(&self, now: Instant, timeout: Duration) -> bool {
+    /// since it last timed out as a sender (RFC 3550 §6.3.5).
+    pub(crate) const fn is_sender(&self) -> bool {
+        // Not comparing times here: the timeout changes with the RTCP transmission
+        // interval, and a longer one would bring back a sender that has timed out.
         match self.state {
-            State::DataReceived(state) => now.saturating_duration_since(state.last_data) <= timeout,
+            State::DataReceived(state) => state.last_data.is_some(),
             State::NotYetValid(_) | State::NoDataReceived | State::Left(_) => false,
         }
     }
@@ -274,6 +284,13 @@ impl State {
         }
     }
 
+    fn handle_sender_timeout(self, now: Instant, timeout: Duration) -> Self {
+        match self {
+            Self::DataReceived(state) => state.handle_sender_timeout(now, timeout),
+            Self::NotYetValid(_) | Self::NoDataReceived | Self::Left(_) => self,
+        }
+    }
+
     /// Records that a packet from the member arrived, which leaves the state as
     /// it is.
     const fn hear(self, context: &mut Context, arrival: Instant) {
@@ -328,7 +345,7 @@ impl DataReceived {
     ) -> Self {
         Self {
             statistics: ReceptionStatistics::new(sequence_number, timestamp, arrival, clock_rate),
-            last_data: arrival,
+            last_data: Some(arrival),
         }
     }
 
@@ -342,8 +359,15 @@ impl DataReceived {
         let counted = self
             .statistics
             .update(sequence_number, timestamp, arrival, clock_rate);
-        self.last_data = arrival;
+        self.last_data = Some(arrival);
         (State::DataReceived(self), counted)
+    }
+
+    fn handle_sender_timeout(mut self, now: Instant, timeout: Duration) -> State {
+        self.last_data = self
+            .last_data
+            .filter(|last_data| now.saturating_duration_since(*last_data) <= timeout);
+        State::DataReceived(self)
     }
 }
 
@@ -392,7 +416,7 @@ mod tests {
     fn a_new_member_is_not_yet_valid() {
         let member = Member::new(at(0));
         assert!(!member.is_valid());
-        assert!(!member.is_active_sender(at(0), SENDER_TIMEOUT));
+        assert!(!member.is_sender());
     }
 
     #[test]
@@ -403,10 +427,7 @@ mod tests {
         {
             assert_eq!(receive(&mut member, arrival_ms, sequence_number), valid);
             assert_eq!(member.is_valid(), valid);
-            assert_eq!(
-                member.is_active_sender(at(arrival_ms), SENDER_TIMEOUT),
-                valid
-            );
+            assert_eq!(member.is_sender(), valid);
         }
     }
 
@@ -415,11 +436,11 @@ mod tests {
         let mut member = Member::new(at(0));
         member.handle_sdes_chunk(at(0), true);
         assert!(member.is_valid());
-        assert!(!member.is_active_sender(at(0), SENDER_TIMEOUT));
+        assert!(!member.is_sender());
 
         assert!(receive(&mut member, 20, 77));
         assert!(member.is_valid());
-        assert!(member.is_active_sender(at(20), SENDER_TIMEOUT));
+        assert!(member.is_sender());
         assert!(!member.is_timed_out(at(25_020), MEMBER_TIMEOUT));
         assert!(member.is_timed_out(at(25_021), MEMBER_TIMEOUT));
     }
@@ -439,7 +460,7 @@ mod tests {
         assert!(!member.is_valid());
         member.handle_csrc(at(20));
         assert!(member.is_valid());
-        assert!(!member.is_active_sender(at(20), SENDER_TIMEOUT));
+        assert!(!member.is_sender());
         assert!(!member.is_timed_out(at(25_020), MEMBER_TIMEOUT));
         assert!(member.is_timed_out(at(25_021), MEMBER_TIMEOUT));
     }
@@ -451,7 +472,7 @@ mod tests {
         assert!(!member.is_valid());
         member.handle_csrc(at(20));
         assert!(member.is_valid());
-        assert!(!member.is_active_sender(at(20), SENDER_TIMEOUT));
+        assert!(!member.is_sender());
     }
 
     #[test]
@@ -471,7 +492,8 @@ mod tests {
     fn a_packet_that_is_not_counted_still_arrived() {
         let mut member = with_data();
         assert!(!receive(&mut member, 20_000, 5100));
-        assert!(member.is_active_sender(at(30_000), SENDER_TIMEOUT));
+        member.handle_sender_timeout(at(30_000), SENDER_TIMEOUT);
+        assert!(member.is_sender());
         assert!(!member.is_timed_out(at(45_000), MEMBER_TIMEOUT));
         assert!(receive(&mut member, 20_020, 5101));
     }
@@ -480,12 +502,25 @@ mod tests {
     fn a_member_stops_being_a_sender_and_then_times_out() {
         let mut member = with_data();
         member.handle_sdes_chunk(at(15_000), true);
-        assert!(member.is_active_sender(at(10_000), SENDER_TIMEOUT));
-        assert!(!member.is_active_sender(at(10_001), SENDER_TIMEOUT));
+        member.handle_sender_timeout(at(10_000), SENDER_TIMEOUT);
+        assert!(member.is_sender());
+        member.handle_sender_timeout(at(10_001), SENDER_TIMEOUT);
+        assert!(!member.is_sender());
         assert!(member.is_valid());
 
         assert!(!member.is_timed_out(at(40_000), MEMBER_TIMEOUT));
         assert!(member.is_timed_out(at(40_001), MEMBER_TIMEOUT));
+    }
+
+    #[test]
+    fn only_an_rtp_packet_makes_a_timed_out_sender_a_sender_again() {
+        let mut member = with_data();
+        member.handle_sender_timeout(at(10_001), SENDER_TIMEOUT);
+        member.handle_sender_timeout(at(10_001), Duration::from_secs(20));
+        member.handle_sdes_chunk(at(10_001), true);
+        assert!(!member.is_sender());
+        assert!(receive(&mut member, 10_020, 101));
+        assert!(member.is_sender());
     }
 
     #[test]
@@ -501,7 +536,7 @@ mod tests {
         for mut member in [Member::new(at(0)), without_data(), with_data()] {
             member.handle_bye(at(1_000));
             assert!(!member.is_valid());
-            assert!(!member.is_active_sender(at(1_000), SENDER_TIMEOUT));
+            assert!(!member.is_sender());
             for timeout in [Duration::ZERO, MEMBER_TIMEOUT] {
                 assert!(!member.is_timed_out(at(2_999), timeout));
                 assert!(member.is_timed_out(at(3_000), timeout));
@@ -562,7 +597,7 @@ mod tests {
             let kept = member.context.last_sender_report;
             assert!(kept.is_some());
             assert!(receive(&mut member, 520, 11));
-            assert!(member.is_active_sender(at(520), SENDER_TIMEOUT));
+            assert!(member.is_sender());
             assert_eq!(member.context.last_sender_report, kept);
         }
     }

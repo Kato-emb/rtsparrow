@@ -69,8 +69,9 @@ struct Joined {
     ssrc: SsrcIdentifier,
     /// The last time an RTCP packet was transmitted.
     tp: Instant,
-    /// The next scheduled transmission time of an RTCP packet.
-    tn: Instant,
+    /// The next scheduled transmission time of an RTCP packet, or `None` until the
+    /// first one is scheduled.
+    tn: Option<Instant>,
     /// The number of members when `tn` was last recomputed.
     pmembers: u32,
     /// Whether no RTCP packet has been sent yet.
@@ -123,10 +124,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 ssrc,
                 tp: now,
                 // Not the calculated interval T after `now` (RFC 3550 §6.3.2): T needs a
-                // random number, and there is none yet. The first expiration gives the
-                // same: tp + T is later than tc, so it sets tn to tp + T and transmits
-                // nothing (RFC 3550 §6.3.6).
-                tn: now,
+                // random number, and there is none yet.
+                tn: None,
                 pmembers: 1,
                 initial: true,
                 avg_rtcp_size,
@@ -248,15 +247,16 @@ impl<const N: usize, const P: usize> Participant<N, P> {
 
     /// Handles the passage of time: `now` is the current time.
     ///
-    /// Removes the members that have timed out (RFC 3550 §6.3.5). If the time of
-    /// [`poll_timeout`](Self::poll_timeout) has come, also determines whether an
+    /// Removes the members that have timed out (RFC 3550 §6.3.5). The first call
+    /// with a random number also schedules the first RTCP packet
+    /// (RFC 3550 §6.3.2). Once the scheduled time has come, determines whether an
     /// RTCP packet is to be transmitted, and schedules the next time
     /// (RFC 3550 §6.3.6).
     ///
-    /// The second part waits until the participant has two random numbers: while
-    /// [`poll_random`](Self::poll_random) returns `true`, the time of
-    /// [`poll_timeout`](Self::poll_timeout) stays in the past. Call this again after
-    /// [`handle_random`](Self::handle_random).
+    /// The last part waits until the participant has two random numbers. If
+    /// [`poll_timeout`](Self::poll_timeout) is still not later than `now` after this
+    /// call, pass random numbers to [`handle_random`](Self::handle_random) until
+    /// [`poll_random`](Self::poll_random) returns `false`, and call this again.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.state = match self.state {
             State::Joined(state) => State::Joined(state.handle_timeout(&mut self.context, now)),
@@ -266,11 +266,16 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// When to call [`handle_timeout`](Self::handle_timeout) next, or `None` if
     /// there is nothing to wait for.
     ///
+    /// Until the first RTCP packet is scheduled, it is the time of joining.
+    ///
     /// Every input can change it, also to an earlier time, so call this again after
     /// each one.
     pub const fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
-            State::Joined(state) => Some(state.tn),
+            State::Joined(state) => match state.tn {
+                Some(tn) => Some(tn),
+                None => Some(state.tp),
+            },
         }
     }
 
@@ -306,10 +311,9 @@ impl<const N: usize, const P: usize> Context<N, P> {
         self.count(Member::is_valid).saturating_add(1)
     }
 
-    /// The number of senders: the members from which an RTP packet has been
-    /// received within `timeout` before `now`.
-    fn sender_count(&self, now: Instant, timeout: Duration) -> u32 {
-        self.count(|member| member.is_active_sender(now, timeout))
+    /// The number of senders.
+    fn sender_count(&self) -> u32 {
+        self.count(Member::is_sender)
     }
 
     /// The number of entries of the member table for which `f` returns `true`.
@@ -467,18 +471,29 @@ impl Joined {
         context: &mut Context<N, P>,
         now: Instant,
     ) -> Self {
+        // Not before the first packet is scheduled: there is no interval T yet, and a
+        // timeout of zero would remove every sender.
+        if let Some(timeout) = self.sender_timeout() {
+            context.members.retain(|_, entry| {
+                entry.member.handle_sender_timeout(now, timeout);
+                true
+            });
+        }
+
         // Not `self.initial`: "the fixed minimum SHOULD be used when calculating the
         // participant timeout interval" (RFC 3550 §6.2).
         let timeout = self
-            .deterministic_interval(context, context.member_count(), now, false)
+            .deterministic_interval(context, context.member_count(), false)
             .saturating_mul(TIMEOUT_MULTIPLIER);
         context
             .members
             .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
         let members = context.member_count();
-        let mut state = self.reverse_reconsideration(members, now);
+        let mut state = self
+            .reverse_reconsideration(members, now)
+            .schedule_first(context, members);
 
-        if now < state.tn {
+        if state.tn.is_none_or(|tn| now < tn) {
             return state;
         }
         // Not starting with one random number: an expiration calculates T up to twice
@@ -486,33 +501,57 @@ impl Joined {
         let [Some(first), Some(second)] = context.random else {
             return state;
         };
-        let deterministic = state.deterministic_interval(context, members, now, state.initial);
+        let deterministic = state.deterministic_interval(context, members, state.initial);
         let scheduled = saturating_add(state.tp, calculated_interval(deterministic, first));
         if scheduled <= now {
             state.transmit_pending = true;
             state.tp = now;
-            state.tn = saturating_add(now, calculated_interval(deterministic, second));
+            state.tn = Some(saturating_add(
+                now,
+                calculated_interval(deterministic, second),
+            ));
             context.random = [None; 2];
         } else {
-            state.tn = scheduled;
+            state.tn = Some(scheduled);
             context.random = [Some(second), None];
         }
         state.pmembers = members;
         state
     }
 
-    /// The deterministic calculated interval Td at `now`, for a participant that
-    /// is not a sender (RFC 3550 §6.3.1).
+    /// Schedules the first RTCP packet (RFC 3550 §6.3.2), if that is not done yet
+    /// and there is a random number.
+    fn schedule_first<const N: usize, const P: usize>(
+        mut self,
+        context: &mut Context<N, P>,
+        members: u32,
+    ) -> Self {
+        // Not left to the expiration, which would give the same tn if it came in time:
+        // if it came after tp + T, it would transmit without the new T that
+        // RFC 3550 §6.3.6 asks for.
+        if let (None, [Some(random), next]) = (self.tn, context.random) {
+            let deterministic = self.deterministic_interval(context, members, self.initial);
+            self.tn = Some(saturating_add(
+                self.tp,
+                calculated_interval(deterministic, random),
+            ));
+            self.pmembers = members;
+            context.random = [next, None];
+        }
+        self
+    }
+
+    /// The deterministic calculated interval Td, for a participant that is not a
+    /// sender (RFC 3550 §6.3.1).
     fn deterministic_interval<const N: usize, const P: usize>(
         self,
         context: &Context<N, P>,
         members: u32,
-        now: Instant,
         initial: bool,
     ) -> Duration {
         deterministic_calculated_interval(
             members,
-            context.sender_count(now, self.sender_timeout()),
+            context.sender_count(),
             context.rtcp_bw,
             false,
             self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
@@ -521,18 +560,22 @@ impl Joined {
     }
 
     /// How long a member stays a sender after its last RTP packet: 2T
-    /// (RFC 3550 §6.3.5).
-    const fn sender_timeout(self) -> Duration {
+    /// (RFC 3550 §6.3.5), or `None` until the first RTCP packet is scheduled.
+    fn sender_timeout(self) -> Option<Duration> {
         // Not a new calculation of T, which would use up a random number: the time
         // from tp to tn is the RTCP report interval that is running.
-        self.tn
-            .saturating_duration_since(self.tp)
-            .saturating_mul(SENDER_TIMEOUT_INTERVALS)
+        self.tn.map(|tn| {
+            tn.saturating_duration_since(self.tp)
+                .saturating_mul(SENDER_TIMEOUT_INTERVALS)
+        })
     }
 
     /// Brings the next transmission forward if `members` is less than pmembers
     /// (RFC 3550 §6.3.4). `tc` is the current time.
     fn reverse_reconsideration(mut self, members: u32, tc: Instant) -> Self {
+        let Some(tn) = self.tn else {
+            return self;
+        };
         if members >= self.pmembers {
             return self;
         }
@@ -545,9 +588,9 @@ impl Joined {
                 .and_then(|product| product.checked_div(pmembers))
                 .unwrap_or(duration)
         };
-        let until_tn = scale(self.tn.saturating_duration_since(tc));
+        let until_tn = scale(tn.saturating_duration_since(tc));
         let since_tp = scale(tc.saturating_duration_since(self.tp));
-        self.tn = saturating_add(tc, until_tn);
+        self.tn = Some(saturating_add(tc, until_tn));
         self.tp = Instant::new(tc.duration_since_epoch().saturating_sub(since_tp));
         self.pmembers = members;
         self
@@ -665,8 +708,8 @@ mod tests {
         }
     }
 
-    /// Handles the first expiration at 0 seconds, which schedules a transmission
-    /// at `FIRST_INTERVAL` and leaves `next` as the only random number.
+    /// Schedules the first packet, at `FIRST_INTERVAL`, and leaves `next` as the
+    /// only random number.
     fn schedule_first<const N: usize, const P: usize>(
         participant: &mut Participant<N, P>,
         next: u32,
@@ -1236,7 +1279,7 @@ mod tests {
             Joined {
                 ssrc: SsrcIdentifier::new(OWN),
                 tp: at(10_000),
-                tn: at(10_000),
+                tn: None,
                 pmembers: 1,
                 initial: true,
                 avg_rtcp_size: 576,
@@ -1246,23 +1289,62 @@ mod tests {
     }
 
     #[test]
-    fn an_expiration_changes_nothing_without_two_random_numbers() {
+    fn nothing_is_scheduled_without_a_random_number() {
         let mut participant = joined_at::<4>(at(10_000));
         let before = joined(&participant);
         participant.handle_timeout(at(10_000));
         assert_eq!(joined(&participant), before);
-        assert_eq!(participant.context.random, [None, None]);
-
-        participant.handle_random(FACTOR_ONE);
-        assert!(participant.poll_random());
-        participant.handle_timeout(at(10_000));
-        assert_eq!(joined(&participant), before);
-        assert_eq!(participant.context.random, [Some(FACTOR_ONE), None]);
         assert_eq!(participant.poll_timeout(), Some(at(10_000)));
     }
 
     #[test]
-    fn the_first_expiration_schedules_the_first_packet() {
+    fn an_expiration_changes_nothing_without_two_random_numbers() {
+        let mut participant = participant::<4>();
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(at(0));
+        let before = joined(&participant);
+        assert_eq!(before.tn, Some(Instant::new(FIRST_INTERVAL)));
+        participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+        assert_eq!(joined(&participant), before);
+        assert_eq!(participant.context.random, [None, None]);
+
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+        assert_eq!(joined(&participant), before);
+        assert_eq!(participant.context.random, [Some(FACTOR_ONE), None]);
+        assert!(participant.poll_random());
+    }
+
+    #[test]
+    fn a_late_first_call_does_not_transmit_without_a_new_interval() {
+        let mut participant = participant::<4>();
+        let before = joined(&participant);
+        participant.handle_random(0);
+        participant.handle_random(u32::MAX);
+        participant.handle_timeout(at(1_100));
+        assert_eq!(
+            joined(&participant),
+            Joined {
+                tn: Some(at_nanos(1_026_035_167)),
+                ..before
+            }
+        );
+        assert_eq!(participant.context.random, [Some(u32::MAX), None]);
+
+        participant.handle_random(0);
+        participant.handle_timeout(at(1_100));
+        assert_eq!(
+            joined(&participant),
+            Joined {
+                tn: Some(at_nanos(3_078_105_503)),
+                ..before
+            }
+        );
+        assert_eq!(participant.context.random, [Some(0), None]);
+    }
+
+    #[test]
+    fn the_first_call_with_a_random_number_schedules_the_first_packet() {
         let mut participant = joined_at::<4>(at(10_000));
         let before = joined(&participant);
         participant.handle_random(FACTOR_ONE);
@@ -1272,7 +1354,7 @@ mod tests {
         assert_eq!(
             joined(&participant),
             Joined {
-                tn: at_nanos(12_052_070_335),
+                tn: Some(at_nanos(12_052_070_335)),
                 ..before
             }
         );
@@ -1309,12 +1391,12 @@ mod tests {
         schedule_first(&mut participant, FACTOR_ONE);
         participant.handle_random(u32::MAX);
         let before = joined(&participant);
-        participant.handle_timeout(before.tn);
+        participant.handle_timeout(Instant::new(FIRST_INTERVAL));
         assert_eq!(
             joined(&participant),
             Joined {
-                tp: before.tn,
-                tn: at_nanos(5_130_175_838),
+                tp: Instant::new(FIRST_INTERVAL),
+                tn: Some(at_nanos(5_130_175_838)),
                 transmit_pending: true,
                 ..before
             }
@@ -1328,11 +1410,11 @@ mod tests {
         schedule_first(&mut participant, u32::MAX);
         participant.handle_random(0);
         let before = joined(&participant);
-        participant.handle_timeout(before.tn);
+        participant.handle_timeout(Instant::new(FIRST_INTERVAL));
         assert_eq!(
             joined(&participant),
             Joined {
-                tn: at_nanos(3_078_105_503),
+                tn: Some(at_nanos(3_078_105_503)),
                 ..before
             }
         );
@@ -1386,7 +1468,7 @@ mod tests {
         receive_rtcp(&mut participant, 1_000, RTCP_ADDRESS_A, &compound);
         let after = joined(&participant);
         assert_eq!(after.pmembers, 3);
-        assert_eq!(after.tn, at_nanos(1_631_242_201));
+        assert_eq!(after.tn, Some(at_nanos(1_631_242_201)));
         assert_eq!(after.tp, at(400));
         assert!(!after.transmit_pending);
     }
@@ -1406,7 +1488,7 @@ mod tests {
         participant.handle_timeout(at_nanos(25_000_000_001));
         let after = joined(&participant);
         assert_eq!(after.pmembers, 1);
-        assert_eq!(after.tn, at_nanos(25_000_000_001));
+        assert_eq!(after.tn, Some(at_nanos(25_000_000_001)));
         // Rounding down four fifths of the elapsed time would put tp one nanosecond too early.
         assert_eq!(after.tp, at_nanos(20_000_000_001));
     }
@@ -1419,14 +1501,44 @@ mod tests {
             let packet = packet(1, sequence_number);
             assert!(receive(&mut participant, arrival_ms, ADDRESS_A, &packet));
         }
-        let timeout = joined(&participant).sender_timeout();
-        assert_eq!(timeout, Duration::from_nanos(4_104_140_670));
+        // With one random number only, so that no expiration changes the interval.
         for (now, senders) in [(4_124_140_670, 1), (4_124_140_671, 0)] {
-            assert_eq!(
-                participant.context.sender_count(at_nanos(now), timeout),
-                senders
-            );
+            participant.handle_timeout(at_nanos(now));
+            assert_eq!(participant.context.sender_count(), senders);
         }
+    }
+
+    #[test]
+    fn a_longer_interval_does_not_bring_back_a_timed_out_sender() {
+        let mut participant = participant::<4>();
+        participant.handle_random(0);
+        participant.handle_timeout(at(0));
+        assert_eq!(participant.poll_timeout(), Some(at_nanos(1_026_035_167)));
+        for (arrival_ms, sequence_number) in [(480, 10), (500, 11)] {
+            let packet = packet(1, sequence_number);
+            assert!(receive(&mut participant, arrival_ms, ADDRESS_A, &packet));
+        }
+        assert_eq!(participant.context.sender_count(), 1);
+
+        for now in [3_078_105_503, 6_156_211_006] {
+            participant.handle_random(u32::MAX);
+            participant.handle_random(u32::MAX);
+            participant.handle_timeout(at_nanos(now));
+            assert_eq!(participant.context.sender_count(), 0);
+        }
+        assert!(receive(&mut participant, 6_200, ADDRESS_A, &packet(1, 12)));
+        assert_eq!(participant.context.sender_count(), 1);
+    }
+
+    #[test]
+    fn no_sender_times_out_before_the_first_packet_is_scheduled() {
+        let mut participant = participant::<4>();
+        for (arrival_ms, sequence_number) in [(0, 10), (20, 11)] {
+            let packet = packet(1, sequence_number);
+            assert!(receive(&mut participant, arrival_ms, ADDRESS_A, &packet));
+        }
+        participant.handle_timeout(at(30));
+        assert_eq!(participant.context.sender_count(), 1);
     }
 
     #[test]

@@ -9,8 +9,8 @@
 //! `CompoundPacket::from_bytes` decodes, and that it fails exactly when that does,
 //! with its error, or when the first packet is not a report.
 //!
-//! For a time, checks that the next timeout is later than it if the participant had
-//! the random numbers it needs.
+//! For a time, checks that the next timeout is later than it if the first RTCP
+//! packet was scheduled and the participant had the random numbers it needs.
 //!
 //! After every record, checks that there is a next timeout.
 //!
@@ -66,6 +66,8 @@ fuzz_target!(|data: &[u8]| {
         28,
     );
     let mut now = Duration::ZERO;
+    // Whether a random number was passed, and whether a time was passed after it.
+    let (mut random, mut scheduled) = (false, false);
     let mut rest = data;
     while let [kind, host, elapsed_ms, len, after @ ..] = rest {
         let Some((octets, after)) = after.split_at_checked(usize::from(*len)) else {
@@ -90,9 +92,10 @@ fuzz_target!(|data: &[u8]| {
                 expected_compound(octets)
             ),
             2 => {
-                let has_random = !participant.poll_random();
+                let expires = scheduled && !participant.poll_random();
                 participant.handle_timeout(arrival);
-                if has_random {
+                scheduled = random;
+                if expires {
                     assert!(participant.poll_timeout().unwrap() > arrival);
                 }
             }
@@ -102,6 +105,7 @@ fuzz_target!(|data: &[u8]| {
                     *to = *from;
                 }
                 participant.handle_random(u32::from_be_bytes(value));
+                random = true;
             }
         }
         assert!(participant.poll_timeout().is_some());
