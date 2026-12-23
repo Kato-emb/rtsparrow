@@ -8,9 +8,9 @@ use super::interval::{calculated_interval, deterministic_calculated_interval};
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
 use crate::rtcp::{
-    ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, ReportBlock,
-    ReportBlocks, ReportBlocksBuf, SdesChunksBuf, SdesItem, SdesItemType, SenderReport,
-    SourceDescription,
+    ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, PacketType, ReceiverReport,
+    ReportBlock, ReportBlocks, ReportBlocksBuf, SdesChunksBuf, SdesItem, SdesItemType,
+    SenderReport, SourceDescription,
 };
 use crate::rtp::{ClockRate, Packet, PayloadType};
 use crate::{Error, SsrcIdentifier};
@@ -22,7 +22,15 @@ const TIMEOUT_MULTIPLIER: u32 = 5;
 /// RTP packet is no longer a sender (RFC 3550 §6.3.5).
 const SENDER_TIMEOUT_INTERVALS: u32 = 2;
 
-/// The number of units of [`Joined::avg_rtcp_size`] in an octet.
+/// The largest number of members with which a participant that leaves transmits
+/// its BYE packet immediately.
+///
+/// The backoff is a MUST "if the number of members is more than 50", and
+/// transmitting immediately is a MAY if it "is less than 50" (RFC 3550 §6.3.7).
+/// With exactly 50, no rule asks for the backoff.
+const MAX_MEMBERS_WITHOUT_BYE_BACKOFF: u32 = 50;
+
+/// The number of units of `avg_rtcp_size` in an octet.
 const AVG_RTCP_SIZE_SCALE: u32 = 16;
 
 /// The octets of a receiver report without report blocks.
@@ -30,6 +38,9 @@ const EMPTY_RECEIVER_REPORT_SIZE: usize = 8;
 
 /// The octets of a reception report block.
 const REPORT_BLOCK_SIZE: usize = 24;
+
+/// The octets of a BYE packet with one SSRC identifier and no reason for leaving.
+const GOODBYE_SIZE: usize = 8;
 
 /// The octets of an SDES chunk with the longest CNAME.
 const MAX_CNAME_CHUNK_SIZE: usize = 264;
@@ -74,6 +85,11 @@ struct Context<const N: usize, const P: usize> {
 enum State {
     /// The participant takes part in the session.
     Joined(Joined),
+    /// The participant is leaving the session, and its BYE packet is still to be
+    /// transmitted (RFC 3550 §6.3.7).
+    Leaving(Leaving),
+    /// The participant has left the session.
+    Left,
 }
 
 /// A participant that takes part in the session.
@@ -94,6 +110,31 @@ struct Joined {
     /// weights 1/16 and 15/16 of RFC 3550 §6.3.3 then lose no fraction of an octet.
     avg_rtcp_size: u32,
     /// Whether a compound RTCP packet is to be transmitted.
+    transmit_pending: bool,
+}
+
+/// A participant that is leaving the session.
+///
+/// The other variables of RFC 3550 §6.3 are constant here: initial is true,
+/// `we_sent` is false and senders is 0 (RFC 3550 §6.3.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Leaving {
+    /// The SSRC identifier of this participant.
+    ssrc: SsrcIdentifier,
+    /// When the participant decided to leave.
+    tp: Instant,
+    /// The scheduled transmission time of the BYE packet, or `None` until it is
+    /// scheduled: the calculated interval T needs a random number, and there may be
+    /// none when the participant decides to leave.
+    tn: Option<Instant>,
+    /// The value of `members` when `tn` was last recomputed.
+    pmembers: u32,
+    /// The number of BYE packets received from other participants, plus one.
+    members: u32,
+    /// The average size of a compound RTCP packet with a BYE packet, in sixteenths
+    /// of an octet.
+    avg_rtcp_size: u32,
+    /// Whether the BYE packet is to be transmitted.
     transmit_pending: bool,
 }
 
@@ -190,6 +231,10 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// sent a BYE packet or does not fit in the member table, and even if the
     /// packet is not counted in the reception statistics.
     ///
+    /// Once the participant has left the session, it no longer keeps track of
+    /// sources: every packet with a payload type that it understands is returned, and
+    /// nothing changes.
+    ///
     /// # Errors
     ///
     /// The errors of [`Packet::from_bytes`], if `packet` is not an RTP packet.
@@ -208,6 +253,19 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 source_transport_address,
                 packet,
             ),
+            State::Leaving(state) => state.handle_rtp_packet(
+                &mut self.context,
+                arrival,
+                source_transport_address,
+                packet,
+            ),
+            // Not `None` for every packet: RFC 3550 does not say to discard the packets
+            // that arrive after leaving, only those with a payload type that is not
+            // understood (RFC 3550 §5.1).
+            State::Left => {
+                let clock_rate = self.context.clock_rate(packet.payload_type);
+                return Ok(clock_rate.map(|_| packet));
+            }
         };
         if received.is_some() {
             self.context.tc = arrival;
@@ -240,6 +298,9 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// (RFC 3550 §6.1). The other rules are for the sender: a compound packet with a
     /// single packet or without a CNAME is accepted.
     ///
+    /// Once the participant has left the session, it no longer keeps track of
+    /// sources: the compound packet is returned, and nothing changes.
+    ///
     /// # Errors
     ///
     /// Nothing changes in these cases:
@@ -268,6 +329,13 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 source_transport_address,
                 compound,
             )),
+            State::Leaving(state) => State::Leaving(state.handle_compound_rtcp_packet(
+                &mut self.context,
+                arrival,
+                source_transport_address,
+                compound,
+            )),
+            State::Left => return Ok(compound),
         };
         self.context.tc = arrival;
         Ok(compound)
@@ -281,8 +349,13 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// The participant keeps up to two random numbers that it has not used yet.
     /// If it has two, `value` is discarded.
     pub fn handle_random(&mut self, value: u32) {
-        if let Some(free) = self.context.random.iter_mut().find(|slot| slot.is_none()) {
-            *free = Some(value);
+        match self.state {
+            State::Joined(_) | State::Leaving(_) => {
+                if let Some(free) = self.context.random.iter_mut().find(|slot| slot.is_none()) {
+                    *free = Some(value);
+                }
+            }
+            State::Left => {}
         }
     }
 
@@ -298,9 +371,44 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// [`poll_timeout`](Self::poll_timeout) is still not later than `now` after this
     /// call, pass random numbers to [`handle_random`](Self::handle_random) until
     /// [`poll_random`](Self::poll_random) returns `false`, and call this again.
+    ///
+    /// After [`leave`](Self::leave), this schedules the BYE packet instead, and one
+    /// random number is enough.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.state = match self.state {
             State::Joined(state) => State::Joined(state.handle_timeout(&mut self.context, now)),
+            State::Leaving(state) => State::Leaving(state.handle_timeout(&mut self.context, now)),
+            State::Left => return,
+        };
+        self.context.tc = now;
+    }
+
+    /// Leaves the session (RFC 3550 §6.3.7).
+    ///
+    /// `now` is when the participant decides to leave. It is an argument because the
+    /// interval before the BYE packet starts at "the current time" (RFC 3550 §6.3.7):
+    /// counted from the last input, which may be long ago, the BYE packet would be
+    /// too early.
+    ///
+    /// [`poll_transmit`](Self::poll_transmit) writes the BYE packet:
+    ///
+    /// - Right after this call, if the session has at most 50 members, including the
+    ///   participant.
+    /// - After an interval, if it has more, "to avoid a flood of BYE packets when many
+    ///   participants leave the system" (RFC 3550 §6.3.7). The BYE packets that arrive
+    ///   from other participants make the interval longer. Until then, keep passing the
+    ///   inputs as before.
+    /// - Never, if the participant has not sent an RTCP packet yet. It has then left
+    ///   right after this call.
+    ///
+    /// The participant has left once [`poll_transmit`](Self::poll_transmit) returns
+    /// `Ok(None)` and [`poll_timeout`](Self::poll_timeout) returns `None`.
+    ///
+    /// Does nothing if the participant is already leaving or has left.
+    pub fn leave(&mut self, now: Instant) {
+        self.state = match self.state {
+            State::Joined(state) => state.leave(&mut self.context, now),
+            State::Leaving(_) | State::Left => return,
         };
         self.context.tc = now;
     }
@@ -308,7 +416,13 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// When to call [`handle_timeout`](Self::handle_timeout) next, or `None` if
     /// there is nothing to wait for.
     ///
-    /// Until the first RTCP packet is scheduled, it is the time of joining.
+    /// Until the first RTCP packet is scheduled, it is the time of joining. After
+    /// [`leave`](Self::leave), until the BYE packet is scheduled, it is the time of
+    /// leaving.
+    ///
+    /// It is `None` while a BYE packet is waiting for
+    /// [`poll_transmit`](Self::poll_transmit), and once the participant has left the
+    /// session.
     ///
     /// Every input can change it, also to an earlier time, so call this again after
     /// each one.
@@ -318,6 +432,14 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 Some(tn) => Some(tn),
                 None => Some(state.tp),
             },
+            State::Leaving(state) => match (state.transmit_pending, state.tn) {
+                // Not `tn`, which may have passed: `handle_timeout` would change nothing
+                // until the BYE packet is written, and a caller would call it in a loop.
+                (true, _) => None,
+                (false, Some(tn)) => Some(tn),
+                (false, None) => Some(state.tp),
+            },
+            State::Left => None,
         }
     }
 
@@ -326,17 +448,20 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// While this returns `true`, pass one to
     /// [`handle_random`](Self::handle_random).
     pub fn poll_random(&self) -> bool {
-        self.context.random.contains(&None)
+        match self.state {
+            State::Joined(_) | State::Leaving(_) => self.context.random.contains(&None),
+            State::Left => false,
+        }
     }
 
     /// Writes the compound RTCP packet that is to be transmitted to the start of
     /// `buf`, and returns its length, or `Ok(None)` if there is nothing to
     /// transmit.
     ///
-    /// Call this right after [`handle_timeout`](Self::handle_timeout), which
-    /// determines whether a packet is to be transmitted. There is no argument for
-    /// the time of transmission: it is that of the last input, not counting packets
-    /// that were ignored or were an error.
+    /// Call this right after [`handle_timeout`](Self::handle_timeout) and
+    /// [`leave`](Self::leave), which determine whether a packet is to be transmitted.
+    /// There is no argument for the time of transmission: it is that of the last
+    /// input, not counting packets that were ignored or were an error.
     ///
     /// The compound packet is a receiver report and an SDES packet with the CNAME
     /// of the participant (RFC 3550 §6.1). The receiver report has a reception
@@ -346,11 +471,17 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// packets, so that all sources are reported in turn (RFC 3550 §6.4). Make `buf`
     /// as long as the largest packet that the network path takes.
     ///
+    /// After [`leave`](Self::leave), the compound packet is a receiver report without
+    /// blocks, the SDES packet, and a BYE packet with the SSRC identifier of the
+    /// participant: 8 octets more than the smallest compound packet before that. The
+    /// participant has left the session once it is written.
+    ///
     /// # Errors
     ///
     /// [`Error::BufferTooSmall`] if `buf` is too short for the receiver report
-    /// without blocks and the SDES packet. The participant does not change then: the
-    /// packet is still to be transmitted.
+    /// without blocks, the SDES packet and, after [`leave`](Self::leave), the BYE
+    /// packet. The participant does not change then: the packet is still to be
+    /// transmitted.
     pub fn poll_transmit(&mut self, buf: &mut [u8]) -> Result<Option<usize>, Error> {
         match self.state {
             State::Joined(state) => {
@@ -360,6 +491,14 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 self.state = State::Joined(state);
                 Ok(Some(len))
             }
+            State::Leaving(state) => {
+                let Some(len) = state.poll_transmit(&self.context, buf)? else {
+                    return Ok(None);
+                };
+                self.state = State::Left;
+                Ok(Some(len))
+            }
+            State::Left => Ok(None),
         }
     }
 }
@@ -374,10 +513,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
         from: SocketAddr,
         packet: Packet<'a>,
     ) -> Option<Packet<'a>> {
-        let &(_, clock_rate) = self
-            .payload_types
-            .iter()
-            .find(|(payload_type, _)| *payload_type == packet.payload_type)?;
+        let clock_rate = self.clock_rate(packet.payload_type)?;
 
         // Not checking each identifier just before its entry changes: a conflicting
         // CSRC identifier aborts the processing of the whole packet (RFC 3550 §8.2),
@@ -573,6 +709,15 @@ impl<const N: usize, const P: usize> Context<N, P> {
             .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
     }
 
+    /// The clock rate of `payload_type`, or `None` if the participant does not
+    /// understand it.
+    fn clock_rate(&self, payload_type: PayloadType) -> Option<ClockRate> {
+        self.payload_types
+            .iter()
+            .find(|(understood, _)| *understood == payload_type)
+            .map(|&(_, clock_rate)| clock_rate)
+    }
+
     /// Stores `member` in the member table, with `from` as the source transport
     /// address of its RTP packets.
     fn store(&mut self, identifier: SsrcIdentifier, from: SocketAddr, member: Member) {
@@ -613,6 +758,24 @@ impl<const N: usize, const P: usize> Context<N, P> {
     /// The CNAME of the participant.
     fn cname(&self) -> &[u8] {
         self.cname.get(..self.cname_len).unwrap_or(&[])
+    }
+
+    /// Writes an SDES packet with the CNAME of the participant, whose SSRC identifier
+    /// is `ssrc`, to the start of `buf`, and returns its length.
+    fn encode_cname_description(
+        &self,
+        ssrc: SsrcIdentifier,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let mut chunks = SdesChunksBuf::<MAX_CNAME_CHUNK_SIZE>::new();
+        chunks.push(
+            ssrc,
+            [SdesItem {
+                item_type: SdesItemType::CANONICAL_NAME,
+                text: self.cname(),
+            }],
+        )?;
+        SourceDescription { chunks: &chunks }.encode_into(buf)
     }
 
     /// The reception report blocks of the next report, at most `max_count` of
@@ -684,20 +847,11 @@ impl Joined {
         compound: &CompoundPacket,
     ) -> Self {
         context.receive_compound_rtcp_packet(self.ssrc, arrival, from, compound);
-        self.update_avg_rtcp_size(packet_size(
-            compound.as_bytes().len(),
-            context.lower_layer_header_size,
-        ));
+        self.avg_rtcp_size = updated_avg_rtcp_size(
+            self.avg_rtcp_size,
+            packet_size(compound.as_bytes().len(), context.lower_layer_header_size),
+        );
         self.reverse_reconsideration(context.member_count(), arrival)
-    }
-
-    /// Updates `avg_rtcp_size` with the size of a compound RTCP packet that was
-    /// received (RFC 3550 §6.3.3) or transmitted (RFC 3550 §6.3.6).
-    fn update_avg_rtcp_size(&mut self, packet_size: u32) {
-        self.avg_rtcp_size = self
-            .avg_rtcp_size
-            .saturating_sub(self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE)
-            .saturating_add(packet_size);
     }
 
     fn handle_timeout<const N: usize, const P: usize>(
@@ -705,7 +859,7 @@ impl Joined {
         context: &mut Context<N, P>,
         now: Instant,
     ) -> Self {
-        context.time_out_members(now, self.sender_timeout(), self.avg_rtcp_size);
+        context.time_out_members(now, sender_timeout(self.tp, self.tn), self.avg_rtcp_size);
         let members = context.member_count();
         let mut state = self
             .reverse_reconsideration(members, now)
@@ -766,16 +920,8 @@ impl Joined {
             extension: &[],
         }
         .encode_into(buf)?;
-        let mut chunks = SdesChunksBuf::<MAX_CNAME_CHUNK_SIZE>::new();
-        chunks.push(
-            self.ssrc,
-            [SdesItem {
-                item_type: SdesItemType::CANONICAL_NAME,
-                text: context.cname(),
-            }],
-        )?;
         let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
-        let description_len = SourceDescription { chunks: &chunks }.encode_into(rest)?;
+        let description_len = context.encode_cname_description(self.ssrc, rest)?;
         let len = report_len.saturating_add(description_len);
 
         for block in &*report_blocks {
@@ -786,8 +932,40 @@ impl Joined {
         }
         self.transmit_pending = false;
         self.initial = false;
-        self.update_avg_rtcp_size(packet_size(len, context.lower_layer_header_size));
+        self.avg_rtcp_size = updated_avg_rtcp_size(
+            self.avg_rtcp_size,
+            packet_size(len, context.lower_layer_header_size),
+        );
         Ok(Some((self, len)))
+    }
+
+    /// Leaves the session at `now` (RFC 3550 §6.3.7), and returns the next state.
+    fn leave<const N: usize, const P: usize>(
+        self,
+        context: &mut Context<N, P>,
+        now: Instant,
+    ) -> State {
+        // Not a BYE packet from every participant: one "which never sent an RTP or RTCP
+        // packet MUST NOT send a BYE packet when they leave the group"
+        // (RFC 3550 §6.3.7).
+        if self.initial {
+            return State::Left;
+        }
+        let avg_rtcp_size = packet_size(
+            goodbye_compound_packet_size(context.cname_len),
+            context.lower_layer_header_size,
+        )
+        .saturating_mul(AVG_RTCP_SIZE_SCALE);
+        let leaving = Leaving {
+            ssrc: self.ssrc,
+            tp: now,
+            tn: None,
+            pmembers: 1,
+            members: 1,
+            avg_rtcp_size,
+            transmit_pending: context.member_count() <= MAX_MEMBERS_WITHOUT_BYE_BACKOFF,
+        };
+        State::Leaving(leaving.schedule(context))
     }
 
     /// Schedules the first RTCP packet (RFC 3550 §6.3.2), if that is not done yet
@@ -829,17 +1007,6 @@ impl Joined {
         )
     }
 
-    /// How long a member stays a sender after its last RTP packet: 2T
-    /// (RFC 3550 §6.3.5), or `None` until the first RTCP packet is scheduled.
-    fn sender_timeout(self) -> Option<Duration> {
-        // Not a new calculation of T, which would use up a random number: the time
-        // from tp to tn is the RTCP report interval that is running.
-        self.tn.map(|tn| {
-            tn.saturating_duration_since(self.tp)
-                .saturating_mul(SENDER_TIMEOUT_INTERVALS)
-        })
-    }
-
     /// Brings the next transmission forward if `members` is less than pmembers
     /// (RFC 3550 §6.3.4). `tc` is the current time.
     fn reverse_reconsideration(mut self, members: u32, tc: Instant) -> Self {
@@ -865,6 +1032,178 @@ impl Joined {
         self.pmembers = members;
         self
     }
+}
+
+impl Leaving {
+    fn handle_rtp_packet<'a, const N: usize, const P: usize>(
+        self,
+        context: &mut Context<N, P>,
+        arrival: Instant,
+        from: SocketAddr,
+        packet: Packet<'a>,
+    ) -> Option<Packet<'a>> {
+        context.receive_rtp_packet(self.ssrc, arrival, from, packet)
+    }
+
+    fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
+        mut self,
+        context: &mut Context<N, P>,
+        arrival: Instant,
+        from: SocketAddr,
+        compound: &CompoundPacket,
+    ) -> Self {
+        context.receive_compound_rtcp_packet(self.ssrc, arrival, from, compound);
+
+        // Not looking up the SSRC identifiers: every BYE packet "from another
+        // participant" counts, "regardless of whether that participant exists in the
+        // member table or not" (RFC 3550 §6.3.7).
+        let goodbyes = compound
+            .iter()
+            .filter_map(|packet| Goodbye::try_from(packet).ok())
+            .filter(|goodbye| goodbye.sources.iter().any(|source| source != self.ssrc))
+            .count();
+        // Not for every compound packet: "avg_rtcp_size is updated only for received BYE
+        // packets" (RFC 3550 §6.3.7).
+        if goodbyes > 0 {
+            self.members = self
+                .members
+                .saturating_add(u32::try_from(goodbyes).unwrap_or(u32::MAX));
+            self.avg_rtcp_size = updated_avg_rtcp_size(
+                self.avg_rtcp_size,
+                packet_size(compound.as_bytes().len(), context.lower_layer_header_size),
+            );
+        }
+        self
+    }
+
+    fn handle_timeout<const N: usize, const P: usize>(
+        self,
+        context: &mut Context<N, P>,
+        now: Instant,
+    ) -> Self {
+        context.time_out_members(now, sender_timeout(self.tp, self.tn), self.avg_rtcp_size);
+        let mut state = self.schedule(context);
+
+        if state.transmit_pending || state.tn.is_none_or(|tn| now < tn) {
+            return state;
+        }
+        // Not waiting for two random numbers, unlike before leaving: there is no other
+        // transmission to schedule after the BYE packet.
+        let [Some(random), next] = context.random else {
+            return state;
+        };
+        let scheduled = state.transmission_time(context, random);
+        if scheduled <= now {
+            state.transmit_pending = true;
+        } else {
+            state.tn = Some(scheduled);
+        }
+        state.pmembers = state.members;
+        context.random = [next, None];
+        state
+    }
+
+    /// Writes the compound RTCP packet with the BYE packet, and returns its length,
+    /// or `None` if it is not to be transmitted yet.
+    fn poll_transmit<const N: usize, const P: usize>(
+        self,
+        context: &Context<N, P>,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        if !self.transmit_pending {
+            return Ok(None);
+        }
+        if buf.len() < goodbye_compound_packet_size(context.cname_len) {
+            return Err(Error::BufferTooSmall);
+        }
+        let report_len = ReceiverReport {
+            ssrc: self.ssrc,
+            report_blocks: ReportBlocks::EMPTY,
+            extension: &[],
+        }
+        .encode_into(buf)?;
+        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let description_len = context.encode_cname_description(self.ssrc, rest)?;
+        let rest = rest
+            .get_mut(description_len..)
+            .ok_or(Error::BufferTooSmall)?;
+        let mut sources = ByeSourcesBuf::new();
+        sources
+            .push(self.ssrc)
+            .map_err(|_| Error::TooManyByeSources)?;
+        let goodbye_len = Goodbye {
+            sources: &sources,
+            reason: &[],
+        }
+        .encode_into(rest)?;
+        Ok(Some(
+            report_len
+                .saturating_add(description_len)
+                .saturating_add(goodbye_len),
+        ))
+    }
+
+    /// Schedules the BYE packet (RFC 3550 §6.3.7), if it is not to be transmitted
+    /// already, that is not done yet and there is a random number.
+    fn schedule<const N: usize, const P: usize>(mut self, context: &mut Context<N, P>) -> Self {
+        if let (false, None, [Some(random), next]) =
+            (self.transmit_pending, self.tn, context.random)
+        {
+            self.tn = Some(self.transmission_time(context, random));
+            self.pmembers = self.members;
+            context.random = [next, None];
+        }
+        self
+    }
+
+    /// tp + T, with the calculated interval T (RFC 3550 §6.3.1) for the variables that
+    /// RFC 3550 §6.3.7 sets for leaving.
+    fn transmission_time<const N: usize, const P: usize>(
+        self,
+        context: &Context<N, P>,
+        random: u32,
+    ) -> Instant {
+        let deterministic = deterministic_calculated_interval(
+            self.members,
+            0,
+            context.rtcp_bw,
+            false,
+            self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
+            true,
+        );
+        saturating_add(self.tp, calculated_interval(deterministic, random))
+    }
+}
+
+/// How long a member stays a sender after its last RTP packet: 2T
+/// (RFC 3550 §6.3.5), or `None` until an RTCP packet is scheduled.
+fn sender_timeout(tp: Instant, tn: Option<Instant>) -> Option<Duration> {
+    // Not a new calculation of T, which would use up a random number: the time
+    // from tp to tn is the RTCP report interval that is running.
+    tn.map(|tn| {
+        tn.saturating_duration_since(tp)
+            .saturating_mul(SENDER_TIMEOUT_INTERVALS)
+    })
+}
+
+/// `avg_rtcp_size`, in sixteenths of an octet, after a compound RTCP packet of
+/// `packet_size` octets was received (RFC 3550 §6.3.3) or transmitted
+/// (RFC 3550 §6.3.6).
+const fn updated_avg_rtcp_size(avg_rtcp_size: u32, packet_size: u32) -> u32 {
+    avg_rtcp_size
+        .saturating_sub(avg_rtcp_size / AVG_RTCP_SIZE_SCALE)
+        .saturating_add(packet_size)
+}
+
+/// The octets of the compound RTCP packet with the BYE packet: a receiver report,
+/// an SDES packet with a CNAME of `cname_len` octets, and the BYE packet.
+///
+/// The compound packet must start with a report and include the CNAME, and the BYE
+/// packet should be last (RFC 3550 §6.1). The receiver report has no report blocks,
+/// so that the size is known when the participant decides to leave: `avg_rtcp_size`
+/// "is set to the size of the compound BYE packet" then (RFC 3550 §6.3.7).
+fn goodbye_compound_packet_size(cname_len: usize) -> usize {
+    smallest_compound_packet_size(cname_len).saturating_add(GOODBYE_SIZE)
 }
 
 /// The octets of the smallest compound RTCP packet that the participant sends: a
@@ -906,7 +1245,10 @@ fn saturating_add(instant: Instant, duration: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use core::net::{IpAddr, Ipv4Addr};
+    use std::format;
 
     use super::*;
     use crate::codec::Encode;
@@ -967,8 +1309,10 @@ mod tests {
 
     const fn joined<const N: usize, const P: usize>(participant: &Participant<N, P>) -> Joined {
         match participant.state {
-            State::Joined(state) => state,
+            State::Joined(state) => Some(state),
+            State::Leaving(_) | State::Left => None,
         }
+        .unwrap()
     }
 
     /// Schedules the first packet, at `FIRST_INTERVAL`, and leaves `next` as the
@@ -1839,8 +2183,10 @@ mod tests {
         participant: &mut Participant<N, P>,
         now_ms: u64,
     ) {
-        let State::Joined(state) = &mut participant.state;
-        state.transmit_pending = true;
+        match &mut participant.state {
+            State::Joined(state) => state.transmit_pending = true,
+            State::Leaving(_) | State::Left => {}
+        }
         participant.context.tc = at(now_ms);
     }
 
@@ -2187,5 +2533,354 @@ mod tests {
         participant.handle_timeout(at_nanos(2_052_070_335));
         assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(24)));
         assert_eq!(participant.poll_transmit(&mut buf), Ok(None));
+    }
+
+    /// The octets of the compound packet with the BYE packet of the participant.
+    const GOODBYE_OCTETS: [u8; 32] = [
+        0x80, 201, 0, 1, 0, 0, 0, 100, // RR
+        0x81, 202, 0, 3, 0, 0, 0, 100, // SDES
+        1, 3, b'a', b'@', b'b', 0, 0, 0, //
+        0x81, 203, 0, 1, 0, 0, 0, 100, // BYE
+    ];
+
+    /// When the participants of the tests below leave.
+    const LEAVE: Instant = at(4_000);
+
+    const fn leaving<const N: usize, const P: usize>(participant: &Participant<N, P>) -> Leaving {
+        match participant.state {
+            State::Leaving(state) => Some(state),
+            State::Joined(_) | State::Left => None,
+        }
+        .unwrap()
+    }
+
+    /// `duration` after `LEAVE`.
+    fn after_leave(duration: Duration) -> Instant {
+        LEAVE.checked_add(duration).unwrap()
+    }
+
+    /// A participant in a session of `members` members that has transmitted its
+    /// first report and has no random number.
+    fn reporting(members: u32) -> Participant<64, 1> {
+        let mut participant = participant();
+        participant.context.rtcp_bw = NonZeroU32::new(100).unwrap();
+        schedule_first(&mut participant, FACTOR_ONE);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+        assert_eq!(participant.poll_transmit(&mut [0; 24]), Ok(Some(24)));
+
+        for ssrc in 1..members {
+            let compound = report_with_cnames([ssrc]);
+            receive_rtcp(&mut participant, 3_000, RTCP_ADDRESS_A, &compound);
+        }
+        assert_eq!(participant.context.member_count(), members);
+        assert_eq!(participant.context.random, [None; 2]);
+        participant
+    }
+
+    /// A participant that left a session of 51 members at `LEAVE`, without a random
+    /// number.
+    fn backing_off() -> Participant<64, 1> {
+        let mut participant = reporting(51);
+        participant.leave(LEAVE);
+        participant
+    }
+
+    /// A receiver report of `extension.len()` more octets than an empty one.
+    fn extended_report(extension: &[u8]) -> ReceiverReport<'_> {
+        ReceiverReport {
+            extension,
+            ..receiver_report(1)
+        }
+    }
+
+    /// Checks that the participant has left and that no output is left.
+    fn assert_left<const N: usize, const P: usize>(participant: &mut Participant<N, P>) {
+        assert_eq!(participant.state, State::Left);
+        assert_eq!(participant.poll_timeout(), None);
+        assert!(!participant.poll_random());
+        assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(None));
+    }
+
+    #[test]
+    fn a_participant_that_has_sent_nothing_leaves_without_a_bye_packet() {
+        let mut participant = participant::<4>();
+        schedule_first(&mut participant, FACTOR_ONE);
+        participant.leave(at(1_000));
+        assert_left(&mut participant);
+    }
+
+    #[test]
+    fn a_bye_packet_is_transmitted_immediately_in_a_small_session() {
+        let mut participant = reporting(1);
+        participant.leave(LEAVE);
+        let state = leaving(&participant);
+        assert!(state.transmit_pending);
+        assert_eq!(state.tn, None);
+        assert_eq!(participant.context.tc, LEAVE);
+        assert_eq!(participant.poll_timeout(), None);
+
+        // Neither changes a participant whose BYE packet is still to be transmitted.
+        participant.handle_random(FACTOR_ONE);
+        participant.leave(at(5_000));
+        assert_eq!(participant.context.tc, LEAVE);
+        participant.handle_timeout(at(6_000));
+        assert_eq!(leaving(&participant), state);
+        assert_eq!(participant.context.random, [Some(FACTOR_ONE), None]);
+
+        assert_eq!(
+            participant.poll_transmit(&mut [0; 31]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(leaving(&participant), state);
+
+        let mut buf = [0xff; 32];
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(32)));
+        assert_eq!(buf, GOODBYE_OCTETS);
+        assert_left(&mut participant);
+    }
+
+    #[test]
+    fn the_bye_packet_is_the_last_of_three_packets() {
+        let mut participant = reporting(1);
+        // Not for a report block: there must be none, although there is a source to
+        // report.
+        receive_all(&mut participant, 3_000, 1, [10, 11]);
+        participant.leave(LEAVE);
+        let mut buf = [0; 128];
+        let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+        let compound = CompoundPacket::from_bytes(buf.get(..len).unwrap()).unwrap();
+        let mut packets = compound.iter();
+
+        let report = ReceiverReport::try_from(packets.next().unwrap()).unwrap();
+        assert_eq!(report, receiver_report(OWN));
+        let description = SourceDescription::try_from(packets.next().unwrap()).unwrap();
+        let mut chunks = description.chunks.iter();
+        let chunk = chunks.next().unwrap();
+        assert_eq!(chunk.ssrc, SsrcIdentifier::new(OWN));
+        assert!(chunk.items.iter().eq([SdesItem {
+            item_type: SdesItemType::CANONICAL_NAME,
+            text: CNAME,
+        }]));
+        assert!(chunks.next().is_none());
+        let last = Goodbye::try_from(packets.next().unwrap()).unwrap();
+        assert_eq!(last, goodbye(&[0, 0, 0, 100]));
+        assert!(packets.next().is_none());
+    }
+
+    #[test]
+    fn only_more_than_50_members_delay_the_bye_packet() {
+        for (members, immediate) in [(50, true), (51, false)] {
+            let mut participant = reporting(members);
+            participant.leave(LEAVE);
+            assert_eq!(leaving(&participant).transmit_pending, immediate);
+        }
+    }
+
+    #[test]
+    fn a_bye_packet_is_scheduled_once_there_is_a_random_number() {
+        let mut participant = backing_off();
+        let state = Leaving {
+            ssrc: SsrcIdentifier::new(OWN),
+            tp: LEAVE,
+            tn: None,
+            pmembers: 1,
+            members: 1,
+            avg_rtcp_size: 960,
+            transmit_pending: false,
+        };
+        assert_eq!(leaving(&participant), state);
+        assert_eq!(participant.poll_timeout(), Some(LEAVE));
+        assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(None));
+
+        participant.handle_timeout(LEAVE);
+        assert_eq!(leaving(&participant), state);
+
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(LEAVE);
+        let tn = Some(after_leave(FIRST_INTERVAL));
+        assert_eq!(leaving(&participant), Leaving { tn, ..state });
+        assert_eq!(participant.poll_timeout(), tn);
+        assert_eq!(participant.context.random, [None; 2]);
+    }
+
+    #[test]
+    fn leaving_with_a_random_number_schedules_the_bye_packet() {
+        let mut participant = reporting(51);
+        participant.handle_random(FACTOR_ONE);
+        participant.leave(LEAVE);
+        assert_eq!(
+            participant.poll_timeout(),
+            Some(after_leave(FIRST_INTERVAL))
+        );
+        assert_eq!(participant.context.random, [None; 2]);
+
+        // Late, but the new interval is over as well.
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(after_leave(
+            FIRST_INTERVAL.saturating_add(Duration::from_secs(60)),
+        ));
+        assert!(leaving(&participant).transmit_pending);
+    }
+
+    #[test]
+    fn bye_packets_of_others_delay_the_bye_packet() {
+        let mut participant = backing_off();
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(LEAVE);
+        let scheduled = leaving(&participant);
+
+        // 32 octets each, and 60 with the lower-layer headers.
+        for source in [1, 2, 3, 4, 5, 6, 7, 8, 9, 200] {
+            let sources = [0, 0, 0, source];
+            let compound = CompoundBuf::new()
+                .with(&extended_report(&[0; 16]))
+                .with(&goodbye(&sources));
+            assert_eq!(compound.octets().len(), 32);
+            receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+        }
+        assert_eq!(entry(&mut participant, 200), None);
+        let counted = Leaving {
+            members: 11,
+            ..scheduled
+        };
+        assert_eq!(leaving(&participant), counted);
+
+        // Without a random number, the expiration waits.
+        let first = after_leave(FIRST_INTERVAL);
+        participant.handle_timeout(first);
+        assert_eq!(leaving(&participant), counted);
+
+        // Td is 11 * 60 / 75 = 8.8 seconds.
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(first);
+        let second = after_leave(Duration::from_nanos(7_223_287_582));
+        let reconsidered = Leaving {
+            tn: Some(second),
+            pmembers: 11,
+            ..counted
+        };
+        assert_eq!(leaving(&participant), reconsidered);
+        assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(None));
+
+        participant.handle_timeout(second);
+        assert_eq!(leaving(&participant), reconsidered);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(second);
+        assert!(leaving(&participant).transmit_pending);
+        assert_eq!(participant.poll_timeout(), None);
+        let mut buf = [0; 32];
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(32)));
+        assert_eq!(buf, GOODBYE_OCTETS);
+        assert_left(&mut participant);
+    }
+
+    #[test]
+    fn only_the_bye_packets_of_others_are_counted() {
+        let mut participant = backing_off();
+        let before = leaving(&participant);
+        let report = CompoundBuf::new().with(&extended_report(&[0; 40]));
+        assert_eq!(report.octets().len(), 48);
+        let own = CompoundBuf::new()
+            .with(&receiver_report(1))
+            .with(&goodbye(&[0, 0, 0, 100]));
+        for compound in [report, own] {
+            receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+            assert_eq!(leaving(&participant), before);
+        }
+        receive_all(&mut participant, 4_100, 60, [10, 11]);
+        assert_eq!(leaving(&participant), before);
+
+        // The sizes are without the 28 octets of the lower-layer headers.
+        let one = CompoundBuf::new()
+            .with(&extended_report(&[0; 32]))
+            .with(&goodbye(&[0, 0, 0, 2]));
+        let without_source = CompoundBuf::new()
+            .with(&extended_report(&[0; 16]))
+            .with(&goodbye(&[]));
+        let two = CompoundBuf::new()
+            .with(&extended_report(&[0; 16]))
+            .with(&goodbye(&[0, 0, 0, 3]))
+            .with(&goodbye(&[0, 0, 0, 4]));
+        for (compound, len, members, avg_rtcp_size) in [
+            (one, 48, 2, 976),
+            (without_source, 28, 2, 976),
+            (two, 40, 4, 983),
+        ] {
+            assert_eq!(compound.octets().len(), len);
+            receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+            assert_eq!(
+                leaving(&participant),
+                Leaving {
+                    members,
+                    avg_rtcp_size,
+                    ..before
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_participant_that_is_leaving_keeps_track_of_the_members() {
+        let mut participant = backing_off();
+        receive_all(&mut participant, 4_100, 60, [10, 11]);
+        assert!(entry(&mut participant, 60).unwrap().member.is_sender());
+        assert_eq!(participant.context.tc, at(4_100));
+        for (from, packet) in [(ADDRESS_A, packet(OWN, 10)), (ADDRESS_B, packet(60, 12))] {
+            assert!(!receive(&mut participant, 4_200, from, &packet));
+        }
+        assert_eq!(participant.context.tc, at(4_100));
+
+        let compound = CompoundBuf::new()
+            .with(&receiver_report(2))
+            .with(&goodbye(&[0, 0, 0, 1]));
+        receive_rtcp(&mut participant, 4_300, RTCP_ADDRESS_A, &compound);
+        assert_eq!(participant.context.tc, at(4_300));
+        assert_eq!(validity(&mut participant, 1), Some(false));
+        participant.handle_timeout(at(6_301));
+        assert_eq!(entry(&mut participant, 1), None);
+        assert_eq!(validity(&mut participant, 2), Some(true));
+    }
+
+    #[test]
+    fn a_participant_that_has_left_returns_packets_and_changes_nothing() {
+        let mut participant = reporting(2);
+        participant.leave(LEAVE);
+        assert_eq!(participant.poll_transmit(&mut [0; 32]), Ok(Some(32)));
+        let before = format!("{:?}", participant.context);
+
+        assert!(receive(&mut participant, 5_000, ADDRESS_A, &packet(1, 10)));
+        // Not looked up in the member table any more.
+        assert!(receive(
+            &mut participant,
+            5_000,
+            ADDRESS_B,
+            &packet(OWN, 10)
+        ));
+        let not_understood = Packet {
+            payload_type: payload_type(0),
+            ..packet(1, 10)
+        };
+        assert!(!receive(
+            &mut participant,
+            5_000,
+            ADDRESS_A,
+            &not_understood
+        ));
+        let received = participant.handle_rtp_packet(at(5_000), ADDRESS_A, &[0x80]);
+        assert!(received.is_err());
+
+        let compound = CompoundBuf::new()
+            .with(&receiver_report(1))
+            .with(&goodbye(&[0, 0, 0, 1]));
+        receive_rtcp(&mut participant, 5_000, RTCP_ADDRESS_A, &compound);
+        let received = participant.handle_compound_rtcp_packet(at(5_000), RTCP_ADDRESS_A, &[]);
+        assert!(received.is_err());
+
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(at(60_000));
+        participant.leave(at(60_000));
+        assert_left(&mut participant);
+        assert_eq!(format!("{:?}", participant.context), before);
     }
 }
