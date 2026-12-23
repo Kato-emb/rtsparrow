@@ -192,8 +192,8 @@ impl State {
                 context.last_heard = arrival;
                 state.handle_data(arrival, sequence_number, timestamp, clock_rate)
             }
-            // Not advancing `last_heard`, here and for the other inputs: a
-            // packet that arrives late must not extend the life of the entry.
+            // Changing nothing, here and for the other inputs: the entry is timed
+            // from its BYE packet, and a packet that arrives late must not move that.
             Self::Left(_) => (self, false),
         }
     }
