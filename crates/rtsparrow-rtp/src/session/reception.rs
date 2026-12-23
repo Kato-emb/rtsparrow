@@ -347,6 +347,17 @@ mod tests {
     }
 
     #[test]
+    fn jitter_is_rounded_when_divided_by_16() {
+        // Two differences of 8 ticks give 0.5 and 0.97. Without the rounding,
+        // the second would be reported as 1.
+        let mut statistics = first_at(0, 1000, 0);
+        assert!(receive_at(&mut statistics, 1, 1160, 21));
+        assert_eq!(statistics.interarrival_jitter(), 0);
+        assert!(receive_at(&mut statistics, 2, 1320, 40));
+        assert_eq!(statistics.interarrival_jitter(), 0);
+    }
+
+    #[test]
     fn a_jump_keeps_the_jitter_and_a_restart_clears_it() {
         let mut statistics = first_at(0, 1000, 0);
         assert!(receive_at(&mut statistics, 1, 1160, 25));
