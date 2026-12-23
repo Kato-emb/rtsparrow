@@ -5,6 +5,11 @@ mod instant;
     not(test),
     expect(dead_code, reason = "the member table that keeps these is not in yet")
 )]
+mod member;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the member table that keeps these is not in yet")
+)]
 mod reception;
 
 pub use instant::Instant;
