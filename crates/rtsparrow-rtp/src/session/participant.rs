@@ -2543,6 +2543,10 @@ mod tests {
         0x81, 203, 0, 1, 0, 0, 0, 100, // BYE
     ];
 
+    /// T for `FACTOR_ONE` and a Td of 11 * 60 / 75 = 8.8 seconds: 11 members, compound
+    /// packets of 60 octets, and 75 octets per second for receivers.
+    const INTERVAL_OF_11_MEMBERS: Duration = Duration::from_nanos(7_223_287_582);
+
     /// When the participants of the tests below leave.
     const LEAVE: Instant = at(4_000);
 
@@ -2620,7 +2624,6 @@ mod tests {
         assert_eq!(participant.context.tc, LEAVE);
         assert_eq!(participant.poll_timeout(), None);
 
-        // Neither changes a participant whose BYE packet is still to be transmitted.
         participant.handle_random(FACTOR_ONE);
         participant.leave(at(5_000));
         assert_eq!(participant.context.tc, LEAVE);
@@ -2715,7 +2718,6 @@ mod tests {
         );
         assert_eq!(participant.context.random, [None; 2]);
 
-        // Late, but the new interval is over as well.
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(after_leave(
             FIRST_INTERVAL.saturating_add(Duration::from_secs(60)),
@@ -2730,7 +2732,6 @@ mod tests {
         participant.handle_timeout(LEAVE);
         let scheduled = leaving(&participant);
 
-        // 32 octets each, and 60 with the lower-layer headers.
         for source in [1, 2, 3, 4, 5, 6, 7, 8, 9, 200] {
             let sources = [0, 0, 0, source];
             let compound = CompoundBuf::new()
@@ -2746,15 +2747,13 @@ mod tests {
         };
         assert_eq!(leaving(&participant), counted);
 
-        // Without a random number, the expiration waits.
         let first = after_leave(FIRST_INTERVAL);
         participant.handle_timeout(first);
         assert_eq!(leaving(&participant), counted);
 
-        // Td is 11 * 60 / 75 = 8.8 seconds.
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(first);
-        let second = after_leave(Duration::from_nanos(7_223_287_582));
+        let second = after_leave(INTERVAL_OF_11_MEMBERS);
         let reconsidered = Leaving {
             tn: Some(second),
             pmembers: 11,
@@ -2791,7 +2790,6 @@ mod tests {
         receive_all(&mut participant, 4_100, 60, [10, 11]);
         assert_eq!(leaving(&participant), before);
 
-        // The sizes are without the 28 octets of the lower-layer headers.
         let one = CompoundBuf::new()
             .with(&extended_report(&[0; 32]))
             .with(&goodbye(&[0, 0, 0, 2]));
@@ -2850,7 +2848,6 @@ mod tests {
         let before = format!("{:?}", participant.context);
 
         assert!(receive(&mut participant, 5_000, ADDRESS_A, &packet(1, 10)));
-        // Not looked up in the member table any more.
         assert!(receive(
             &mut participant,
             5_000,

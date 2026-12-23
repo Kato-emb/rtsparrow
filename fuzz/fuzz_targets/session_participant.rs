@@ -95,7 +95,6 @@ fuzz_target!(|data: &[u8]| {
     let mut now = Duration::ZERO;
     // Whether a random number was passed, and whether a time was passed after it.
     let (mut random, mut scheduled) = (false, false);
-    // Whether the participant was told to leave, and whether it has left.
     let (mut leaving, mut left) = (false, false);
     let mut rest = data;
     while let [kind, host, elapsed_ms, len, after @ ..] = rest {
