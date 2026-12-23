@@ -47,6 +47,13 @@ impl SequenceNumber {
     pub const fn get(self) -> u16 {
         self.0
     }
+
+    /// The sequence number `count` packets later, modulo 2^16.
+    ///
+    /// `count` is a number of packets to advance by, not a sequence number.
+    pub const fn wrapping_add(self, count: u16) -> Self {
+        Self(self.0.wrapping_add(count))
+    }
 }
 
 /// The RTP timestamp: the sampling instant of the first octet in the RTP data
@@ -331,6 +338,16 @@ mod tests {
         }
         for value in [72, 73, 128, 255] {
             assert_eq!(PayloadType::new(value), None);
+        }
+    }
+
+    #[test]
+    fn sequence_number_wraps_around_after_65535() {
+        for (value, count, expected) in [(65535, 1, 0), (65534, 3, 1), (1, 65535, 0), (7, 0, 7)] {
+            assert_eq!(
+                SequenceNumber::new(value).wrapping_add(count),
+                SequenceNumber::new(expected)
+            );
         }
     }
 
