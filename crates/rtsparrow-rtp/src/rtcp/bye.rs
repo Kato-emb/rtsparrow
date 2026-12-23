@@ -658,7 +658,7 @@ mod tests {
             &[0, 1, 0, 0],
             &[0, 0, 1, 0],
             &[0, 0, 0, 1],
-            // Octets are also left after the boundary.
+            // `NonNullByePadding` must take precedence over `TrailingBytes`.
             &[2, b'a', b'b', 1, 0, 0, 0, 0],
         ] {
             assert_eq!(
