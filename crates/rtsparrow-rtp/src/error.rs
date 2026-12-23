@@ -58,6 +58,11 @@ pub enum Error {
     IncompleteByeSource,
     /// A BYE packet has more than 31 SSRC/CSRC identifiers.
     TooManyByeSources,
+    /// An octet between the end of the reason for leaving and the next 32-bit
+    /// boundary is not null.
+    NonNullByePadding,
+    /// The reason for leaving has more than 255 octets.
+    ByeReasonTooLong,
 }
 
 impl fmt::Display for Error {
@@ -105,6 +110,10 @@ impl fmt::Display for Error {
                 "the SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit identifiers"
             }
             Self::TooManyByeSources => "a BYE packet has more than 31 SSRC/CSRC identifiers",
+            Self::NonNullByePadding => {
+                "an octet between the end of the reason for leaving and the next 32-bit boundary is not null"
+            }
+            Self::ByeReasonTooLong => "the reason for leaving has more than 255 octets",
         })
     }
 }
@@ -225,6 +234,14 @@ mod tests {
             (
                 Error::TooManyByeSources,
                 "a BYE packet has more than 31 SSRC/CSRC identifiers",
+            ),
+            (
+                Error::NonNullByePadding,
+                "an octet between the end of the reason for leaving and the next 32-bit boundary is not null",
+            ),
+            (
+                Error::ByeReasonTooLong,
+                "the reason for leaving has more than 255 octets",
             ),
         ] {
             assert_eq!(format!("{error}"), text);

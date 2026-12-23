@@ -106,6 +106,13 @@ impl Encode for Header {
     }
 }
 
+/// The number of null octets from `position` to the next 32-bit boundary.
+///
+/// `position` is counted from a 32-bit boundary.
+pub(super) const fn null_octets_to_boundary(position: usize) -> usize {
+    4_usize.saturating_sub(position % 4) % 4
+}
+
 /// An RTCP packet of any packet type (RFC 3550 §6.1).
 ///
 /// A received packet comes out of a [`CompoundPacket`] as a `Packet` first,

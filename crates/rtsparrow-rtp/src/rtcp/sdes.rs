@@ -4,7 +4,7 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
-use super::packet::{Header, Packet, PacketType};
+use super::packet::{Header, Packet, PacketType, null_octets_to_boundary};
 use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::{Error, SsrcIdentifier};
 
@@ -197,13 +197,6 @@ pub struct SdesChunk<'a> {
     pub items: &'a SdesItems,
 }
 
-/// The number of null octets after END, up to the next 32-bit boundary.
-///
-/// `position` is that after END, counted from a 32-bit boundary.
-const fn null_octets_after_end(position: usize) -> usize {
-    4_usize.saturating_sub(position % 4) % 4
-}
-
 impl<'a> Decode<'a> for SdesChunk<'a> {
     type Error = Error;
 
@@ -219,7 +212,7 @@ impl<'a> Decode<'a> for SdesChunk<'a> {
             .get(..r.position().saturating_sub(start))
             .ok_or(Error::UnexpectedEnd)?;
         r.read_u8()?;
-        let null_octets = r.read_slice(null_octets_after_end(r.position()))?;
+        let null_octets = r.read_slice(null_octets_to_boundary(r.position()))?;
         if null_octets.iter().any(|&octet| octet != 0) {
             return Err(Error::NonNullSdesPadding);
         }
@@ -397,7 +390,7 @@ impl<const N: usize> SdesChunksBuf<N> {
         // Written although the array starts as zeros: a `push` that failed may
         // have left other octets here.
         w.write_u8(END)?;
-        w.write_zeros(null_octets_after_end(w.position()))?;
+        w.write_zeros(null_octets_to_boundary(w.position()))?;
         self.len = self.len.saturating_add(w.position());
         Ok(())
     }
