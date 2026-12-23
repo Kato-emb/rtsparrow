@@ -1,8 +1,9 @@
 //! Decodes arbitrary octets as a compound RTCP packet, and checks that each
-//! packet it accepts, and each report and source description read from one,
-//! encodes to octets that decode to the same value. The chunks of a source
-//! description, pushed to a buffer one by one, and the private extensions in
-//! them must also encode to the octets they were read from.
+//! packet it accepts, and each report, source description, goodbye and
+//! application-defined packet read from one, encodes to octets that decode to the
+//! same value. The chunks of a source description and the identifiers of a
+//! goodbye, pushed to a buffer one by one, and the private extensions in the
+//! chunks must also encode to the octets they were read from.
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -14,8 +15,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp::rtcp::{
-    CompoundPacket, Packet, ReceiverReport, SdesChunksBuf, SdesPrivateExtension, SenderReport,
-    SourceDescription,
+    ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, Packet, ReceiverReport,
+    SdesChunksBuf, SdesPrivateExtension, SenderReport, SourceDescription,
 };
 
 /// The room for the chunks of one packet: as many octets as libFuzzer puts in an
@@ -91,6 +92,40 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(extension.encode_into(&mut buf), Ok(len));
                     assert_eq!(buf, item.text);
                 }
+            }
+        }
+        if let Ok(goodbye) = Goodbye::try_from(packet) {
+            let len = goodbye.encoded_len();
+            let mut buf = vec![0; len];
+            assert_eq!(goodbye.encode_into(&mut buf), Ok(len));
+            assert_eq!(Goodbye::try_from(decode_one(&buf)), Ok(goodbye));
+            if packet.padding == 0 {
+                if len == octets.len() {
+                    assert_eq!(buf, octets);
+                } else {
+                    // A reason of length zero is not written. The headers are not
+                    // compared: their lengths differ.
+                    assert!(goodbye.reason.is_empty());
+                    assert_eq!(len + 4, octets.len());
+                    assert_eq!(buf[4..], octets[4..len]);
+                }
+            }
+
+            let sources = goodbye.sources;
+            let mut pushed = ByeSourcesBuf::new();
+            for source in sources {
+                assert_eq!(pushed.push(source), Ok(()));
+            }
+            assert_eq!(pushed.as_bytes(), sources.as_bytes());
+            assert_eq!(ByeSourcesBuf::from(sources), pushed);
+        }
+        if let Ok(app) = ApplicationDefined::try_from(packet) {
+            let len = app.encoded_len();
+            let mut buf = vec![0; len];
+            assert_eq!(app.encode_into(&mut buf), Ok(len));
+            assert_eq!(ApplicationDefined::try_from(decode_one(&buf)), Ok(app));
+            if packet.padding == 0 {
+                assert_eq!(buf, octets);
             }
         }
     }
