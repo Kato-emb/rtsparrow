@@ -77,6 +77,12 @@ impl ExtendedSequenceNumber {
         Self(value)
     }
 
+    /// Creates an extended sequence number from the count of sequence number
+    /// cycles and the highest sequence number received.
+    pub const fn from_parts(cycles: u16, highest: rtp::SequenceNumber) -> Self {
+        Self(((cycles as u32) << 16) | highest.get() as u32)
+    }
+
     /// The numeric value.
     pub const fn get(self) -> u32 {
         self.0
@@ -658,6 +664,21 @@ mod tests {
     fn extended_sequence_number_keeps_its_value() {
         assert_eq!(ExtendedSequenceNumber::new(0).get(), 0);
         assert_eq!(ExtendedSequenceNumber::new(u32::MAX).get(), u32::MAX);
+    }
+
+    #[test]
+    fn extended_sequence_number_has_the_cycles_in_the_high_16_bits() {
+        for (cycles, highest, expected) in [
+            (1, 2, 0x0001_0002),
+            (0xffff, 0, 0xffff_0000),
+            (0, 0xffff, 0x0000_ffff),
+            (0xffff, 0xffff, u32::MAX),
+        ] {
+            assert_eq!(
+                ExtendedSequenceNumber::from_parts(cycles, rtp::SequenceNumber::new(highest)),
+                ExtendedSequenceNumber::new(expected)
+            );
+        }
     }
 
     #[test]
