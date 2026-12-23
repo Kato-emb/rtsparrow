@@ -1062,7 +1062,13 @@ impl Leaving {
         let goodbyes = compound
             .iter()
             .filter_map(|packet| Goodbye::try_from(packet).ok())
-            .filter(|goodbye| goodbye.sources.iter().any(|source| source != self.ssrc))
+            // Not leaving out a BYE packet without an SSRC identifier: it is "valid, but
+            // useless" (RFC 3550 §6.6), and is from another participant, since this one
+            // never sends any.
+            .filter(|goodbye| {
+                goodbye.sources.is_empty()
+                    || goodbye.sources.iter().any(|source| source != self.ssrc)
+            })
             .count();
         // Not for every compound packet: "avg_rtcp_size is updated only for received BYE
         // packets" (RFC 3550 §6.3.7).
@@ -2828,8 +2834,8 @@ mod tests {
             .with(&goodbye(&[0, 0, 0, 4]));
         for (compound, len, members, avg_rtcp_size) in [
             (one, 48, 2, 976),
-            (without_source, 28, 2, 976),
-            (two, 40, 4, 983),
+            (without_source, 28, 3, 971),
+            (two, 40, 5, 979),
         ] {
             assert_eq!(compound.octets().len(), len);
             receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
