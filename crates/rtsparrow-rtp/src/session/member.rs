@@ -2,7 +2,6 @@ use core::time::Duration;
 
 use super::Instant;
 use super::reception::ReceptionStatistics;
-use crate::SsrcIdentifier;
 use crate::rtp::{ClockRate, SequenceNumber, Timestamp};
 
 /// How long a member is kept after its BYE packet, so that packets arriving
@@ -28,7 +27,6 @@ pub(crate) struct Member {
 /// What is kept across the states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Context {
-    ssrc: SsrcIdentifier,
     /// When the last RTP or RTCP packet from the member arrived, not counting
     /// the BYE packet and the packets after it.
     last_heard: Instant,
@@ -77,10 +75,9 @@ struct Left {
 impl Member {
     /// Creates an entry, not yet valid, for an SSRC or CSRC identifier that
     /// appeared for the first time in a packet that arrived at `arrival`.
-    pub(crate) const fn new(ssrc: SsrcIdentifier, arrival: Instant) -> Self {
+    pub(crate) const fn new(arrival: Instant) -> Self {
         Self {
             context: Context {
-                ssrc,
                 last_heard: arrival,
             },
             state: State::NotYetValid(NotYetValid { next: None }),
@@ -127,11 +124,6 @@ impl Member {
     /// Handles a BYE packet from the member (RFC 3550 §6.2.1).
     pub(crate) fn handle_bye(&mut self, arrival: Instant) {
         self.state = self.state.handle_bye(arrival);
-    }
-
-    /// The SSRC identifier of the member.
-    pub(crate) const fn ssrc(&self) -> SsrcIdentifier {
-        self.context.ssrc
     }
 
     /// Whether the member is valid and has not left, and so counts as a member
@@ -276,7 +268,6 @@ impl DataReceived {
 mod tests {
     use super::*;
 
-    const SSRC: SsrcIdentifier = SsrcIdentifier::new(0x1234_5678);
     const SENDER_TIMEOUT: Duration = Duration::from_secs(10);
     const MEMBER_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -295,7 +286,7 @@ mod tests {
 
     /// A valid member from which no RTP data packet has been received.
     fn without_data() -> Member {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         member.handle_cname(at(0));
         member
     }
@@ -315,15 +306,14 @@ mod tests {
 
     #[test]
     fn a_new_member_is_not_yet_valid() {
-        let member = Member::new(SSRC, at(0));
-        assert_eq!(member.ssrc(), SSRC);
+        let member = Member::new(at(0));
         assert!(!member.is_valid());
         assert!(!member.is_active_sender(at(0), SENDER_TIMEOUT));
     }
 
     #[test]
     fn two_consecutive_sequence_numbers_make_a_member_valid() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         for (arrival_ms, sequence_number, valid) in
             [(0, 10, false), (20, 12, false), (40, 13, true)]
         {
@@ -338,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_cname_makes_a_member_valid() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         member.handle_cname(at(0));
         assert!(member.is_valid());
         assert!(!member.is_active_sender(at(0), SENDER_TIMEOUT));
@@ -352,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_member_made_valid_by_a_cname_does_not_wait_for_the_next_sequence_number() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         assert!(!receive(&mut member, 0, 10));
         member.handle_cname(at(20));
         assert!(member.is_valid());
@@ -361,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_second_appearance_as_a_csrc_makes_a_member_valid() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         assert!(!member.is_valid());
         member.handle_csrc(at(20));
         assert!(member.is_valid());
@@ -372,7 +362,7 @@ mod tests {
 
     #[test]
     fn a_first_appearance_as_a_csrc_after_an_rtp_packet_makes_a_member_valid() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         assert!(!receive(&mut member, 0, 10));
         assert!(!member.is_valid());
         member.handle_csrc(at(20));
@@ -414,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_member_not_yet_valid_times_out_after_its_last_packet() {
-        let mut member = Member::new(SSRC, at(0));
+        let mut member = Member::new(at(0));
         assert!(!receive(&mut member, 20_000, 10));
         assert!(!member.is_timed_out(at(45_000), MEMBER_TIMEOUT));
         assert!(member.is_timed_out(at(45_001), MEMBER_TIMEOUT));
@@ -422,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_bye_ends_every_state() {
-        for mut member in [Member::new(SSRC, at(0)), without_data(), with_data()] {
+        for mut member in [Member::new(at(0)), without_data(), with_data()] {
             member.handle_bye(at(1_000));
             assert!(!member.is_valid());
             assert!(!member.is_active_sender(at(1_000), SENDER_TIMEOUT));
