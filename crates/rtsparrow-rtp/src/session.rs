@@ -3,12 +3,17 @@
 mod instant;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the member table that keeps these is not in yet")
+    expect(dead_code, reason = "the participant that uses these is not in yet")
 )]
 mod member;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the member table that keeps these is not in yet")
+    expect(dead_code, reason = "the participant that uses these is not in yet")
+)]
+mod member_table;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the participant that uses these is not in yet")
 )]
 mod reception;
 
