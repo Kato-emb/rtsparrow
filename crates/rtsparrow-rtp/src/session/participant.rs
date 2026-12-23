@@ -797,6 +797,34 @@ impl<const N: usize, const P: usize> Context<N, P> {
         Ok((report_len.saturating_add(description_len), report_blocks))
     }
 
+    /// Writes a receiver report, an SDES packet with the CNAME of the participant and a
+    /// BYE packet, all with the SSRC identifier `ssrc`, to the start of `buf`. Returns
+    /// their length and the reception report blocks in the report, which are those that
+    /// fit in `buf`.
+    fn encode_goodbye(
+        &self,
+        ssrc: SsrcIdentifier,
+        buf: &mut [u8],
+    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), Error> {
+        // Not all of `buf` for the report: its blocks would leave no room for the BYE
+        // packet.
+        let report_buf = buf
+            .len()
+            .checked_sub(GOODBYE_SIZE)
+            .and_then(|len| buf.get_mut(..len))
+            .ok_or(Error::BufferTooSmall)?;
+        let (report_len, report_blocks) = self.encode_report(ssrc, report_buf)?;
+        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let mut sources = ByeSourcesBuf::new();
+        sources.push(ssrc).map_err(|_| Error::TooManyByeSources)?;
+        let goodbye_len = Goodbye {
+            sources: &sources,
+            reason: &[],
+        }
+        .encode_into(rest)?;
+        Ok((report_len.saturating_add(goodbye_len), report_blocks))
+    }
+
     /// The reception report blocks of the next report, at most `max_count` of
     /// them: the first ones that are due, in the order of the SSRC identifiers
     /// after the one that the last block was sent about, modulo 2^32.
@@ -859,13 +887,24 @@ impl Joined {
     }
 
     fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
-        mut self,
+        self,
         context: &mut Context<N, P>,
         arrival: Instant,
         from: SocketAddr,
         compound: &CompoundPacket,
     ) -> Self {
         context.receive_compound_rtcp_packet(self.ssrc, arrival, from, compound);
+        self.compound_received(context, arrival, compound)
+    }
+
+    /// Updates the variables after the receipt of `compound` (RFC 3550 §6.3.3 and
+    /// §6.3.4), whose packets `context` has processed already.
+    fn compound_received<const N: usize, const P: usize>(
+        mut self,
+        context: &Context<N, P>,
+        arrival: Instant,
+        compound: &CompoundPacket,
+    ) -> Self {
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
             packet_size(compound.as_bytes().len(), context.lower_layer_header_size),
@@ -923,19 +962,31 @@ impl Joined {
         // Not changing any state before the whole compound packet is written: after an
         // error, the reporting intervals would have started without a report.
         let (len, report_blocks) = context.encode_report(self.ssrc, buf)?;
-        for block in &*report_blocks {
+        self.transmit_pending = false;
+        Ok(Some((self.report_sent(context, &report_blocks, len), len)))
+    }
+
+    /// Updates the variables after the transmission of a compound RTCP packet of
+    /// `len` octets with `report_blocks` (RFC 3550 §6.3.6), and starts the next
+    /// reporting interval of the sources in them (RFC 3550 §6.4).
+    fn report_sent<const N: usize, const P: usize>(
+        mut self,
+        context: &mut Context<N, P>,
+        report_blocks: &ReportBlocks,
+        len: usize,
+    ) -> Self {
+        for block in report_blocks {
             if let Some(entry) = context.members.get_mut(&block.ssrc) {
                 entry.member.handle_report_sent();
             }
             context.last_reported = Some(block.ssrc);
         }
-        self.transmit_pending = false;
         self.initial = false;
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
             packet_size(len, context.lower_layer_header_size),
         );
-        Ok(Some((self, len)))
+        self
     }
 
     /// Leaves the session at `now` (RFC 3550 §6.3.7), and returns the next state.
@@ -950,6 +1001,16 @@ impl Joined {
         if self.initial {
             return State::Left;
         }
+        State::Leaving(self.leaving(context, now))
+    }
+
+    /// The state of the participant once it has decided at `now` to leave and has a
+    /// BYE packet to transmit (RFC 3550 §6.3.7).
+    fn leaving<const N: usize, const P: usize>(
+        self,
+        context: &mut Context<N, P>,
+        now: Instant,
+    ) -> Leaving {
         let avg_rtcp_size = packet_size(
             goodbye_compound_packet_size(
                 context.cname_len,
@@ -958,7 +1019,7 @@ impl Joined {
             context.lower_layer_header_size,
         )
         .saturating_mul(AVG_RTCP_SIZE_SCALE);
-        let leaving = Leaving {
+        Leaving {
             ssrc: self.ssrc,
             tp: now,
             tn: None,
@@ -966,8 +1027,8 @@ impl Joined {
             members: 1,
             avg_rtcp_size,
             transmit_pending: context.member_count() <= MAX_MEMBERS_WITHOUT_BYE_BACKOFF,
-        };
-        State::Leaving(leaving.schedule(context))
+        }
+        .schedule(context)
     }
 
     /// Schedules the first RTCP packet (RFC 3550 §6.3.2), if that is not done yet
@@ -1121,25 +1182,8 @@ impl Leaving {
         if !self.transmit_pending {
             return Ok(None);
         }
-        // Not all of `buf` for the report: its blocks would leave no room for the BYE
-        // packet.
-        let report_buf = buf
-            .len()
-            .checked_sub(GOODBYE_SIZE)
-            .and_then(|len| buf.get_mut(..len))
-            .ok_or(Error::BufferTooSmall)?;
-        let (report_len, _) = context.encode_report(self.ssrc, report_buf)?;
-        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
-        let mut sources = ByeSourcesBuf::new();
-        sources
-            .push(self.ssrc)
-            .map_err(|_| Error::TooManyByeSources)?;
-        let goodbye_len = Goodbye {
-            sources: &sources,
-            reason: &[],
-        }
-        .encode_into(rest)?;
-        Ok(Some(report_len.saturating_add(goodbye_len)))
+        let (len, _) = context.encode_goodbye(self.ssrc, buf)?;
+        Ok(Some(len))
     }
 
     /// Schedules the BYE packet (RFC 3550 §6.3.7), if it is not to be transmitted
