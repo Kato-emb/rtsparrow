@@ -4,8 +4,12 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::packet::{Header, Packet, PacketType};
 use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::{Error, SsrcIdentifier};
+
+/// The octets of a packet before its chunks: the header.
+const SOURCE_DESCRIPTION_LEN: usize = 4;
 
 /// The octet that ends the list of items.
 const END: u8 = 0;
@@ -425,6 +429,124 @@ impl<const N: usize> PartialEq for SdesChunksBuf<N> {
 }
 
 impl<const N: usize> Eq for SdesChunksBuf<N> {}
+
+/// The source description packet (RFC 3550 §6.5).
+///
+/// The source count (SC) is not a field: it is the number of `chunks`.
+///
+/// What [`SdesChunks`] does not check is not checked here either. In particular,
+/// a packet without a CNAME item is accepted: that one "MUST be included in each
+/// compound RTCP packet" (RFC 3550 §6.1) is a rule for whoever builds the
+/// compound packet.
+#[doc(alias = "SDES")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceDescription<'a> {
+    /// The chunks, one for each source described. There may be none.
+    pub chunks: &'a SdesChunks,
+}
+
+impl SourceDescription<'_> {
+    /// The number of octets the packet takes when encoded.
+    pub fn encoded_len(&self) -> usize {
+        <Self as Encode>::encoded_len(self)
+    }
+
+    /// Writes the packet to the start of `buf` and returns the length written.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::BufferTooSmall`] if `buf` is shorter than
+    ///   [`encoded_len`](Self::encoded_len).
+    /// - [`Error::TooManyRtcpWords`] if the packet has more than 65536 32-bit
+    ///   words, counting the header.
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        <Self as Encode>::encode_into(self, buf)
+    }
+
+    /// Returns the encoded packet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooManyRtcpWords`] if the packet has more than 65536 32-bit
+    /// words, counting the header.
+    #[cfg(feature = "alloc")]
+    pub fn to_vec(self) -> Result<alloc::vec::Vec<u8>, Error> {
+        <Self as Encode>::to_vec(&self)
+    }
+}
+
+impl<'a> TryFrom<Packet<'a>> for SourceDescription<'a> {
+    type Error = Error;
+
+    /// Reads the packet as a source description.
+    ///
+    /// The padding is discarded, so the source description encodes without it. To
+    /// send padding, use [`Packet`].
+    ///
+    /// # Errors
+    ///
+    /// First:
+    ///
+    /// - [`Error::UnexpectedPacketType`] if the packet type is not
+    ///   [`PacketType::SOURCE_DESCRIPTION`].
+    ///
+    /// Then `count` chunks are checked one after another. For each, in the order
+    /// of the checks:
+    ///
+    /// - [`Error::UnexpectedEnd`] if `body` ends within the chunk, or before it.
+    /// - [`Error::NonNullSdesPadding`] if an octet between END and the next 32-bit
+    ///   boundary is not null.
+    ///
+    /// After all of them:
+    ///
+    /// - [`Error::TrailingBytes`] if octets are left in `body`. RFC 3550 defines
+    ///   none after the chunks: the profile-specific extensions of §6.4.3 are for
+    ///   the sender report and the receiver report.
+    /// - [`Error::TooManySdesChunks`] if `count` is above
+    ///   [`SdesChunks::MAX_COUNT`]. A packet of a
+    ///   [`CompoundPacket`](super::CompoundPacket) never fails with this error.
+    fn try_from(packet: Packet<'a>) -> Result<Self, Error> {
+        if packet.packet_type != PacketType::SOURCE_DESCRIPTION {
+            return Err(Error::UnexpectedPacketType);
+        }
+        let mut r = Reader::new(packet.body);
+        for _ in 0..packet.count {
+            SdesChunk::decode(&mut r)?;
+        }
+        if r.remaining() != 0 {
+            return Err(Error::TrailingBytes);
+        }
+        if usize::from(packet.count) > SdesChunks::MAX_COUNT {
+            return Err(Error::TooManySdesChunks);
+        }
+        Ok(Self {
+            chunks: SdesChunks::from_bytes_unchecked(packet.body),
+        })
+    }
+}
+
+impl Encode for SourceDescription<'_> {
+    type Error = Error;
+
+    fn encoded_len(&self) -> usize {
+        SOURCE_DESCRIPTION_LEN.saturating_add(self.chunks.as_bytes().len())
+    }
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        Header {
+            padding: false,
+            count: u8::try_from(self.chunks.iter().count())
+                .map_err(|_| Error::TooManySdesChunks)?,
+            packet_type: PacketType::SOURCE_DESCRIPTION,
+            packet_len: self.encoded_len(),
+        }
+        .encode(w)?;
+        w.write_slice(self.chunks.as_bytes())?;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -878,5 +1000,247 @@ mod tests {
             "[SdesChunk { ssrc: SsrcIdentifier(9), items: [\
              SdesItem { item_type: SdesItemType(2), text: [65, 108] }] }]"
         );
+    }
+
+    #[rustfmt::skip]
+    const SDES_WITHOUT_CHUNKS: [u8; 4] = [
+        0x80, 0xca, 0x00, 0x00,
+    ];
+
+    #[rustfmt::skip]
+    const SDES_WITH_ONE_CHUNK: [u8; 12] = [
+        0x81, 0xca, 0x00, 0x02,
+        0x9a, 0xbc, 0xde, 0xf0,
+        7, 0, 0, 0,
+    ];
+
+    /// The chunks are those of `TWO_CHUNKS`.
+    #[rustfmt::skip]
+    const SDES_WITH_TWO_CHUNKS: [u8; 28] = [
+        0x82, 0xca, 0x00, 0x06,
+        0x12, 0x34, 0x56, 0x78,
+        1, 3, b'a', b'@',
+        b'b', 2, 2, b'A',
+        b'l', 0, 0, 0,
+        0x9a, 0xbc, 0xde, 0xf0,
+        7, 0, 0, 0,
+    ];
+
+    fn unpadded(packet_type: PacketType, count: u8, body: &[u8]) -> Packet<'_> {
+        Packet {
+            packet_type,
+            count,
+            body,
+            padding: 0,
+        }
+    }
+
+    fn source_description(chunks: &[u8]) -> SourceDescription<'_> {
+        SourceDescription {
+            chunks: SdesChunks::from_bytes(chunks).unwrap(),
+        }
+    }
+
+    /// Source descriptions with zero, one and two chunks, and their octets.
+    fn source_descriptions() -> [(SourceDescription<'static>, &'static [u8]); 3] {
+        [
+            (source_description(&[]), &SDES_WITHOUT_CHUNKS),
+            (
+                source_description(&[0x9a, 0xbc, 0xde, 0xf0, 7, 0, 0, 0]),
+                &SDES_WITH_ONE_CHUNK,
+            ),
+            (source_description(&TWO_CHUNKS), &SDES_WITH_TWO_CHUNKS),
+        ]
+    }
+
+    /// One chunk with `words` 32-bit words of empty NOTE items, between one word
+    /// for the identifier and one for END and the null octets.
+    fn chunk_with(words: usize) -> vec::Vec<u8> {
+        let mut octets = vec![0, 0, 0, 9];
+        octets.extend([7, 0, 7, 0].repeat(words));
+        octets.extend([0; 4]);
+        octets
+    }
+
+    #[test]
+    fn source_description_reads_its_chunks_and_items() {
+        let packet = Packet::from_bytes(&SDES_WITH_TWO_CHUNKS).unwrap();
+        let mut chunks = SourceDescription::try_from(packet).unwrap().chunks.iter();
+
+        let first = chunks.next().unwrap();
+        assert_eq!(first.ssrc, SsrcIdentifier::new(0x1234_5678));
+        assert!(first.items.iter().eq([CNAME, NAME]));
+        let second = chunks.next().unwrap();
+        assert_eq!(second.ssrc, SsrcIdentifier::new(0x9abc_def0));
+        assert!(second.items.iter().eq([EMPTY_NOTE]));
+        assert_eq!(chunks.next(), None);
+    }
+
+    #[test]
+    fn source_description_reads_zero_or_more_chunks() {
+        for (sdes, octets) in source_descriptions() {
+            assert_eq!(
+                SourceDescription::try_from(Packet::from_bytes(octets).unwrap()),
+                Ok(sdes)
+            );
+        }
+    }
+
+    #[test]
+    fn source_description_takes_31_chunks() {
+        let body = NO_ITEMS.repeat(31);
+        let packet = unpadded(PacketType::SOURCE_DESCRIPTION, 31, &body);
+        let sdes = SourceDescription::try_from(packet).unwrap();
+        assert_eq!(sdes.chunks.iter().count(), 31);
+
+        let mut buf = [0xff; 4 + 31 * 8];
+        assert_eq!(sdes.encode_into(&mut buf), Ok(4 + 31 * 8));
+        let (header, chunks) = buf.split_at(4);
+        assert_eq!(header, [0x9f, 0xca, 0x00, 0x3e]);
+        assert_eq!(chunks, body);
+    }
+
+    #[test]
+    fn source_description_drops_the_padding() {
+        let padded = Packet {
+            padding: 4,
+            ..Packet::from_bytes(&SDES_WITH_ONE_CHUNK).unwrap()
+        };
+        let sdes = SourceDescription::try_from(padded).unwrap();
+        let mut buf = [0xff; 12];
+        assert_eq!(sdes.encode_into(&mut buf), Ok(12));
+        assert_eq!(buf, SDES_WITH_ONE_CHUNK);
+    }
+
+    #[test]
+    fn source_description_rejects_another_packet_type_first() {
+        for packet_type in [PacketType::RECEIVER_REPORT, PacketType::GOODBYE] {
+            for (count, body) in [(2, &TWO_CHUNKS[..]), (1, &[])] {
+                assert_eq!(
+                    SourceDescription::try_from(unpadded(packet_type, count, body)),
+                    Err(Error::UnexpectedPacketType)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_description_rejects_a_count_that_is_not_that_of_the_chunks() {
+        for (count, error) in [
+            (0, Error::TrailingBytes),
+            (1, Error::TrailingBytes),
+            (3, Error::UnexpectedEnd),
+        ] {
+            let packet = unpadded(PacketType::SOURCE_DESCRIPTION, count, &TWO_CHUNKS);
+            assert_eq!(SourceDescription::try_from(packet), Err(error), "{count}");
+        }
+    }
+
+    #[test]
+    fn source_description_rejects_a_body_that_ends_within_a_chunk() {
+        for len in 0..TWO_CHUNKS.len() {
+            let body = TWO_CHUNKS.get(..len).unwrap();
+            assert_eq!(
+                SourceDescription::try_from(unpadded(PacketType::SOURCE_DESCRIPTION, 2, body)),
+                Err(Error::UnexpectedEnd),
+                "{len} octets"
+            );
+        }
+    }
+
+    #[test]
+    fn source_description_rejects_an_octet_after_end_before_the_later_checks() {
+        let body = [0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0];
+        for count in [1, 2, 32] {
+            let packet = unpadded(PacketType::SOURCE_DESCRIPTION, count, &body);
+            assert_eq!(
+                SourceDescription::try_from(packet),
+                Err(Error::NonNullSdesPadding),
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_description_rejects_more_than_31_chunks_last() {
+        for (chunks, error) in [
+            (31, Error::UnexpectedEnd),
+            (32, Error::TooManySdesChunks),
+            (33, Error::TrailingBytes),
+        ] {
+            let body = NO_ITEMS.repeat(chunks);
+            let packet = unpadded(PacketType::SOURCE_DESCRIPTION, 32, &body);
+            assert_eq!(SourceDescription::try_from(packet), Err(error), "{chunks}");
+        }
+    }
+
+    #[test]
+    fn source_description_writes_its_chunks_and_leaves_the_rest_of_the_buffer() {
+        for (sdes, octets) in source_descriptions() {
+            let mut buf = [0x5a; 30];
+            assert_eq!(sdes.encoded_len(), octets.len());
+            assert_eq!(sdes.encode_into(&mut buf), Ok(octets.len()));
+            let (written, rest) = buf.split_at(octets.len());
+            assert_eq!(written, octets);
+            assert!(rest.iter().all(|&octet| octet == 0x5a));
+        }
+    }
+
+    #[test]
+    fn source_description_rejects_a_short_buffer() {
+        for (sdes, octets) in source_descriptions() {
+            let mut buf = vec![0; octets.len() - 1];
+            assert_eq!(sdes.encode_into(&mut buf), Err(Error::BufferTooSmall));
+        }
+    }
+
+    #[test]
+    fn source_description_encodes_up_to_65536_words() {
+        let mut buf = vec![0xff; 65537 * 4];
+        let longest = chunk_with(65533);
+        assert_eq!(
+            source_description(&longest).encode_into(&mut buf),
+            Ok(65536 * 4)
+        );
+        assert_eq!(buf.get(..4), Some([0x81, 0xca, 0xff, 0xff].as_slice()));
+
+        let too_long = chunk_with(65534);
+        let sdes = source_description(&too_long);
+        assert_eq!(sdes.encode_into(&mut buf), Err(Error::TooManyRtcpWords));
+        assert_eq!(
+            sdes.encode_into(buf.get_mut(1..).unwrap()),
+            Err(Error::BufferTooSmall)
+        );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn source_description_to_vec_holds_the_encoding() {
+        for (sdes, octets) in source_descriptions() {
+            assert_eq!(sdes.to_vec().as_deref(), Ok(octets));
+        }
+        assert_eq!(
+            source_description(&chunk_with(65534)).to_vec(),
+            Err(Error::TooManyRtcpWords)
+        );
+    }
+
+    #[test]
+    fn source_description_sends_the_chunks_of_a_buf() {
+        let mut chunks = SdesChunksBuf::<64>::new();
+        assert_eq!(
+            chunks.push(SsrcIdentifier::new(0x1234_5678), [CNAME, NAME]),
+            Ok(())
+        );
+        assert_eq!(
+            chunks.push(SsrcIdentifier::new(0x9abc_def0), [EMPTY_NOTE]),
+            Ok(())
+        );
+        let mut buf = [0xff; 28];
+        assert_eq!(
+            SourceDescription { chunks: &chunks }.encode_into(&mut buf),
+            Ok(28)
+        );
+        assert_eq!(buf, SDES_WITH_TWO_CHUNKS);
     }
 }
