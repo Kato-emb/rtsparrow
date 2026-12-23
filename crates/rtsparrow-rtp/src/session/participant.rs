@@ -163,7 +163,12 @@ impl Joined {
         // Not for every packet: only "each CSRC in a validated RTP packet" is
         // processed (RFC 3550 §6.3.3).
         if member.is_valid() {
-            for csrc in packet.csrc_list {
+            for (index, csrc) in packet.csrc_list.iter().enumerate() {
+                // Not processing a repeated identifier again: a second appearance makes a
+                // member valid only if it is in another packet (RFC 3550 §6.2.1).
+                if packet.csrc_list.iter().position(|first| first == csrc) != Some(index) {
+                    continue;
+                }
                 let member = match context.members.get_mut(&csrc) {
                     Some(entry) => {
                         let mut member = entry.member;
@@ -224,8 +229,8 @@ mod tests {
         }
     }
 
-    /// `packet` with one CSRC identifier, given as its four octets.
-    fn with_csrc(packet: Packet<'static>, csrc: &'static [u8; 4]) -> Packet<'static> {
+    /// `packet` with CSRC identifiers, given as four octets each.
+    fn with_csrc(packet: Packet<'static>, csrc: &'static [u8]) -> Packet<'static> {
         Packet {
             csrc_list: CsrcList::from_bytes(csrc).unwrap(),
             ..packet
@@ -377,6 +382,21 @@ mod tests {
             entry(&mut participant, 7).unwrap().rtp_address,
             Some(ADDRESS_A)
         );
+    }
+
+    #[test]
+    fn a_csrc_repeated_in_one_packet_is_processed_once() {
+        let mut participant = participant::<4>();
+        assert!(receive(&mut participant, 0, ADDRESS_A, &packet(1, 10)));
+        for (arrival_ms, sequence_number, valid) in [(20, 11, false), (40, 12, true)] {
+            let packet = with_csrc(
+                packet(1, sequence_number),
+                &[0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 7],
+            );
+            assert!(receive(&mut participant, arrival_ms, ADDRESS_A, &packet));
+            assert_eq!(validity(&mut participant, 7), Some(valid));
+            assert_eq!(validity(&mut participant, 8), Some(valid));
+        }
     }
 
     #[test]
