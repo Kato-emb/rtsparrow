@@ -24,6 +24,7 @@
 #![no_main]
 
 use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
@@ -47,11 +48,14 @@ fn expected_compound(octets: &[u8]) -> Result<&CompoundPacket, Error> {
 
 fuzz_target!(|data: &[u8]| {
     let mut participant = Participant::<MEMBERS, 2>::new(
+        Instant::new(Duration::ZERO),
         SsrcIdentifier::new(1),
         [
             (PayloadType::new(0).unwrap(), ClockRate::new(8_000)),
             (PayloadType::new(96).unwrap(), ClockRate::new(90_000)),
         ],
+        NonZeroU32::new(4_000).unwrap(),
+        28,
     );
     let mut now = Duration::ZERO;
     let mut rest = data;
