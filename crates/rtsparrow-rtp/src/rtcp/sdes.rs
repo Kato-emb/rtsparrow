@@ -2,8 +2,9 @@
 
 use core::fmt;
 use core::iter::FusedIterator;
+use core::ops::Deref;
 
-use crate::codec::{Decode, Reader};
+use crate::codec::{Decode, Encode, Reader, Writer};
 use crate::{Error, SsrcIdentifier};
 
 /// The octet that ends the list of items.
@@ -62,8 +63,9 @@ pub struct SdesItem<'a> {
     pub item_type: SdesItemType,
     /// The text, which may be empty.
     ///
-    /// It has at most [`MAX_TEXT_LEN`](Self::MAX_TEXT_LEN) octets. This is
-    /// checked when encoding.
+    /// It has at most [`MAX_TEXT_LEN`](Self::MAX_TEXT_LEN) octets: "the text can
+    /// be no longer than 255 octets" (RFC 3550 §6.5). This is checked when
+    /// encoding.
     ///
     /// RFC 3550 §6.5 encodes it in UTF-8. This is not checked. The text of a
     /// [`PRIVATE_EXTENSIONS`](SdesItemType::PRIVATE_EXTENSIONS) item starts with
@@ -92,11 +94,28 @@ impl<'a> Decode<'a> for SdesItem<'a> {
     }
 }
 
+impl Encode for SdesItem<'_> {
+    type Error = Error;
+
+    fn encoded_len(&self) -> usize {
+        self.text.len().saturating_add(2)
+    }
+
+    /// Fails with [`Error::SdesTextTooLong`] before it writes anything.
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        let len = u8::try_from(self.text.len()).map_err(|_| Error::SdesTextTooLong)?;
+        w.write_u8(self.item_type.get())?;
+        w.write_u8(len)?;
+        w.write_slice(self.text)?;
+        Ok(())
+    }
+}
+
 /// The items of one chunk (RFC 3550 §6.5).
 ///
 /// It holds the octets of the wire format, without END and the null octets
-/// after it. It is only obtained from a received chunk, whose items have been
-/// checked, so iterating over them does not fail.
+/// after it. It is only obtained from a chunk of [`SdesChunks`], whose items have
+/// been checked, so iterating over them does not fail.
 #[derive(PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SdesItems([u8]);
@@ -319,6 +338,94 @@ impl<'a> Iterator for SdesChunksIter<'a> {
 
 impl FusedIterator for SdesChunksIter<'_> {}
 
+/// Owned [`SdesChunks`], stored inline, with room for `N` octets.
+///
+/// `N` counts octets, not chunks, whose lengths vary. A chunk takes a whole
+/// number of 32-bit words, so if `N` is not a multiple of four, the octets after
+/// the last whole word stay unused.
+#[derive(Clone, Copy)]
+pub struct SdesChunksBuf<const N: usize> {
+    len: usize,
+    bytes: [u8; N],
+}
+
+impl<const N: usize> SdesChunksBuf<N> {
+    /// Creates an empty buffer.
+    pub const fn new() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; N],
+        }
+    }
+
+    /// Appends a chunk: the SSRC/CSRC identifier, the items, END, and null octets
+    /// up to the next 32-bit boundary.
+    ///
+    /// `items` may be an array of [`SdesItem`], or the [`SdesItems`] of a received
+    /// chunk. A chunk with zero items is accepted.
+    ///
+    /// # Errors
+    ///
+    /// Leaves the chunks unchanged. In the order of the checks:
+    ///
+    /// - [`Error::TooManySdesChunks`] if there are already
+    ///   [`SdesChunks::MAX_COUNT`] chunks.
+    /// - [`Error::BufferTooSmall`] if the SSRC/CSRC identifier does not fit in the
+    ///   octets left.
+    /// - For each item in turn, [`Error::SdesTextTooLong`] if its text has more
+    ///   than [`SdesItem::MAX_TEXT_LEN`] octets, then [`Error::BufferTooSmall`] if
+    ///   the item does not fit.
+    /// - [`Error::BufferTooSmall`] if END and the null octets do not fit.
+    pub fn push<'a, I>(&mut self, ssrc: SsrcIdentifier, items: I) -> Result<(), Error>
+    where
+        I: IntoIterator<Item = SdesItem<'a>>,
+    {
+        if self.iter().count() >= SdesChunks::MAX_COUNT {
+            return Err(Error::TooManySdesChunks);
+        }
+        let free = self.bytes.get_mut(self.len..).unwrap_or(&mut []);
+        let mut w = Writer::new(free);
+        w.write_u32(ssrc.get())?;
+        for item in items {
+            item.encode(&mut w)?;
+        }
+        // Written although the array starts as zeros: a `push` that failed may
+        // have left other octets here.
+        w.write_u8(END)?;
+        w.write_zeros(null_octets_after_end(w.position()))?;
+        self.len = self.len.saturating_add(w.position());
+        Ok(())
+    }
+}
+
+impl<const N: usize> Default for SdesChunksBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Deref for SdesChunksBuf<N> {
+    type Target = SdesChunks;
+
+    fn deref(&self) -> &SdesChunks {
+        SdesChunks::from_bytes_unchecked(self.bytes.get(..self.len).unwrap_or(&[]))
+    }
+}
+
+impl<const N: usize> fmt::Debug for SdesChunksBuf<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<const N: usize> PartialEq for SdesChunksBuf<N> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<const N: usize> Eq for SdesChunksBuf<N> {}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -352,6 +459,11 @@ mod tests {
     const EMPTY_NOTE: SdesItem<'static> = SdesItem {
         item_type: SdesItemType::NOTE,
         text: b"",
+    };
+
+    const TOO_LONG: SdesItem<'static> = SdesItem {
+        item_type: SdesItemType::NOTE,
+        text: &[b'a'; 256],
     };
 
     /// Reads `bytes` as exactly one chunk.
@@ -597,6 +709,174 @@ mod tests {
         assert_eq!(
             SdesChunks::from_bytes(octets.get(..32 * 8 - 1).unwrap()),
             Err(Error::UnexpectedEnd)
+        );
+    }
+
+    #[test]
+    fn item_encodes_its_type_length_and_text() {
+        let mut octets = [0xff; 6];
+        assert_eq!(CNAME.encoded_len(), 5);
+        assert_eq!(CNAME.encode_into(&mut octets), Ok(5));
+        assert_eq!(octets, [1, 3, b'a', b'@', b'b', 0xff]);
+    }
+
+    #[test]
+    fn buf_starts_empty() {
+        assert!(SdesChunksBuf::<8>::new().is_empty());
+        assert!(SdesChunksBuf::<8>::default().is_empty());
+    }
+
+    #[test]
+    fn buf_writes_end_and_null_octets_up_to_the_boundary() {
+        for (text, octets) in [
+            (&b"a"[..], &[0, 0, 0, 9, 1, 1, b'a', 0][..]),
+            (b"abcd", &[0, 0, 0, 9, 1, 4, b'a', b'b', b'c', b'd', 0, 0]),
+            (b"abc", &[0, 0, 0, 9, 1, 3, b'a', b'b', b'c', 0, 0, 0]),
+            (b"ab", &[0, 0, 0, 9, 1, 2, b'a', b'b', 0, 0, 0, 0]),
+        ] {
+            let item = SdesItem {
+                item_type: SdesItemType::CANONICAL_NAME,
+                text,
+            };
+            let mut buf = SdesChunksBuf::<12>::new();
+            assert_eq!(buf.push(SsrcIdentifier::new(9), [item]), Ok(()));
+            assert_eq!(buf.as_bytes(), octets);
+        }
+    }
+
+    #[test]
+    fn buf_writes_a_chunk_with_zero_items() {
+        let mut buf = SdesChunksBuf::<8>::new();
+        assert_eq!(buf.push(SsrcIdentifier::new(0x1234_5678), []), Ok(()));
+        assert_eq!(buf.as_bytes(), NO_ITEMS);
+    }
+
+    #[test]
+    fn buf_writes_items_and_chunks_in_order() {
+        let mut buf = SdesChunksBuf::<24>::new();
+        assert_eq!(
+            buf.push(SsrcIdentifier::new(0x1234_5678), [CNAME, NAME]),
+            Ok(())
+        );
+        assert_eq!(
+            buf.push(SsrcIdentifier::new(0x9abc_def0), [EMPTY_NOTE]),
+            Ok(())
+        );
+        assert_eq!(buf.as_bytes(), TWO_CHUNKS);
+        assert_eq!(SdesChunks::from_bytes(buf.as_bytes()), Ok(&*buf));
+    }
+
+    #[test]
+    fn buf_takes_the_items_of_a_received_chunk() {
+        let mut buf = SdesChunksBuf::<24>::new();
+        for chunk in SdesChunks::from_bytes(&TWO_CHUNKS).unwrap() {
+            assert_eq!(buf.push(chunk.ssrc, chunk.items), Ok(()));
+        }
+        assert_eq!(buf.as_bytes(), TWO_CHUNKS);
+    }
+
+    #[test]
+    fn buf_takes_31_chunks() {
+        let ssrc = SsrcIdentifier::new(0x1234_5678);
+        let mut buf = SdesChunksBuf::<256>::new();
+        for _ in 0..31 {
+            assert_eq!(buf.push(ssrc, []), Ok(()));
+        }
+        assert_eq!(buf.as_bytes(), NO_ITEMS.repeat(31));
+        assert_eq!(SdesChunks::from_bytes(buf.as_bytes()), Ok(&*buf));
+
+        assert_eq!(buf.push(ssrc, [TOO_LONG]), Err(Error::TooManySdesChunks));
+        assert_eq!(buf.as_bytes(), NO_ITEMS.repeat(31));
+    }
+
+    #[test]
+    fn buf_takes_a_text_of_at_most_255_octets() {
+        let ssrc = SsrcIdentifier::new(9);
+        let text = [b'a'; 256];
+        let item = |len| SdesItem {
+            item_type: SdesItemType::CANONICAL_NAME,
+            text: text.get(..len).unwrap(),
+        };
+        let mut octets = vec![0, 0, 0, 9, 1, 255];
+        octets.extend([b'a'; 255]);
+        octets.extend([0; 3]);
+
+        let mut buf = SdesChunksBuf::<264>::new();
+        assert_eq!(buf.push(ssrc, [item(256)]), Err(Error::SdesTextTooLong));
+        assert!(buf.is_empty());
+        assert_eq!(buf.push(ssrc, [item(255)]), Ok(()));
+        assert_eq!(buf.as_bytes(), octets);
+    }
+
+    #[test]
+    fn buf_rejects_a_chunk_that_does_not_fit() {
+        fn check<const N: usize>(result: Result<(), Error>) {
+            let mut buf = SdesChunksBuf::<N>::new();
+            assert_eq!(buf.push(SsrcIdentifier::new(9), [CNAME]), result, "{N}");
+            assert_eq!(buf.is_empty(), result.is_err(), "{N}");
+        }
+        // The identifier takes 4 octets, the item 5, END and the null octets 3.
+        check::<0>(Err(Error::BufferTooSmall));
+        check::<3>(Err(Error::BufferTooSmall));
+        check::<4>(Err(Error::BufferTooSmall));
+        check::<8>(Err(Error::BufferTooSmall));
+        check::<9>(Err(Error::BufferTooSmall));
+        check::<11>(Err(Error::BufferTooSmall));
+        check::<12>(Ok(()));
+        check::<13>(Ok(()));
+    }
+
+    #[test]
+    fn buf_checks_the_items_in_order() {
+        let ssrc = SsrcIdentifier::new(9);
+        let mut buf = SdesChunksBuf::<8>::new();
+        assert_eq!(
+            buf.push(ssrc, [CNAME, TOO_LONG]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            buf.push(ssrc, [TOO_LONG, CNAME]),
+            Err(Error::SdesTextTooLong)
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn failed_push_leaves_no_trace() {
+        let mut buf = SdesChunksBuf::<24>::new();
+        assert_eq!(
+            buf.push(SsrcIdentifier::new(0x1234_5678), [CNAME, NAME]),
+            Ok(())
+        );
+        let before = buf;
+
+        // The first item fits, and fills the buffer.
+        assert_eq!(
+            buf.push(SsrcIdentifier::new(0xffff_ffff), [NAME, CNAME]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(buf.as_bytes(), before.as_bytes());
+        // The octets after the chunks differ, and are not compared.
+        assert_ne!(buf.bytes, before.bytes);
+        assert_eq!(buf, before);
+
+        assert_eq!(
+            buf.push(SsrcIdentifier::new(0x9abc_def0), [EMPTY_NOTE]),
+            Ok(())
+        );
+        assert_eq!(buf.as_bytes(), TWO_CHUNKS);
+        assert_ne!(buf, before);
+    }
+
+    #[test]
+    fn debug_of_buf_shows_the_chunks() {
+        let mut buf = SdesChunksBuf::<16>::new();
+        assert_eq!(format!("{buf:?}"), "[]");
+        assert_eq!(buf.push(SsrcIdentifier::new(9), [NAME]), Ok(()));
+        assert_eq!(
+            format!("{buf:?}"),
+            "[SdesChunk { ssrc: SsrcIdentifier(9), items: [\
+             SdesItem { item_type: SdesItemType(2), text: [65, 108] }] }]"
         );
     }
 }
