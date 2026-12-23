@@ -1,5 +1,5 @@
-//! Passes arbitrary octets to a participant as the RTP packets and the compound
-//! RTCP packets of a session.
+//! Passes arbitrary octets to a participant as the RTP packets, the compound RTCP
+//! packets, the times and the random numbers of a session.
 //!
 //! For an RTP packet, checks that each packet it returns is the one
 //! `Packet::from_bytes` decodes, that it ignores only octets that are an RTP
@@ -9,11 +9,19 @@
 //! `CompoundPacket::from_bytes` decodes, and that it fails exactly when that does,
 //! with its error, or when the first packet is not a report.
 //!
-//! The input is a sequence of records: one octet whose least significant bit
-//! selects an RTP packet (0) or a compound RTCP packet (1), one octet that selects
-//! the host of the source transport address, one octet with the milliseconds since
-//! the previous record, one octet with the length of the packet, and the packet. It
-//! ends at the first record that is not complete.
+//! For a time, checks that the next timeout is later than it if the participant had
+//! the random numbers it needs.
+//!
+//! After every record, checks that there is a next timeout.
+//!
+//! The input is a sequence of records: one octet whose two least significant bits
+//! select an RTP packet (0), a compound RTCP packet (1), a time (2) or a random
+//! number (3), one octet that selects the host of the source transport address, one
+//! octet with the milliseconds since the previous record, one octet with the length
+//! of the content, and the content. The content is the packet, or the random number
+//! in its first four octets, with zeros for those missing. A time is that of the
+//! record, and its content is not used. The input ends at the first record that is
+//! not complete.
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -68,18 +76,34 @@ fuzz_target!(|data: &[u8]| {
         let arrival = Instant::new(now);
         let host = Ipv4Addr::new(192, 0, 2, *host);
 
-        if kind & 1 == 0 {
-            let decoded = Packet::from_bytes(octets);
-            match participant.handle_rtp_packet(arrival, (host, 5004).into(), octets) {
-                Ok(Some(packet)) => assert_eq!(decoded, Ok(packet)),
-                Ok(None) => assert!(decoded.is_ok()),
-                Err(error) => assert_eq!(decoded, Err(error)),
+        match kind & 3 {
+            0 => {
+                let decoded = Packet::from_bytes(octets);
+                match participant.handle_rtp_packet(arrival, (host, 5004).into(), octets) {
+                    Ok(Some(packet)) => assert_eq!(decoded, Ok(packet)),
+                    Ok(None) => assert!(decoded.is_ok()),
+                    Err(error) => assert_eq!(decoded, Err(error)),
+                }
             }
-        } else {
-            assert_eq!(
+            1 => assert_eq!(
                 participant.handle_compound_rtcp_packet(arrival, (host, 5005).into(), octets),
                 expected_compound(octets)
-            );
+            ),
+            2 => {
+                let has_random = !participant.poll_random();
+                participant.handle_timeout(arrival);
+                if has_random {
+                    assert!(participant.poll_timeout().unwrap() > arrival);
+                }
+            }
+            _ => {
+                let mut value = [0; 4];
+                for (to, from) in value.iter_mut().zip(octets) {
+                    *to = *from;
+                }
+                participant.handle_random(u32::from_be_bytes(value));
+            }
         }
+        assert!(participant.poll_timeout().is_some());
     }
 });
