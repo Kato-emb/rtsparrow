@@ -10,22 +10,34 @@
 //! with its error, or when the first packet is not a report.
 //!
 //! For a time, checks that the next timeout is later than it if the first RTCP
-//! packet was scheduled and the participant had the random numbers it needs. Then
-//! asks for the compound RTCP packet to transmit, with a buffer as long as the
-//! content of the record. Checks that what is written is a compound RTCP packet that
-//! starts with a receiver report, that there is nothing more to transmit after it,
+//! packet was scheduled, the participant had the random numbers it needs, and it was
+//! not told to leave. Then asks for the compound RTCP packet to transmit, with a
+//! buffer as long as the content of the record. Checks that what is written is a compound RTCP packet that
+//! starts with a receiver report, that it ends with a BYE packet exactly when the
+//! participant was told to leave, that there is nothing more to transmit after it,
 //! and that the only error is that the buffer is too small.
 //!
-//! After every record, checks that there is a next timeout.
+//! After every record, checks that there is a next timeout, unless the participant
+//! was told to leave. Once there is none, asks for the compound RTCP packet to
+//! transmit with a buffer that is long enough, and checks that there is at most one,
+//! which ends with a BYE packet, and that the participant then has no output any more,
+//! whatever the records after that are.
 //!
-//! The input is a sequence of records: one octet whose two least significant bits
-//! select an RTP packet (0), a compound RTCP packet (1), a time (2) or a random
-//! number (3), one octet that selects the host of the source transport address, one
-//! octet with the milliseconds since the previous record, one octet with the length
-//! of the content, and the content. The content is the packet, or the random number
+//! The backoff before a BYE packet is not reached: it needs more than 50 members, and
+//! the member table is smaller. The unit tests cover it.
+//!
+//! The input is a sequence of records: one octet that selects the kind, one octet
+//! that selects the host of the source transport address, one octet with the
+//! milliseconds since the previous record, one octet with the length of the content,
+//! and the content. The content is the packet, or the random number
 //! in its first four octets, with zeros for those missing. A time is that of the
-//! record, and only the length of its content is used. The input ends at the first
-//! record that is not complete.
+//! record, and only the length of its content is used. Leaving is at the time of the
+//! record, and its content is not used. The input ends at the first record that is
+//! not complete.
+//!
+//! The kind is to leave if the three least significant bits of its octet are 4. Else
+//! the two least significant bits select an RTP packet (0), a compound RTCP packet
+//! (1), a time (2) or a random number (3).
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -58,6 +70,15 @@ fn expected_compound(octets: &[u8]) -> Result<&CompoundPacket, Error> {
     Ok(compound)
 }
 
+/// Checks that `octets` are a compound RTCP packet that starts with a receiver
+/// report, and returns whether it ends with a BYE packet.
+fn ends_with_goodbye(octets: &[u8]) -> bool {
+    let compound = expected_compound(octets).unwrap();
+    let first = compound.iter().next().unwrap().packet_type;
+    assert_eq!(first, PacketType::RECEIVER_REPORT);
+    compound.iter().last().unwrap().packet_type == PacketType::GOODBYE
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut participant = Participant::<MEMBERS, 2>::new(
         Instant::new(Duration::ZERO),
@@ -74,6 +95,7 @@ fuzz_target!(|data: &[u8]| {
     let mut now = Duration::ZERO;
     // Whether a random number was passed, and whether a time was passed after it.
     let (mut random, mut scheduled) = (false, false);
+    let (mut leaving, mut left) = (false, false);
     let mut rest = data;
     while let [kind, host, elapsed_ms, len, after @ ..] = rest {
         let Some((octets, after)) = after.split_at_checked(usize::from(*len)) else {
@@ -85,6 +107,10 @@ fuzz_target!(|data: &[u8]| {
         let host = Ipv4Addr::new(192, 0, 2, *host);
 
         match kind & 3 {
+            _ if kind & 7 == 4 => {
+                participant.leave(arrival);
+                leaving = true;
+            }
             0 => {
                 let decoded = Packet::from_bytes(octets);
                 match participant.handle_rtp_packet(arrival, (host, 5004).into(), octets) {
@@ -101,7 +127,7 @@ fuzz_target!(|data: &[u8]| {
                 let expires = scheduled && !participant.poll_random();
                 participant.handle_timeout(arrival);
                 scheduled = random;
-                if expires {
+                if expires && !leaving {
                     assert!(participant.poll_timeout().unwrap() > arrival);
                 }
 
@@ -109,9 +135,7 @@ fuzz_target!(|data: &[u8]| {
                 let buf = &mut buf[..octets.len()];
                 match participant.poll_transmit(buf) {
                     Ok(Some(len)) => {
-                        let compound = expected_compound(&buf[..len]).unwrap();
-                        let first = compound.iter().next().unwrap().packet_type;
-                        assert_eq!(first, PacketType::RECEIVER_REPORT);
+                        assert_eq!(ends_with_goodbye(&buf[..len]), leaving);
                         assert_eq!(participant.poll_transmit(buf), Ok(None));
                     }
                     Ok(None) => {}
@@ -127,6 +151,19 @@ fuzz_target!(|data: &[u8]| {
                 random = true;
             }
         }
-        assert!(participant.poll_timeout().is_some());
+        if participant.poll_timeout().is_none() {
+            assert!(leaving);
+            let mut buf = [0; u8::MAX as usize];
+            if let Some(len) = participant.poll_transmit(&mut buf).unwrap() {
+                assert!(!left);
+                assert!(ends_with_goodbye(&buf[..len]));
+            }
+            left = true;
+        }
+        if left {
+            assert_eq!(participant.poll_transmit(&mut [0; 255]), Ok(None));
+            assert_eq!(participant.poll_timeout(), None);
+            assert!(!participant.poll_random());
+        }
     }
 });
