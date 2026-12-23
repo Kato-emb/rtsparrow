@@ -10,6 +10,7 @@ mod error;
 pub mod ntp;
 pub mod rtcp;
 pub mod rtp;
+pub mod session;
 mod ssrc;
 
 pub use error::Error;
