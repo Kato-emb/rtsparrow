@@ -1,5 +1,5 @@
 //! Passes arbitrary octets to a participant as the RTP packets, the compound RTCP
-//! packets, the times and the random numbers of a session.
+//! packets, the times, the random numbers and the new SSRC identifiers of a session.
 //!
 //! For an RTP packet, checks that each packet it returns is the one
 //! `Packet::from_bytes` decodes, that it ignores only octets that are an RTP
@@ -19,6 +19,9 @@
 //! SSRC identifier also leads to a BYE packet; after that one, a report without a BYE
 //! packet may follow.
 //!
+//! For a new SSRC identifier, checks that the participant does not ask for one after it
+//! if it did not before.
+//!
 //! After every record, checks that there is a next timeout, unless the participant
 //! was told to leave. Once there is none, asks for the compound RTCP packet to
 //! transmit with a buffer that is long enough, and checks that there is at most one,
@@ -31,15 +34,15 @@
 //! The input is a sequence of records: one octet that selects the kind, one octet
 //! that selects the host of the source transport address, one octet with the
 //! milliseconds since the previous record, one octet with the length of the content,
-//! and the content. The content is the packet, or the random number
-//! in its first four octets, with zeros for those missing. A time is that of the
-//! record, and only the length of its content is used. Leaving is at the time of the
+//! and the content. The content is the packet, or the random number or the SSRC
+//! identifier in its first four octets, with zeros for those missing. A time is that of
+//! the record, and only the length of its content is used. Leaving is at the time of the
 //! record, and its content is not used. The input ends at the first record that is
 //! not complete.
 //!
-//! The kind is to leave if the three least significant bits of its octet are 4. Else
-//! the two least significant bits select an RTP packet (0), a compound RTCP packet
-//! (1), a time (2) or a random number (3).
+//! The kind is to leave if the three least significant bits of its octet are 4, and a
+//! new SSRC identifier if they are 5. Else the two least significant bits select an RTP
+//! packet (0), a compound RTCP packet (1), a time (2) or a random number (3).
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -81,6 +84,15 @@ fn ends_with_goodbye(octets: &[u8]) -> bool {
     compound.iter().last().unwrap().packet_type == PacketType::GOODBYE
 }
 
+/// The number in the first four octets of `octets`, with zeros for those missing.
+fn first_u32(octets: &[u8]) -> u32 {
+    let mut value = [0; 4];
+    for (to, from) in value.iter_mut().zip(octets) {
+        *to = *from;
+    }
+    u32::from_be_bytes(value)
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut participant = Participant::<MEMBERS, 2>::new(
         Instant::new(Duration::ZERO),
@@ -112,6 +124,11 @@ fuzz_target!(|data: &[u8]| {
             _ if kind & 7 == 4 => {
                 participant.leave(arrival);
                 leaving = true;
+            }
+            _ if kind & 7 == 5 => {
+                let needed = participant.poll_ssrc();
+                participant.handle_ssrc(SsrcIdentifier::new(first_u32(octets)));
+                assert!(needed || !participant.poll_ssrc());
             }
             0 => {
                 let decoded = Packet::from_bytes(octets);
@@ -151,11 +168,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             _ => {
-                let mut value = [0; 4];
-                for (to, from) in value.iter_mut().zip(octets) {
-                    *to = *from;
-                }
-                participant.handle_random(u32::from_be_bytes(value));
+                participant.handle_random(first_u32(octets));
                 random = true;
             }
         }
