@@ -10,5 +10,6 @@ pub use report::{
     ReportBlocksBuf, ReportBlocksIter, SenderInformation, SenderReport,
 };
 pub use sdes::{
-    SdesChunk, SdesChunks, SdesChunksIter, SdesItem, SdesItemType, SdesItems, SdesItemsIter,
+    SdesChunk, SdesChunks, SdesChunksBuf, SdesChunksIter, SdesItem, SdesItemType, SdesItems,
+    SdesItemsIter,
 };

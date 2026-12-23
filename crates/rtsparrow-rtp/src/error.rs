@@ -49,6 +49,8 @@ pub enum Error {
     NonNullSdesPadding,
     /// There are more than 31 SDES chunks.
     TooManySdesChunks,
+    /// The text of an SDES item has more than 255 octets.
+    SdesTextTooLong,
 }
 
 impl fmt::Display for Error {
@@ -88,6 +90,7 @@ impl fmt::Display for Error {
                 "an octet between the end of an SDES item list and the next 32-bit boundary is not null"
             }
             Self::TooManySdesChunks => "there are more than 31 SDES chunks",
+            Self::SdesTextTooLong => "the text of an SDES item has more than 255 octets",
         })
     }
 }
@@ -192,6 +195,10 @@ mod tests {
             (
                 Error::TooManySdesChunks,
                 "there are more than 31 SDES chunks",
+            ),
+            (
+                Error::SdesTextTooLong,
+                "the text of an SDES item has more than 255 octets",
             ),
         ] {
             assert_eq!(format!("{error}"), text);
