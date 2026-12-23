@@ -511,9 +511,10 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// [`leave`](Self::leave), until the BYE packet is scheduled, it is the time of
     /// leaving.
     ///
-    /// It is `None` while a BYE packet is waiting for
+    /// After [`leave`](Self::leave), it is `None` while the BYE packet is waiting for
     /// [`poll_transmit`](Self::poll_transmit), and once the participant has left the
-    /// session.
+    /// session. A BYE packet after a collision of the SSRC identifier does not change it:
+    /// it is still the time of the next report.
     ///
     /// Every input can change it, also to an earlier time, so call this again after
     /// each one.
