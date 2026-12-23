@@ -29,7 +29,8 @@ pub(crate) struct Member {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Context {
     ssrc: SsrcIdentifier,
-    /// When the last RTP or RTCP packet from the member arrived.
+    /// When the last RTP or RTCP packet from the member arrived, not counting
+    /// the BYE packet and the packets after it.
     last_heard: Instant,
 }
 
@@ -122,7 +123,7 @@ impl Member {
 
     /// Handles a BYE packet from the member (RFC 3550 §6.2.1).
     pub(crate) fn handle_bye(&mut self, arrival: Instant) {
-        self.state = self.state.handle_bye(&mut self.context, arrival);
+        self.state = self.state.handle_bye(arrival);
     }
 
     /// The SSRC identifier of the member.
@@ -205,10 +206,9 @@ impl State {
         self.validate(context, arrival)
     }
 
-    fn handle_bye(self, context: &mut Context, arrival: Instant) -> Self {
+    fn handle_bye(self, arrival: Instant) -> Self {
         match self {
             Self::NotYetValid(_) | Self::NoDataReceived | Self::DataReceived(_) => {
-                context.last_heard = arrival;
                 Self::Left(Left { since: arrival })
             }
             Self::Left(_) => self,
