@@ -53,6 +53,11 @@ pub enum Error {
     SdesTextTooLong,
     /// The SDES item type is not that of the item being read.
     UnexpectedSdesItemType,
+    /// The SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit
+    /// identifiers.
+    IncompleteByeSource,
+    /// A BYE packet has more than 31 SSRC/CSRC identifiers.
+    TooManyByeSources,
 }
 
 impl fmt::Display for Error {
@@ -96,6 +101,10 @@ impl fmt::Display for Error {
             Self::UnexpectedSdesItemType => {
                 "the SDES item type is not that of the item being read"
             }
+            Self::IncompleteByeSource => {
+                "the SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit identifiers"
+            }
+            Self::TooManyByeSources => "a BYE packet has more than 31 SSRC/CSRC identifiers",
         })
     }
 }
@@ -208,6 +217,14 @@ mod tests {
             (
                 Error::UnexpectedSdesItemType,
                 "the SDES item type is not that of the item being read",
+            ),
+            (
+                Error::IncompleteByeSource,
+                "the SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit identifiers",
+            ),
+            (
+                Error::TooManyByeSources,
+                "a BYE packet has more than 31 SSRC/CSRC identifiers",
             ),
         ] {
             assert_eq!(format!("{error}"), text);

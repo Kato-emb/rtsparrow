@@ -1,9 +1,11 @@
 //! The RTCP packets (RFC 3550 §6).
 
+mod bye;
 mod packet;
 mod report;
 mod sdes;
 
+pub use bye::{ByeSources, ByeSourcesBuf, ByeSourcesIter};
 pub use packet::{CompoundPacket, CompoundPacketIter, Packet, PacketType};
 pub use report::{
     CumulativeLost, ExtendedSequenceNumber, ReceiverReport, ReportBlock, ReportBlocks,
