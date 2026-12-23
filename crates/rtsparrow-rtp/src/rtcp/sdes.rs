@@ -74,6 +74,7 @@ pub struct SdesItem<'a> {
     /// RFC 3550 §6.5 encodes it in UTF-8. This is not checked. The text of a
     /// [`PRIVATE_EXTENSIONS`](SdesItemType::PRIVATE_EXTENSIONS) item starts with
     /// the prefix length, an octet that is not a character (RFC 3550 §6.5.8).
+    /// [`SdesPrivateExtension`] reads it.
     pub text: &'a [u8],
 }
 
@@ -544,6 +545,109 @@ impl Encode for SourceDescription<'_> {
         }
         .encode(w)?;
         w.write_slice(self.chunks.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// The text of a PRIV item: a private extension (RFC 3550 §6.5.8).
+///
+/// [`encode_into`](Self::encode_into) and `to_vec` write the octets of the text,
+/// without the type and the length of the item. To send them, put them in an
+/// [`SdesItem`] with the type
+/// [`PRIVATE_EXTENSIONS`](SdesItemType::PRIVATE_EXTENSIONS).
+///
+/// Whether the two strings are UTF-8 is not checked.
+#[doc(alias = "PRIV")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SdesPrivateExtension<'a> {
+    /// The prefix string, a name "to be unique with respect to other PRIV items
+    /// this application might receive" (RFC 3550 §6.5.8).
+    ///
+    /// With `value`, it has at most 254 octets: the prefix length takes one of
+    /// the 255 octets of the text. This is checked when encoding.
+    pub prefix: &'a [u8],
+    /// The value string, "filling the remainder of the item" (RFC 3550 §6.5.8).
+    pub value: &'a [u8],
+}
+
+impl SdesPrivateExtension<'_> {
+    /// The number of octets the text takes when encoded.
+    pub fn encoded_len(&self) -> usize {
+        <Self as Encode>::encoded_len(self)
+    }
+
+    /// Writes the text to the start of `buf` and returns the length written.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::BufferTooSmall`] if `buf` is shorter than
+    ///   [`encoded_len`](Self::encoded_len).
+    /// - [`Error::SdesTextTooLong`] if the prefix length, the prefix string and
+    ///   the value string together have more than [`SdesItem::MAX_TEXT_LEN`]
+    ///   octets.
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        <Self as Encode>::encode_into(self, buf)
+    }
+
+    /// Returns the encoded text.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SdesTextTooLong`] if the prefix length, the prefix string and the
+    /// value string together have more than [`SdesItem::MAX_TEXT_LEN`] octets.
+    #[cfg(feature = "alloc")]
+    pub fn to_vec(self) -> Result<alloc::vec::Vec<u8>, Error> {
+        <Self as Encode>::to_vec(&self)
+    }
+}
+
+impl<'a> TryFrom<SdesItem<'a>> for SdesPrivateExtension<'a> {
+    type Error = Error;
+
+    /// Reads the text of the item as a private extension.
+    ///
+    /// # Errors
+    ///
+    /// In the order of the checks:
+    ///
+    /// - [`Error::UnexpectedSdesItemType`] if the item type is not
+    ///   [`SdesItemType::PRIVATE_EXTENSIONS`].
+    /// - [`Error::UnexpectedEnd`] if the text is empty, or if the prefix length
+    ///   exceeds the octets after it.
+    fn try_from(item: SdesItem<'a>) -> Result<Self, Error> {
+        if item.item_type != SdesItemType::PRIVATE_EXTENSIONS {
+            return Err(Error::UnexpectedSdesItemType);
+        }
+        let mut r = Reader::new(item.text);
+        let prefix_len = usize::from(r.read_u8()?);
+        Ok(Self {
+            prefix: r.read_slice(prefix_len)?,
+            value: r.as_slice(),
+        })
+    }
+}
+
+impl Encode for SdesPrivateExtension<'_> {
+    type Error = Error;
+
+    fn encoded_len(&self) -> usize {
+        self.prefix
+            .len()
+            .saturating_add(self.value.len())
+            .saturating_add(1)
+    }
+
+    /// Fails with [`Error::SdesTextTooLong`] before it writes anything.
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), Error> {
+        if self.encoded_len() > SdesItem::MAX_TEXT_LEN {
+            return Err(Error::SdesTextTooLong);
+        }
+        let prefix_len = u8::try_from(self.prefix.len()).map_err(|_| Error::SdesTextTooLong)?;
+        w.write_u8(prefix_len)?;
+        w.write_slice(self.prefix)?;
+        w.write_slice(self.value)?;
         Ok(())
     }
 }
@@ -1242,5 +1346,179 @@ mod tests {
             Ok(28)
         );
         assert_eq!(buf, SDES_WITH_TWO_CHUNKS);
+    }
+
+    fn private_item(text: &[u8]) -> SdesItem<'_> {
+        SdesItem {
+            item_type: SdesItemType::PRIVATE_EXTENSIONS,
+            text,
+        }
+    }
+
+    /// Private extensions, and the octets of their texts.
+    const PRIVATE_EXTENSIONS: [(SdesPrivateExtension<'static>, &[u8]); 4] = [
+        (
+            SdesPrivateExtension {
+                prefix: b"app",
+                value: b"xy",
+            },
+            &[3, b'a', b'p', b'p', b'x', b'y'],
+        ),
+        (
+            SdesPrivateExtension {
+                prefix: b"",
+                value: b"xy",
+            },
+            &[0, b'x', b'y'],
+        ),
+        (
+            SdesPrivateExtension {
+                prefix: b"app",
+                value: b"",
+            },
+            &[3, b'a', b'p', b'p'],
+        ),
+        (
+            SdesPrivateExtension {
+                prefix: b"",
+                value: b"",
+            },
+            &[0],
+        ),
+    ];
+
+    #[test]
+    fn private_extension_reads_the_prefix_and_the_value() {
+        for (extension, text) in PRIVATE_EXTENSIONS {
+            assert_eq!(
+                SdesPrivateExtension::try_from(private_item(text)),
+                Ok(extension)
+            );
+        }
+    }
+
+    #[test]
+    fn private_extension_takes_a_prefix_length_of_128_or_more() {
+        for prefix_len in [128_u8, 253, 254] {
+            let prefix = vec![b'p'; usize::from(prefix_len)];
+            let value = vec![b'v'; 254 - prefix.len()];
+            let text = [&[prefix_len][..], &prefix, &value].concat();
+            let extension = SdesPrivateExtension {
+                prefix: &prefix,
+                value: &value,
+            };
+            assert_eq!(
+                SdesPrivateExtension::try_from(private_item(&text)),
+                Ok(extension)
+            );
+            let mut buf = [0xff; 255];
+            assert_eq!(extension.encode_into(&mut buf), Ok(255));
+            assert_eq!(buf.as_slice(), text);
+        }
+    }
+
+    #[test]
+    fn private_extension_rejects_another_item_type_first() {
+        for text in [&[3, b'a', b'p', b'p'][..], &[], &[1]] {
+            let item = SdesItem {
+                item_type: SdesItemType::CANONICAL_NAME,
+                text,
+            };
+            assert_eq!(
+                SdesPrivateExtension::try_from(item),
+                Err(Error::UnexpectedSdesItemType),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_extension_rejects_a_text_that_ends_within_the_prefix() {
+        for text in [&[][..], &[1], &[4, b'a', b'p', b'p'], &[255, b'a']] {
+            assert_eq!(
+                SdesPrivateExtension::try_from(private_item(text)),
+                Err(Error::UnexpectedEnd),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_extension_writes_the_text_and_leaves_the_rest_of_the_buffer() {
+        for (extension, text) in PRIVATE_EXTENSIONS {
+            let mut buf = [0x5a; 8];
+            assert_eq!(extension.encoded_len(), text.len());
+            assert_eq!(extension.encode_into(&mut buf), Ok(text.len()));
+            let (written, rest) = buf.split_at(text.len());
+            assert_eq!(written, text);
+            assert!(rest.iter().all(|&octet| octet == 0x5a));
+        }
+    }
+
+    #[test]
+    fn private_extension_rejects_a_short_buffer() {
+        for (extension, text) in PRIVATE_EXTENSIONS {
+            let mut buf = vec![0; text.len() - 1];
+            assert_eq!(extension.encode_into(&mut buf), Err(Error::BufferTooSmall));
+        }
+    }
+
+    #[test]
+    fn private_extension_rejects_a_text_of_more_than_255_octets() {
+        let octets = [b'a'; 256];
+        for (prefix_len, value_len) in [(0, 255), (3, 252), (255, 0), (256, 0)] {
+            let extension = SdesPrivateExtension {
+                prefix: octets.get(..prefix_len).unwrap(),
+                value: octets.get(..value_len).unwrap(),
+            };
+            let mut buf = [0x5a; 257];
+            assert_eq!(
+                extension.encode_into(&mut buf),
+                Err(Error::SdesTextTooLong),
+                "{prefix_len} and {value_len} octets"
+            );
+            assert_eq!(buf, [0x5a; 257]);
+            assert_eq!(
+                extension.encode_into(buf.get_mut(..255).unwrap()),
+                Err(Error::BufferTooSmall),
+                "{prefix_len} and {value_len} octets"
+            );
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn private_extension_to_vec_holds_the_encoding() {
+        for (extension, text) in PRIVATE_EXTENSIONS {
+            assert_eq!(extension.to_vec().as_deref(), Ok(text));
+        }
+        let too_long = SdesPrivateExtension {
+            prefix: b"app",
+            value: &[b'v'; 252],
+        };
+        assert_eq!(too_long.to_vec(), Err(Error::SdesTextTooLong));
+    }
+
+    #[test]
+    fn private_extension_is_sent_as_the_text_of_an_item() {
+        #[rustfmt::skip]
+        const CHUNK: [u8; 16] = [
+            0x12, 0x34, 0x56, 0x78,
+            8, 6, 3, b'a',
+            b'p', b'p', b'x', b'y',
+            0, 0, 0, 0,
+        ];
+        let [(extension, _), ..] = PRIVATE_EXTENSIONS;
+        let mut text = [0xff; 6];
+        assert_eq!(extension.encode_into(&mut text), Ok(6));
+        let mut chunks = SdesChunksBuf::<16>::new();
+        assert_eq!(
+            chunks.push(SsrcIdentifier::new(0x1234_5678), [private_item(&text)]),
+            Ok(())
+        );
+        assert_eq!(chunks.as_bytes(), CHUNK);
+
+        let item = only_chunk(&CHUNK).items.iter().next().unwrap();
+        assert_eq!(SdesPrivateExtension::try_from(item), Ok(extension));
     }
 }
