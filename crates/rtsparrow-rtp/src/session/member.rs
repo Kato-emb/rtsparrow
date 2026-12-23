@@ -31,6 +31,19 @@ struct Context {
     /// When the last RTP or RTCP packet from the member arrived, not counting
     /// the BYE packet and the packets after it.
     last_heard: Instant,
+    /// The last sender report from the member, or `None` if none has arrived, not
+    /// counting those after the BYE packet.
+    last_sender_report: Option<LastSenderReport>,
+}
+
+/// What is kept of a sender report for the LSR and DLSR fields of a reception
+/// report block (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastSenderReport {
+    /// The middle 32 bits of its NTP timestamp.
+    ntp_timestamp: ntp::CompactTimestamp,
+    /// When it arrived.
+    arrival: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,19 +77,6 @@ struct DataReceived {
     statistics: ReceptionStatistics,
     /// When the last RTP data packet arrived.
     last_data: Instant,
-    /// The last sender report, or `None` if none has arrived since the first
-    /// RTP data packet that was counted.
-    last_sender_report: Option<LastSenderReport>,
-}
-
-/// What is kept of a sender report for the LSR and DLSR fields of a reception
-/// report block (RFC 3550 §6.4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LastSenderReport {
-    /// The middle 32 bits of its NTP timestamp.
-    ntp_timestamp: ntp::CompactTimestamp,
-    /// When it arrived.
-    arrival: Instant,
 }
 
 /// A member from which a BYE packet has been received.
@@ -93,6 +93,7 @@ impl Member {
         Self {
             context: Context {
                 last_heard: arrival,
+                last_sender_report: None,
             },
             state: State::NotYetValid(NotYetValid { next: None }),
         }
@@ -132,16 +133,15 @@ impl Member {
     /// Handles a sender report from the member. `ntp_timestamp` is its NTP
     /// timestamp.
     ///
-    /// It is kept for the LSR and DLSR fields (RFC 3550 §6.4.1) only if RTP data
-    /// packets have been received from the member. A sender report that arrives
-    /// before them is not kept: a reception report block is only for a source
-    /// from which RTP data packets have been received.
+    /// It is kept for the LSR and DLSR fields, even if no RTP data packet has been
+    /// received from the member: they are about "the most recent RTCP sender
+    /// report (SR) packet", and are zero only "if no SR has been received yet"
+    /// (RFC 3550 §6.4.1).
     ///
     /// It does not make the member valid (RFC 3550 §6.2.1), but it does put off
     /// the timeout (RFC 3550 §6.3.5).
     pub(crate) fn handle_sender_report(&mut self, arrival: Instant, ntp_timestamp: ntp::Timestamp) {
-        self.state = self
-            .state
+        self.state
             .handle_sender_report(&mut self.context, arrival, ntp_timestamp);
     }
 
@@ -246,22 +246,22 @@ impl State {
         }
     }
 
-    fn handle_sender_report(
+    /// Keeps the sender report, which leaves the state as it is.
+    const fn handle_sender_report(
         self,
         context: &mut Context,
         arrival: Instant,
         ntp_timestamp: ntp::Timestamp,
-    ) -> Self {
-        self.hear(context, arrival);
+    ) {
         match self {
-            Self::DataReceived(state) => Self::DataReceived(DataReceived {
-                last_sender_report: Some(LastSenderReport {
+            Self::NotYetValid(_) | Self::NoDataReceived | Self::DataReceived(_) => {
+                context.last_heard = arrival;
+                context.last_sender_report = Some(LastSenderReport {
                     ntp_timestamp: ntp_timestamp.compact(),
                     arrival,
-                }),
-                ..state
-            }),
-            Self::NotYetValid(_) | Self::NoDataReceived | Self::Left(_) => self,
+                });
+            }
+            Self::Left(_) => {}
         }
     }
 
@@ -329,7 +329,6 @@ impl DataReceived {
         Self {
             statistics: ReceptionStatistics::new(sequence_number, timestamp, arrival, clock_rate),
             last_data: arrival,
-            last_sender_report: None,
         }
     }
 
@@ -535,38 +534,48 @@ mod tests {
     ];
 
     #[test]
-    fn a_sender_report_is_kept_once_rtp_data_packets_are_received() {
-        let mut member = Member::new(at(0));
-        assert!(!receive(&mut member, 0, 10));
-        assert!(receive(&mut member, 20, 11));
-        member.handle_sender_report(at(500), NTP_TIMESTAMP);
-
-        let mut state = DataReceived::new(
-            at(20),
-            SequenceNumber::new(11),
-            Timestamp::new(0),
-            ClockRate::new(8_000),
-        );
-        state.last_sender_report = Some(LastSenderReport {
-            ntp_timestamp: ntp::CompactTimestamp::new(0x5678_9abc),
-            arrival: at(500),
-        });
-        let expected = Member {
-            context: Context {
-                last_heard: at(500),
-            },
-            state: State::DataReceived(state),
-        };
-        assert_eq!(member, expected);
+    fn the_most_recent_sender_report_is_kept_in_every_state_before_the_bye() {
+        for before in [Member::new(at(0)), without_data(), with_data()] {
+            let mut member = before;
+            member.handle_sender_report(at(400), ntp::Timestamp::new(1, 0));
+            member.handle_sender_report(at(500), NTP_TIMESTAMP);
+            let expected = Member {
+                context: Context {
+                    last_heard: at(500),
+                    last_sender_report: Some(LastSenderReport {
+                        ntp_timestamp: ntp::CompactTimestamp::new(0x5678_9abc),
+                        arrival: at(500),
+                    }),
+                },
+                ..before
+            };
+            assert_eq!(member, expected);
+        }
     }
 
     #[test]
-    fn a_sender_report_before_the_rtp_data_packets_is_not_kept() {
-        for before in [Member::new(at(0)), without_data()] {
-            let mut member = before;
+    fn a_sender_report_before_the_first_counted_rtp_data_packet_stays() {
+        let mut waiting = Member::new(at(0));
+        assert!(!receive(&mut waiting, 0, 10));
+        for mut member in [waiting, without_data()] {
             member.handle_sender_report(at(500), NTP_TIMESTAMP);
-            assert_eq!(member, heard_at(before, 500));
+            let kept = member.context.last_sender_report;
+            assert!(kept.is_some());
+            assert!(receive(&mut member, 520, 11));
+            assert!(member.is_active_sender(at(520), SENDER_TIMEOUT));
+            assert_eq!(member.context.last_sender_report, kept);
         }
+    }
+
+    #[test]
+    fn a_sender_report_before_the_member_is_valid_stays() {
+        let mut member = Member::new(at(0));
+        member.handle_sender_report(at(500), NTP_TIMESTAMP);
+        let kept = member.context.last_sender_report;
+        assert!(kept.is_some());
+        member.handle_sdes_chunk(at(500), true);
+        assert!(member.is_valid());
+        assert_eq!(member.context.last_sender_report, kept);
     }
 
     #[test]
