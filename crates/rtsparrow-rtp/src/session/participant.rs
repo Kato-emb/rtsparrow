@@ -3550,6 +3550,8 @@ mod tests {
     #[test]
     fn a_new_identifier_that_a_source_uses_before_the_bye_packet_is_given_up() {
         let mut participant = collided();
+        participant.handle_ssrc(SsrcIdentifier::new(1));
+        assert!(participant.poll_ssrc());
         participant.handle_ssrc(SsrcIdentifier::new(200));
         assert!(receive(
             &mut participant,
