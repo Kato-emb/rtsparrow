@@ -90,8 +90,9 @@ pub(crate) fn deterministic_calculated_interval(
 /// `random` is assumed to be uniformly distributed over all the values of
 /// `u32`.
 ///
-/// The result is rounded down to a nanosecond, and is [`Duration::MAX`] if it
-/// does not fit in a [`Duration`].
+/// Steps 4 and 5 each round down to a nanosecond, so the result can be
+/// 1 nanosecond less than the exact value rounded down once. It is
+/// [`Duration::MAX`] if it does not fit in a [`Duration`].
 pub(crate) fn calculated_interval(deterministic: Duration, random: u32) -> Duration {
     let factor = ONE_HALF.saturating_add(u128::from(random));
     // Not a multiplication by 10^9 before the shift: that would overflow `u128`
@@ -188,6 +189,8 @@ mod tests {
     fn calculated_interval_is_randomized_and_compensated() {
         for (deterministic, random, expected) in [
             (Duration::from_secs(5), 0, Duration::new(2, 52_070_335)),
+            // Rounding down only once would give 2.052070341 seconds.
+            (Duration::from_secs(5), 6, Duration::new(2, 52_070_340)),
             (
                 Duration::from_secs(5),
                 1 << 31,
