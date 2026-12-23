@@ -30,3 +30,10 @@ path = "fuzz_targets/rtcp_compound_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "session_participant"
+path = "fuzz_targets/session_participant.rs"
+test = false
+doc = false
+bench = false

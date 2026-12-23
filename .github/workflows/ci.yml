@@ -73,6 +73,7 @@ jobs:
       - run: cargo fuzz build
       - run: cargo fuzz run rtp_packet -- -max_total_time=60
       - run: cargo fuzz run rtcp_compound_packet -- -max_total_time=60
+      - run: cargo fuzz run session_participant -- -max_total_time=60
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
