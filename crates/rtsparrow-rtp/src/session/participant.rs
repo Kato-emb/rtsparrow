@@ -365,6 +365,214 @@ impl<const N: usize, const P: usize> Participant<N, P> {
 }
 
 impl<const N: usize, const P: usize> Context<N, P> {
+    /// Handles an RTP packet as the participant with the SSRC identifier `ssrc`, and
+    /// returns it unless it is to be ignored (RFC 3550 §5.1, §6.3.3 and §8.2).
+    fn receive_rtp_packet<'a>(
+        &mut self,
+        ssrc: SsrcIdentifier,
+        arrival: Instant,
+        from: SocketAddr,
+        packet: Packet<'a>,
+    ) -> Option<Packet<'a>> {
+        let &(_, clock_rate) = self
+            .payload_types
+            .iter()
+            .find(|(payload_type, _)| *payload_type == packet.payload_type)?;
+
+        // Not checking each identifier just before its entry changes: a conflicting
+        // CSRC identifier aborts the processing of the whole packet (RFC 3550 §8.2),
+        // so the reception statistics of the SSRC must not have advanced by then.
+        for identifier in iter::once(packet.ssrc).chain(packet.csrc_list) {
+            let saved = self
+                .members
+                .get_mut(&identifier)
+                .and_then(|entry| entry.rtp_address);
+            if identifier == ssrc || saved.is_some_and(|saved| saved != from) {
+                return None;
+            }
+        }
+
+        let mut member = self
+            .members
+            .get_mut(&packet.ssrc)
+            .map_or_else(|| Member::new(arrival), |entry| entry.member);
+        // Not used to drop the packet: RFC 3550 does not say to discard a packet that
+        // is not counted, and the first ones after a sender restarts are not counted.
+        let _ = member.handle_data(
+            arrival,
+            packet.sequence_number,
+            packet.timestamp,
+            clock_rate,
+        );
+        self.store(packet.ssrc, from, member);
+
+        // Not for every packet: only "each CSRC in a validated RTP packet" is
+        // processed (RFC 3550 §6.3.3).
+        if member.is_valid() {
+            for (index, csrc) in packet.csrc_list.iter().enumerate() {
+                // Not processing a repeated identifier again: a second appearance makes a
+                // member valid only if it is in another packet (RFC 3550 §6.2.1).
+                if packet.csrc_list.iter().position(|first| first == csrc) != Some(index) {
+                    continue;
+                }
+                let member = match self.members.get_mut(&csrc) {
+                    Some(entry) => {
+                        let mut member = entry.member;
+                        member.handle_csrc(arrival);
+                        member
+                    }
+                    None => Member::new(arrival),
+                };
+                self.store(csrc, from, member);
+            }
+        }
+        Some(packet)
+    }
+
+    /// Handles the packets of a compound RTCP packet as the participant with the SSRC
+    /// identifier `ssrc` (RFC 3550 §6.1, §6.3.3, §6.3.4 and §8.2).
+    fn receive_compound_rtcp_packet(
+        &mut self,
+        ssrc: SsrcIdentifier,
+        arrival: Instant,
+        from: SocketAddr,
+        compound: &CompoundPacket,
+    ) {
+        // Not rejecting the compound packet when the conversion of a packet fails: each
+        // packet "may be processed independently" (RFC 3550 §6.1), and rejecting them
+        // all would lose the reports of a source that gets one other packet type wrong.
+        for packet in compound {
+            match packet.packet_type {
+                // Not looking up the SSRC identifiers of the report blocks, here and in a
+                // receiver report: each identifies a source heard by the reporter, which is
+                // unrelated to the source transport address (RFC 3550 §8.2).
+                PacketType::SENDER_REPORT => {
+                    if let Ok(report) = SenderReport::try_from(packet) {
+                        self.receive_element(ssrc, arrival, from, report.ssrc, |member| {
+                            member.handle_sender_report(arrival, report.sender_info.ntp_timestamp);
+                        });
+                    }
+                }
+                PacketType::RECEIVER_REPORT => {
+                    if let Ok(report) = ReceiverReport::try_from(packet) {
+                        self.receive_element(ssrc, arrival, from, report.ssrc, |member| {
+                            member.handle_receiver_report(arrival);
+                        });
+                    }
+                }
+                PacketType::SOURCE_DESCRIPTION => {
+                    if let Ok(description) = SourceDescription::try_from(packet) {
+                        for chunk in description.chunks {
+                            let contains_cname = chunk
+                                .items
+                                .iter()
+                                .any(|item| item.item_type == SdesItemType::CANONICAL_NAME);
+                            self.receive_element(ssrc, arrival, from, chunk.ssrc, |member| {
+                                member.handle_sdes_chunk(arrival, contains_cname);
+                            });
+                        }
+                    }
+                }
+                PacketType::GOODBYE => {
+                    if let Ok(goodbye) = Goodbye::try_from(packet) {
+                        for identifier in goodbye.sources {
+                            // Not creating an entry, unlike for the other elements: a BYE
+                            // packet only removes the entry "if present" (RFC 3550 §6.3.4).
+                            if self.members.get_mut(&identifier).is_some() {
+                                self.receive_element(ssrc, arrival, from, identifier, |member| {
+                                    member.handle_bye(arrival);
+                                });
+                            }
+                        }
+                    }
+                }
+                PacketType::APPLICATION_DEFINED => {
+                    if let Ok(app) = ApplicationDefined::try_from(packet) {
+                        self.receive_element(ssrc, arrival, from, app.ssrc, |member| {
+                            member.handle_app(arrival);
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Handles one element of a compound RTCP packet, as the participant with the
+    /// SSRC identifier `ssrc`: calls `input` with the member that has `identifier`,
+    /// creating its entry if there is none (RFC 3550 §6.3.3).
+    ///
+    /// Does nothing if the element indicates a collision or a loop.
+    fn receive_element(
+        &mut self,
+        ssrc: SsrcIdentifier,
+        arrival: Instant,
+        from: SocketAddr,
+        identifier: SsrcIdentifier,
+        input: impl FnOnce(&mut Member),
+    ) {
+        if identifier == ssrc {
+            return;
+        }
+        if let Some(entry) = self.members.get_mut(&identifier) {
+            // Not dropping the whole compound packet, as for an RTP packet: a mixer
+            // puts elements of several sources into one, and "each element with its own
+            // SSRC identifier" is looked up separately (RFC 3550 §8.2).
+            if entry.rtcp_address.is_some_and(|saved| saved != from) {
+                return;
+            }
+            entry.rtcp_address = Some(from);
+            input(&mut entry.member);
+            return;
+        }
+        let mut member = Member::new(arrival);
+        input(&mut member);
+        let entry = Entry {
+            rtp_address: None,
+            rtcp_address: Some(from),
+            member,
+        };
+        // Not an error when the table is full: the compound packet is still good, only
+        // this source is not kept track of.
+        let _ = self.members.insert(identifier, entry);
+    }
+
+    /// Removes the members that have timed out at `now` (RFC 3550 §6.3.5).
+    ///
+    /// `sender_timeout` is how long a member stays a sender after its last RTP
+    /// packet, or `None` if no sender is to time out. `avg_rtcp_size` is in sixteenths
+    /// of an octet.
+    fn time_out_members(
+        &mut self,
+        now: Instant,
+        sender_timeout: Option<Duration>,
+        avg_rtcp_size: u32,
+    ) {
+        // Not before a packet is scheduled: there is no interval T yet, and a timeout
+        // of zero would remove every sender.
+        if let Some(timeout) = sender_timeout {
+            self.members.retain(|_, entry| {
+                entry.member.handle_sender_timeout(now, timeout);
+                true
+            });
+        }
+
+        // Not the shorter minimum of a participant that has sent no RTCP packet: "the
+        // fixed minimum SHOULD be used when calculating the participant timeout
+        // interval" (RFC 3550 §6.2).
+        let timeout = deterministic_calculated_interval(
+            self.member_count(),
+            self.sender_count(),
+            self.rtcp_bw,
+            false,
+            avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
+            false,
+        )
+        .saturating_mul(TIMEOUT_MULTIPLIER);
+        self.members
+            .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
+    }
+
     /// Stores `member` in the member table, with `from` as the source transport
     /// address of its RTP packets.
     fn store(&mut self, identifier: SsrcIdentifier, from: SocketAddr, member: Member) {
@@ -465,59 +673,7 @@ impl Joined {
         from: SocketAddr,
         packet: Packet<'a>,
     ) -> Option<Packet<'a>> {
-        let &(_, clock_rate) = context
-            .payload_types
-            .iter()
-            .find(|(payload_type, _)| *payload_type == packet.payload_type)?;
-
-        // Not checking each identifier just before its entry changes: a conflicting
-        // CSRC identifier aborts the processing of the whole packet (RFC 3550 §8.2),
-        // so the reception statistics of the SSRC must not have advanced by then.
-        for identifier in iter::once(packet.ssrc).chain(packet.csrc_list) {
-            let saved = context
-                .members
-                .get_mut(&identifier)
-                .and_then(|entry| entry.rtp_address);
-            if identifier == self.ssrc || saved.is_some_and(|saved| saved != from) {
-                return None;
-            }
-        }
-
-        let mut member = context
-            .members
-            .get_mut(&packet.ssrc)
-            .map_or_else(|| Member::new(arrival), |entry| entry.member);
-        // Not used to drop the packet: RFC 3550 does not say to discard a packet that
-        // is not counted, and the first ones after a sender restarts are not counted.
-        let _ = member.handle_data(
-            arrival,
-            packet.sequence_number,
-            packet.timestamp,
-            clock_rate,
-        );
-        context.store(packet.ssrc, from, member);
-
-        // Not for every packet: only "each CSRC in a validated RTP packet" is
-        // processed (RFC 3550 §6.3.3).
-        if member.is_valid() {
-            for (index, csrc) in packet.csrc_list.iter().enumerate() {
-                // Not processing a repeated identifier again: a second appearance makes a
-                // member valid only if it is in another packet (RFC 3550 §6.2.1).
-                if packet.csrc_list.iter().position(|first| first == csrc) != Some(index) {
-                    continue;
-                }
-                let member = match context.members.get_mut(&csrc) {
-                    Some(entry) => {
-                        let mut member = entry.member;
-                        member.handle_csrc(arrival);
-                        member
-                    }
-                    None => Member::new(arrival),
-                };
-                context.store(csrc, from, member);
-            }
-        }
-        Some(packet)
+        context.receive_rtp_packet(self.ssrc, arrival, from, packet)
     }
 
     fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
@@ -527,65 +683,7 @@ impl Joined {
         from: SocketAddr,
         compound: &CompoundPacket,
     ) -> Self {
-        // Not rejecting the compound packet when the conversion of a packet fails: each
-        // packet "may be processed independently" (RFC 3550 §6.1), and rejecting them
-        // all would lose the reports of a source that gets one other packet type wrong.
-        for packet in compound {
-            match packet.packet_type {
-                // Not looking up the SSRC identifiers of the report blocks, here and in a
-                // receiver report: each identifies a source heard by the reporter, which is
-                // unrelated to the source transport address (RFC 3550 §8.2).
-                PacketType::SENDER_REPORT => {
-                    if let Ok(report) = SenderReport::try_from(packet) {
-                        self.handle_element(context, arrival, from, report.ssrc, |member| {
-                            member.handle_sender_report(arrival, report.sender_info.ntp_timestamp);
-                        });
-                    }
-                }
-                PacketType::RECEIVER_REPORT => {
-                    if let Ok(report) = ReceiverReport::try_from(packet) {
-                        self.handle_element(context, arrival, from, report.ssrc, |member| {
-                            member.handle_receiver_report(arrival);
-                        });
-                    }
-                }
-                PacketType::SOURCE_DESCRIPTION => {
-                    if let Ok(description) = SourceDescription::try_from(packet) {
-                        for chunk in description.chunks {
-                            let contains_cname = chunk
-                                .items
-                                .iter()
-                                .any(|item| item.item_type == SdesItemType::CANONICAL_NAME);
-                            self.handle_element(context, arrival, from, chunk.ssrc, |member| {
-                                member.handle_sdes_chunk(arrival, contains_cname);
-                            });
-                        }
-                    }
-                }
-                PacketType::GOODBYE => {
-                    if let Ok(goodbye) = Goodbye::try_from(packet) {
-                        for identifier in goodbye.sources {
-                            // Not creating an entry, unlike for the other elements: a BYE
-                            // packet only removes the entry "if present" (RFC 3550 §6.3.4).
-                            if context.members.get_mut(&identifier).is_some() {
-                                self.handle_element(context, arrival, from, identifier, |member| {
-                                    member.handle_bye(arrival);
-                                });
-                            }
-                        }
-                    }
-                }
-                PacketType::APPLICATION_DEFINED => {
-                    if let Ok(app) = ApplicationDefined::try_from(packet) {
-                        self.handle_element(context, arrival, from, app.ssrc, |member| {
-                            member.handle_app(arrival);
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
+        context.receive_compound_rtcp_packet(self.ssrc, arrival, from, compound);
         self.update_avg_rtcp_size(packet_size(
             compound.as_bytes().len(),
             context.lower_layer_header_size,
@@ -607,23 +705,7 @@ impl Joined {
         context: &mut Context<N, P>,
         now: Instant,
     ) -> Self {
-        // Not before the first packet is scheduled: there is no interval T yet, and a
-        // timeout of zero would remove every sender.
-        if let Some(timeout) = self.sender_timeout() {
-            context.members.retain(|_, entry| {
-                entry.member.handle_sender_timeout(now, timeout);
-                true
-            });
-        }
-
-        // Not `self.initial`: "the fixed minimum SHOULD be used when calculating the
-        // participant timeout interval" (RFC 3550 §6.2).
-        let timeout = self
-            .deterministic_interval(context, context.member_count(), false)
-            .saturating_mul(TIMEOUT_MULTIPLIER);
-        context
-            .members
-            .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
+        context.time_out_members(now, self.sender_timeout(), self.avg_rtcp_size);
         let members = context.member_count();
         let mut state = self
             .reverse_reconsideration(members, now)
@@ -637,7 +719,7 @@ impl Joined {
         let [Some(first), Some(second)] = context.random else {
             return state;
         };
-        let deterministic = state.deterministic_interval(context, members, state.initial);
+        let deterministic = state.deterministic_interval(context, members);
         let scheduled = saturating_add(state.tp, calculated_interval(deterministic, first));
         if scheduled <= now {
             state.transmit_pending = true;
@@ -719,7 +801,7 @@ impl Joined {
         // if it came after tp + T, it would transmit without the new T that
         // RFC 3550 §6.3.6 asks for.
         if let (None, [Some(random), next]) = (self.tn, context.random) {
-            let deterministic = self.deterministic_interval(context, members, self.initial);
+            let deterministic = self.deterministic_interval(context, members);
             self.tn = Some(saturating_add(
                 self.tp,
                 calculated_interval(deterministic, random),
@@ -736,7 +818,6 @@ impl Joined {
         self,
         context: &Context<N, P>,
         members: u32,
-        initial: bool,
     ) -> Duration {
         deterministic_calculated_interval(
             members,
@@ -744,7 +825,7 @@ impl Joined {
             context.rtcp_bw,
             false,
             self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
-            initial,
+            self.initial,
         )
     }
 
@@ -783,44 +864,6 @@ impl Joined {
         self.tp = Instant::new(tc.duration_since_epoch().saturating_sub(since_tp));
         self.pmembers = members;
         self
-    }
-
-    /// Handles one element of a compound RTCP packet: calls `input` with the
-    /// member that has `identifier`, creating its entry if there is none.
-    ///
-    /// Does nothing if the element indicates a collision or a loop.
-    fn handle_element<const N: usize, const P: usize>(
-        self,
-        context: &mut Context<N, P>,
-        arrival: Instant,
-        from: SocketAddr,
-        identifier: SsrcIdentifier,
-        input: impl FnOnce(&mut Member),
-    ) {
-        if identifier == self.ssrc {
-            return;
-        }
-        if let Some(entry) = context.members.get_mut(&identifier) {
-            // Not dropping the whole compound packet, as for an RTP packet: a mixer
-            // puts elements of several sources into one, and "each element with its own
-            // SSRC identifier" is looked up separately (RFC 3550 §8.2).
-            if entry.rtcp_address.is_some_and(|saved| saved != from) {
-                return;
-            }
-            entry.rtcp_address = Some(from);
-            input(&mut entry.member);
-            return;
-        }
-        let mut member = Member::new(arrival);
-        input(&mut member);
-        let entry = Entry {
-            rtp_address: None,
-            rtcp_address: Some(from),
-            member,
-        };
-        // Not an error when the table is full: the compound packet is still good, only
-        // this source is not kept track of.
-        let _ = context.members.insert(identifier, entry);
     }
 }
 
