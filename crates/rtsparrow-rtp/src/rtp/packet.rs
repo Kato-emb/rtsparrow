@@ -73,6 +73,14 @@ impl Timestamp {
     pub const fn get(self) -> u32 {
         self.0
     }
+
+    /// The RTP timestamp `ticks` later, modulo 2^32.
+    ///
+    /// `ticks` is a number of ticks of the clock to advance by, not an RTP
+    /// timestamp.
+    pub const fn wrapping_add(self, ticks: u32) -> Self {
+        Self(self.0.wrapping_add(ticks))
+    }
 }
 
 /// The header extension of an RTP data packet (RFC 3550 §5.3.1).
@@ -347,6 +355,16 @@ mod tests {
             assert_eq!(
                 SequenceNumber::new(value).wrapping_add(count),
                 SequenceNumber::new(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_wraps_around_after_2_to_the_32_minus_1() {
+        for (value, ticks, expected) in [(u32::MAX, 2, 1), (5, 0, 5)] {
+            assert_eq!(
+                Timestamp::new(value).wrapping_add(ticks),
+                Timestamp::new(expected)
             );
         }
     }
