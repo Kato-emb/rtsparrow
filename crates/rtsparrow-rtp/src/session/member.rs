@@ -2,6 +2,7 @@ use core::time::Duration;
 
 use super::Instant;
 use super::reception::ReceptionStatistics;
+use crate::ntp;
 use crate::rtp::{ClockRate, SequenceNumber, Timestamp};
 
 /// How long a member is kept after its BYE packet, so that packets arriving
@@ -63,6 +64,19 @@ struct DataReceived {
     statistics: ReceptionStatistics,
     /// When the last RTP data packet arrived.
     last_data: Instant,
+    /// The last sender report, or `None` if none has arrived since the first
+    /// RTP data packet that was counted.
+    last_sender_report: Option<LastSenderReport>,
+}
+
+/// What is kept of a sender report for the LSR and DLSR fields of a reception
+/// report block (RFC 3550 §6.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastSenderReport {
+    /// The middle 32 bits of its NTP timestamp.
+    ntp_timestamp: ntp::CompactTimestamp,
+    /// When it arrived.
+    arrival: Instant,
 }
 
 /// A member from which a BYE packet has been received.
@@ -115,10 +129,49 @@ impl Member {
         self.state = self.state.validate(&mut self.context, arrival);
     }
 
-    /// Handles an SDES chunk that contains the CNAME of the member
-    /// (RFC 3550 §6.2.1).
-    pub(crate) fn handle_cname(&mut self, arrival: Instant) {
-        self.state = self.state.validate(&mut self.context, arrival);
+    /// Handles a sender report from the member. `ntp_timestamp` is its NTP
+    /// timestamp.
+    ///
+    /// It is kept for the LSR and DLSR fields (RFC 3550 §6.4.1) only if RTP data
+    /// packets have been received from the member. A sender report that arrives
+    /// before them is not kept: a reception report block is only for a source
+    /// from which RTP data packets have been received.
+    ///
+    /// It does not make the member valid (RFC 3550 §6.2.1), but it does put off
+    /// the timeout (RFC 3550 §6.3.5).
+    pub(crate) fn handle_sender_report(&mut self, arrival: Instant, ntp_timestamp: ntp::Timestamp) {
+        self.state = self
+            .state
+            .handle_sender_report(&mut self.context, arrival, ntp_timestamp);
+    }
+
+    /// Handles a receiver report from the member.
+    ///
+    /// It does not make the member valid (RFC 3550 §6.2.1), but it does put off
+    /// the timeout (RFC 3550 §6.3.5).
+    pub(crate) fn handle_receiver_report(&mut self, arrival: Instant) {
+        self.state.hear(&mut self.context, arrival);
+    }
+
+    /// Handles an SDES chunk of the member. `contains_cname` is whether it has a
+    /// CNAME item.
+    ///
+    /// Only "an SDES RTCP packet containing a CNAME" makes the member valid
+    /// (RFC 3550 §6.2.1). Any chunk puts off the timeout (RFC 3550 §6.3.5).
+    pub(crate) fn handle_sdes_chunk(&mut self, arrival: Instant, contains_cname: bool) {
+        if contains_cname {
+            self.state = self.state.validate(&mut self.context, arrival);
+        } else {
+            self.state.hear(&mut self.context, arrival);
+        }
+    }
+
+    /// Handles an APP packet from the member.
+    ///
+    /// It does not make the member valid (RFC 3550 §6.2.1), but it does put off
+    /// the timeout (RFC 3550 §6.3.5).
+    pub(crate) fn handle_app(&mut self, arrival: Instant) {
+        self.state.hear(&mut self.context, arrival);
     }
 
     /// Handles a BYE packet from the member (RFC 3550 §6.2.1).
@@ -193,12 +246,42 @@ impl State {
         }
     }
 
+    fn handle_sender_report(
+        self,
+        context: &mut Context,
+        arrival: Instant,
+        ntp_timestamp: ntp::Timestamp,
+    ) -> Self {
+        self.hear(context, arrival);
+        match self {
+            Self::DataReceived(state) => Self::DataReceived(DataReceived {
+                last_sender_report: Some(LastSenderReport {
+                    ntp_timestamp: ntp_timestamp.compact(),
+                    arrival,
+                }),
+                ..state
+            }),
+            Self::NotYetValid(_) | Self::NoDataReceived | Self::Left(_) => self,
+        }
+    }
+
     fn handle_bye(self, arrival: Instant) -> Self {
         match self {
             Self::NotYetValid(_) | Self::NoDataReceived | Self::DataReceived(_) => {
                 Self::Left(Left { since: arrival })
             }
             Self::Left(_) => self,
+        }
+    }
+
+    /// Records that a packet from the member arrived, which leaves the state as
+    /// it is.
+    const fn hear(self, context: &mut Context, arrival: Instant) {
+        match self {
+            Self::NotYetValid(_) | Self::NoDataReceived | Self::DataReceived(_) => {
+                context.last_heard = arrival;
+            }
+            Self::Left(_) => {}
         }
     }
 
@@ -246,6 +329,7 @@ impl DataReceived {
         Self {
             statistics: ReceptionStatistics::new(sequence_number, timestamp, arrival, clock_rate),
             last_data: arrival,
+            last_sender_report: None,
         }
     }
 
@@ -270,6 +354,7 @@ mod tests {
 
     const SENDER_TIMEOUT: Duration = Duration::from_secs(10);
     const MEMBER_TIMEOUT: Duration = Duration::from_secs(25);
+    const NTP_TIMESTAMP: ntp::Timestamp = ntp::Timestamp::new(0x1234_5678, 0x9abc_def0);
 
     const fn at(ms: u64) -> Instant {
         Instant::new(Duration::from_millis(ms))
@@ -287,7 +372,7 @@ mod tests {
     /// A valid member from which no RTP data packet has been received.
     fn without_data() -> Member {
         let mut member = Member::new(at(0));
-        member.handle_cname(at(0));
+        member.handle_sdes_chunk(at(0), true);
         member
     }
 
@@ -329,7 +414,7 @@ mod tests {
     #[test]
     fn a_cname_makes_a_member_valid() {
         let mut member = Member::new(at(0));
-        member.handle_cname(at(0));
+        member.handle_sdes_chunk(at(0), true);
         assert!(member.is_valid());
         assert!(!member.is_active_sender(at(0), SENDER_TIMEOUT));
 
@@ -344,7 +429,7 @@ mod tests {
     fn a_member_made_valid_by_a_cname_does_not_wait_for_the_next_sequence_number() {
         let mut member = Member::new(at(0));
         assert!(!receive(&mut member, 0, 10));
-        member.handle_cname(at(20));
+        member.handle_sdes_chunk(at(20), true);
         assert!(member.is_valid());
         assert!(receive(&mut member, 40, 50));
     }
@@ -373,7 +458,9 @@ mod tests {
     #[test]
     fn a_csrc_or_a_cname_of_a_valid_member_only_shows_it_is_there() {
         for before in [without_data(), with_data()] {
-            for handle in [Member::handle_csrc, Member::handle_cname] {
+            for handle in [Member::handle_csrc, |member: &mut Member, arrival| {
+                member.handle_sdes_chunk(arrival, true);
+            }] {
                 let mut member = before;
                 handle(&mut member, at(500));
                 assert_eq!(member, heard_at(before, 500));
@@ -393,7 +480,7 @@ mod tests {
     #[test]
     fn a_member_stops_being_a_sender_and_then_times_out() {
         let mut member = with_data();
-        member.handle_cname(at(15_000));
+        member.handle_sdes_chunk(at(15_000), true);
         assert!(member.is_active_sender(at(10_000), SENDER_TIMEOUT));
         assert!(!member.is_active_sender(at(10_001), SENDER_TIMEOUT));
         assert!(member.is_valid());
@@ -431,11 +518,76 @@ mod tests {
 
         assert!(!receive(&mut member, 1_100, 101));
         assert_eq!(member, left);
-        member.handle_cname(at(1_200));
+        member.handle_sdes_chunk(at(1_200), true);
         assert_eq!(member, left);
         member.handle_csrc(at(1_300));
         assert_eq!(member, left);
         member.handle_bye(at(1_400));
         assert_eq!(member, left);
+    }
+
+    /// The inputs from RTCP that never make a member valid.
+    const NOT_VALIDATING: [fn(&mut Member, Instant); 4] = [
+        |member, arrival| member.handle_sender_report(arrival, NTP_TIMESTAMP),
+        Member::handle_receiver_report,
+        Member::handle_app,
+        |member, arrival| member.handle_sdes_chunk(arrival, false),
+    ];
+
+    #[test]
+    fn a_sender_report_is_kept_once_rtp_data_packets_are_received() {
+        let mut member = Member::new(at(0));
+        assert!(!receive(&mut member, 0, 10));
+        assert!(receive(&mut member, 20, 11));
+        member.handle_sender_report(at(500), NTP_TIMESTAMP);
+
+        let mut state = DataReceived::new(
+            at(20),
+            SequenceNumber::new(11),
+            Timestamp::new(0),
+            ClockRate::new(8_000),
+        );
+        state.last_sender_report = Some(LastSenderReport {
+            ntp_timestamp: ntp::CompactTimestamp::new(0x5678_9abc),
+            arrival: at(500),
+        });
+        let expected = Member {
+            context: Context {
+                last_heard: at(500),
+            },
+            state: State::DataReceived(state),
+        };
+        assert_eq!(member, expected);
+    }
+
+    #[test]
+    fn a_sender_report_before_the_rtp_data_packets_is_not_kept() {
+        for before in [Member::new(at(0)), without_data()] {
+            let mut member = before;
+            member.handle_sender_report(at(500), NTP_TIMESTAMP);
+            assert_eq!(member, heard_at(before, 500));
+        }
+    }
+
+    #[test]
+    fn rtcp_without_a_cname_does_not_make_a_member_valid() {
+        for handle in NOT_VALIDATING {
+            let mut member = Member::new(at(0));
+            handle(&mut member, at(500));
+            assert!(!member.is_valid());
+            assert!(!member.is_timed_out(at(25_500), MEMBER_TIMEOUT));
+            assert!(member.is_timed_out(at(25_501), MEMBER_TIMEOUT));
+        }
+    }
+
+    #[test]
+    fn a_member_that_has_left_ignores_late_rtcp_without_a_cname() {
+        let mut member = with_data();
+        member.handle_bye(at(1_000));
+        let left = member;
+        for handle in NOT_VALIDATING {
+            handle(&mut member, at(1_100));
+            assert_eq!(member, left);
+        }
     }
 }

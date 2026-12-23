@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(table.insert(SSRC_1, entry(ADDRESS_A, at(0))), Ok(None));
         let entry = table.get_mut(&SSRC_1).unwrap();
         entry.rtcp_address = Some(ADDRESS_C);
-        entry.member.handle_cname(at(20));
+        entry.member.handle_sdes_chunk(at(20), true);
 
         let (_, entry) = table.iter().next().unwrap();
         assert_eq!(entry.rtp_address, Some(ADDRESS_A));
