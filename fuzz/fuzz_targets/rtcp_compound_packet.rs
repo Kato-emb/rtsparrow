@@ -100,14 +100,13 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(goodbye.encode_into(&mut buf), Ok(len));
             assert_eq!(Goodbye::try_from(decode_one(&buf)), Ok(goodbye));
             if packet.padding == 0 {
-                if len == octets.len() {
-                    assert_eq!(buf, octets);
-                } else {
-                    // A reason of length zero is not written. The headers are not
+                if packet.body[usize::from(packet.count) * 4..] == [0; 4] {
+                    // A zero-length reason for leaving is omitted. The headers are not
                     // compared: their lengths differ.
-                    assert!(goodbye.reason.is_empty());
                     assert_eq!(len + 4, octets.len());
                     assert_eq!(buf[4..], octets[4..len]);
+                } else {
+                    assert_eq!(buf, octets);
                 }
             }
 
