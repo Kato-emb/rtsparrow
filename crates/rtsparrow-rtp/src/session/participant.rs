@@ -140,6 +140,10 @@ struct AwaitingSsrc {
     /// The participant takes it only after the BYE packet is transmitted: the caller
     /// may pass it first, and the BYE packet must not be lost then.
     new_ssrc: Option<SsrcIdentifier>,
+    /// Whether a packet of another source had `new_ssrc` since the participant got it.
+    ///
+    /// The member table does not tell: it has no entry for that source if it is full.
+    new_ssrc_in_use: bool,
 }
 
 /// A participant that is leaving the session.
@@ -1063,6 +1067,7 @@ impl Joined {
                 // (RFC 3550 §6.3.7).
                 goodbye_pending: !self.initial,
                 new_ssrc: None,
+                new_ssrc_in_use: false,
             })
         } else {
             State::Joined(self)
@@ -1272,12 +1277,18 @@ impl Joined {
 
 impl AwaitingSsrc {
     fn handle_rtp_packet<'a, const N: usize, const P: usize>(
-        self,
+        mut self,
         context: &mut Context<N, P>,
         arrival: Instant,
         from: SocketAddr,
         packet: Packet<'a>,
     ) -> (State, Option<Packet<'a>>) {
+        // Not only for a packet that is returned: one that indicates a collision of
+        // other sources still shows that its identifiers are in use.
+        self.new_ssrc_in_use |= context.clock_rate(packet.payload_type).is_some()
+            && iter::once(packet.ssrc)
+                .chain(packet.csrc_list)
+                .any(|identifier| self.new_ssrc == Some(identifier));
         let (received, _) = context.receive_rtp_packet(None, arrival, from, packet);
         (State::AwaitingSsrc(self), received)
     }
@@ -1289,6 +1300,9 @@ impl AwaitingSsrc {
         from: SocketAddr,
         compound: &CompoundPacket,
     ) -> Self {
+        self.new_ssrc_in_use |= self
+            .new_ssrc
+            .is_some_and(|ssrc| has_element_of(compound, ssrc));
         context.receive_compound_rtcp_packet(None, arrival, from, compound);
         self.joined = self.joined.compound_received(context, arrival, compound);
         self
@@ -1318,7 +1332,7 @@ impl AwaitingSsrc {
         {
             self.new_ssrc = Some(ssrc);
         }
-        self.rejoin(context)
+        self.rejoin()
     }
 
     /// Writes the compound RTCP packet with the BYE packet for the old SSRC identifier,
@@ -1337,7 +1351,7 @@ impl AwaitingSsrc {
         let (len, report_blocks) = context.encode_goodbye(self.joined.ssrc, buf)?;
         self.joined = self.joined.report_sent(context, &report_blocks, len);
         self.goodbye_pending = false;
-        Ok(Some((self.rejoin(context), len)))
+        Ok(Some((self.rejoin(), len)))
     }
 
     /// Leaves the session at `now` (RFC 3550 §6.3.7), and returns the next state.
@@ -1361,16 +1375,17 @@ impl AwaitingSsrc {
     /// The next state: the participant takes part in the session again once the BYE
     /// packet for the old SSRC identifier is not to be transmitted any more and there is
     /// a new identifier.
-    fn rejoin<const N: usize, const P: usize>(mut self, context: &mut Context<N, P>) -> State {
+    ///
+    /// The new identifier is given up if another source uses it: "another candidate MUST
+    /// be generated" then (RFC 3550 §8.2).
+    const fn rejoin(mut self) -> State {
         if self.goodbye_pending {
             return State::AwaitingSsrc(self);
         }
-        // Not relying on the lookup when the identifier was passed: a packet of another
-        // source with it may have arrived while the BYE packet was still to be
-        // transmitted, and "another candidate MUST be generated" then (RFC 3550 §8.2).
-        self.new_ssrc = self
-            .new_ssrc
-            .filter(|ssrc| context.members.get_mut(ssrc).is_none());
+        if self.new_ssrc_in_use {
+            self.new_ssrc = None;
+            self.new_ssrc_in_use = false;
+        }
         match self.new_ssrc {
             Some(ssrc) => State::Joined(Joined {
                 ssrc,
@@ -1507,6 +1522,30 @@ impl Leaving {
         );
         saturating_add(self.tp, calculated_interval(deterministic, random))
     }
+}
+
+/// Whether an element of `compound` has the SSRC or CSRC identifier `ssrc`. The report
+/// blocks are not elements (RFC 3550 §8.2).
+fn has_element_of(compound: &CompoundPacket, ssrc: SsrcIdentifier) -> bool {
+    // Not a part of `Context::receive_compound_rtcp_packet`, which has to handle the same
+    // packet types: it skips a BYE packet for an identifier without an entry, and an
+    // identifier that is only watched must not get into the conflicting addresses.
+    compound.iter().any(|packet| match packet.packet_type {
+        PacketType::SENDER_REPORT => {
+            SenderReport::try_from(packet).is_ok_and(|report| report.ssrc == ssrc)
+        }
+        PacketType::RECEIVER_REPORT => {
+            ReceiverReport::try_from(packet).is_ok_and(|report| report.ssrc == ssrc)
+        }
+        PacketType::SOURCE_DESCRIPTION => SourceDescription::try_from(packet)
+            .is_ok_and(|description| description.chunks.iter().any(|chunk| chunk.ssrc == ssrc)),
+        PacketType::GOODBYE => Goodbye::try_from(packet)
+            .is_ok_and(|goodbye| goodbye.sources.iter().any(|source| source == ssrc)),
+        PacketType::APPLICATION_DEFINED => {
+            ApplicationDefined::try_from(packet).is_ok_and(|app| app.ssrc == ssrc)
+        }
+        _ => false,
+    })
 }
 
 /// Records in `list` that a conflicting packet from `from` arrived at `arrival`
@@ -1893,6 +1932,7 @@ mod tests {
                     joined: before,
                     goodbye_pending: false,
                     new_ssrc: None,
+                    new_ssrc_in_use: false,
                 }
             );
             assert!(participant.poll_ssrc());
@@ -3566,6 +3606,75 @@ mod tests {
         assert!(participant.poll_ssrc());
         participant.handle_ssrc(SsrcIdentifier::new(300));
         assert_eq!(joined(&participant).ssrc, SsrcIdentifier::new(300));
+    }
+
+    /// A participant whose member table is full, with the BYE packet for `OWN` to be
+    /// transmitted and 200 as the new SSRC identifier.
+    fn collided_with_a_full_table() -> Participant<64, 1> {
+        let mut participant = reporting(65);
+        assert!(receive(
+            &mut participant,
+            3_500,
+            ADDRESS_B,
+            &packet(OWN, 10)
+        ));
+        participant.handle_ssrc(SsrcIdentifier::new(200));
+        assert!(!participant.poll_ssrc());
+        participant
+    }
+
+    #[test]
+    fn a_new_identifier_in_an_rtp_packet_is_given_up_when_the_table_is_full() {
+        let not_understood = Packet {
+            payload_type: payload_type(0),
+            ..packet(200, 10)
+        };
+        for (packet, given_up) in [
+            (packet(200, 10), true),
+            (with_csrc(packet(300, 10), &[0, 0, 0, 200]), true),
+            (packet(300, 10), false),
+            (not_understood, false),
+        ] {
+            let mut participant = collided_with_a_full_table();
+            receive(&mut participant, 3_600, ADDRESS_C, &packet);
+            assert_eq!(entry(&mut participant, 200), None);
+            assert!(!participant.poll_ssrc());
+            assert_eq!(participant.poll_transmit(&mut [0; 32]), Ok(Some(32)));
+            assert_eq!(participant.poll_ssrc(), given_up);
+            participant.handle_ssrc(SsrcIdentifier::new(400));
+            let ssrc = if given_up { 400 } else { 200 };
+            assert_eq!(joined(&participant).ssrc, SsrcIdentifier::new(ssrc));
+        }
+    }
+
+    #[test]
+    fn a_new_identifier_in_an_rtcp_packet_is_given_up_when_the_table_is_full() {
+        let bye = CompoundBuf::new()
+            .with(&receiver_report(300))
+            .with(&goodbye(&[0, 0, 0, 200]));
+        let app = CompoundBuf::new()
+            .with(&receiver_report(300))
+            .with(&ApplicationDefined {
+                subtype: 0,
+                ssrc: SsrcIdentifier::new(200),
+                name: *b"test",
+                data: &[],
+            });
+        for (compound, given_up) in [
+            (sender_report(200), true),
+            (CompoundBuf::new().with(&receiver_report(200)), true),
+            (report_with_cnames([200]), true),
+            (bye, true),
+            (app, true),
+            (report_of(300), false),
+        ] {
+            let mut participant = collided_with_a_full_table();
+            receive_rtcp(&mut participant, 3_600, ADDRESS_C, &compound);
+            assert_eq!(entry(&mut participant, 200), None);
+            assert!(!participant.poll_ssrc());
+            assert_eq!(participant.poll_transmit(&mut [0; 32]), Ok(Some(32)));
+            assert_eq!(participant.poll_ssrc(), given_up);
+        }
     }
 
     #[test]
