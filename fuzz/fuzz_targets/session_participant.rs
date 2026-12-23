@@ -58,13 +58,15 @@ fuzz_target!(|data: &[u8]| {
     let mut participant = Participant::<MEMBERS, 2>::new(
         Instant::new(Duration::ZERO),
         SsrcIdentifier::new(1),
+        b"a@b",
         [
             (PayloadType::new(0).unwrap(), ClockRate::new(8_000)),
             (PayloadType::new(96).unwrap(), ClockRate::new(90_000)),
         ],
         NonZeroU32::new(4_000).unwrap(),
         28,
-    );
+    )
+    .unwrap();
     let mut now = Duration::ZERO;
     // Whether a random number was passed, and whether a time was passed after it.
     let (mut random, mut scheduled) = (false, false);

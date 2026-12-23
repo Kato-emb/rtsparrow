@@ -8,8 +8,9 @@ use super::interval::{calculated_interval, deterministic_calculated_interval};
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
 use crate::rtcp::{
-    ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, SdesItemType,
-    SenderReport, SourceDescription,
+    ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, ReportBlock,
+    ReportBlocks, ReportBlocksBuf, SdesChunksBuf, SdesItem, SdesItemType, SenderReport,
+    SourceDescription,
 };
 use crate::rtp::{ClockRate, Packet, PayloadType};
 use crate::{Error, SsrcIdentifier};
@@ -25,11 +26,13 @@ const SENDER_TIMEOUT_INTERVALS: u32 = 2;
 const AVG_RTCP_SIZE_SCALE: u32 = 16;
 
 /// The octets of a receiver report without report blocks.
-///
-/// It is the estimate of "the probable size of the first RTCP packet"
-/// (RFC 3550 §6.3.2), before the lower-layer headers: the only packet that the
-/// participant is known to send.
-const EMPTY_RECEIVER_REPORT_SIZE: u32 = 8;
+const EMPTY_RECEIVER_REPORT_SIZE: usize = 8;
+
+/// The octets of a reception report block.
+const REPORT_BLOCK_SIZE: usize = 24;
+
+/// The octets of an SDES chunk with the longest CNAME.
+const MAX_CNAME_CHUNK_SIZE: usize = 264;
 
 /// A participant in one RTP session (RFC 3550 §6.3).
 ///
@@ -54,6 +57,17 @@ struct Context<const N: usize, const P: usize> {
     lower_layer_header_size: u16,
     /// The random numbers not used yet. A free place is never before a number.
     random: [Option<u32>; 2],
+    /// The CNAME of the participant: the first `cname_len` octets.
+    cname: [u8; SdesItem::MAX_TEXT_LEN],
+    cname_len: usize,
+    /// The time of the last input that was not ignored.
+    tc: Instant,
+    /// The last member that a reception report block was sent about, or `None` if
+    /// there is none yet.
+    ///
+    /// It is not a position in the member table: that changes when members are
+    /// deleted and added.
+    last_reported: Option<SsrcIdentifier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +106,10 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// at random, so that two participants are unlikely to have the same one
     /// (RFC 3550 §8.1).
     ///
+    /// `cname` is the CNAME of the participant (RFC 3550 §6.5.1), of at most
+    /// [`SdesItem::MAX_TEXT_LEN`] octets. Every compound RTCP packet that the
+    /// participant sends contains it.
+    ///
     /// `payload_types` are the payload types the participant understands, each
     /// with the clock rate of its RTP timestamp. If a payload type is there
     /// twice, the first one is used.
@@ -102,23 +120,41 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// `lower_layer_header_size` is the number of octets that the headers of the
     /// lower-layer protocols add to each packet, such as 28 for UDP and IPv4. The
     /// average size of the RTCP packets includes them (RFC 3550 §6.3).
-    pub const fn new(
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SdesTextTooLong`] if `cname` has more than
+    /// [`SdesItem::MAX_TEXT_LEN`] octets, which an SDES item cannot hold
+    /// (RFC 3550 §6.5).
+    pub fn new(
         now: Instant,
         ssrc: SsrcIdentifier,
+        cname: &[u8],
         payload_types: [(PayloadType, ClockRate); P],
         rtcp_bw: NonZeroU32,
         lower_layer_header_size: u16,
-    ) -> Self {
-        let avg_rtcp_size = (lower_layer_header_size as u32)
-            .saturating_add(EMPTY_RECEIVER_REPORT_SIZE)
-            .saturating_mul(AVG_RTCP_SIZE_SCALE);
-        Self {
+    ) -> Result<Self, Error> {
+        let mut cname_octets = [0; SdesItem::MAX_TEXT_LEN];
+        cname_octets
+            .get_mut(..cname.len())
+            .ok_or(Error::SdesTextTooLong)?
+            .copy_from_slice(cname);
+        let avg_rtcp_size = packet_size(
+            smallest_compound_packet_size(cname.len()),
+            lower_layer_header_size,
+        )
+        .saturating_mul(AVG_RTCP_SIZE_SCALE);
+        Ok(Self {
             context: Context {
                 payload_types,
                 members: MemberTable::new(),
                 rtcp_bw,
                 lower_layer_header_size,
                 random: [None; 2],
+                cname: cname_octets,
+                cname_len: cname.len(),
+                tc: now,
+                last_reported: None,
             },
             state: State::Joined(Joined {
                 ssrc,
@@ -131,7 +167,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 avg_rtcp_size,
                 transmit_pending: false,
             }),
-        }
+        })
     }
 
     /// Handles the octets of one RTP packet, and returns the packet decoded from
@@ -165,14 +201,18 @@ impl<const N: usize, const P: usize> Participant<N, P> {
         packet: &'a [u8],
     ) -> Result<Option<Packet<'a>>, Error> {
         let packet = Packet::from_bytes(packet)?;
-        Ok(match self.state {
+        let received = match self.state {
             State::Joined(state) => state.handle_rtp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
                 packet,
             ),
-        })
+        };
+        if received.is_some() {
+            self.context.tc = arrival;
+        }
+        Ok(received)
     }
 
     /// Handles the octets of one compound RTCP packet, and returns the compound
@@ -229,6 +269,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 compound,
             )),
         };
+        self.context.tc = arrival;
         Ok(compound)
     }
 
@@ -261,6 +302,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
         self.state = match self.state {
             State::Joined(state) => State::Joined(state.handle_timeout(&mut self.context, now)),
         };
+        self.context.tc = now;
     }
 
     /// When to call [`handle_timeout`](Self::handle_timeout) next, or `None` if
@@ -285,6 +327,40 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// [`handle_random`](Self::handle_random).
     pub fn poll_random(&self) -> bool {
         self.context.random.contains(&None)
+    }
+
+    /// Writes the compound RTCP packet that is to be transmitted to the start of
+    /// `buf`, and returns its length, or `Ok(None)` if there is nothing to
+    /// transmit.
+    ///
+    /// Call this right after [`handle_timeout`](Self::handle_timeout), which
+    /// determines whether a packet is to be transmitted. There is no argument for
+    /// the time of transmission: it is that of the last input, not counting packets
+    /// that were ignored or were an error.
+    ///
+    /// The compound packet is a receiver report and an SDES packet with the CNAME
+    /// of the participant (RFC 3550 §6.1). The receiver report has a reception
+    /// report block for each source from which RTP data packets were received since
+    /// the last report about it. The blocks that do not fit in `buf`, or are beyond
+    /// the 31 that a receiver report can hold, are left for the next compound
+    /// packets, so that all sources are reported in turn (RFC 3550 §6.4). Make `buf`
+    /// as long as the largest packet that the network path takes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BufferTooSmall`] if `buf` is too short for the receiver report
+    /// without blocks and the SDES packet. The participant does not change then: the
+    /// packet is still to be transmitted.
+    pub fn poll_transmit(&mut self, buf: &mut [u8]) -> Result<Option<usize>, Error> {
+        match self.state {
+            State::Joined(state) => {
+                let Some((state, len)) = state.poll_transmit(&mut self.context, buf)? else {
+                    return Ok(None);
+                };
+                self.state = State::Joined(state);
+                Ok(Some(len))
+            }
+        }
     }
 }
 
@@ -324,6 +400,52 @@ impl<const N: usize, const P: usize> Context<N, P> {
             .filter(|(_, entry)| f(&entry.member))
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// The CNAME of the participant.
+    fn cname(&self) -> &[u8] {
+        self.cname.get(..self.cname_len).unwrap_or(&[])
+    }
+
+    /// The reception report blocks of the next report, at most `max_count` of
+    /// them: the first ones that are due, starting after the member that the last
+    /// block was sent about.
+    fn report_blocks(&self, max_count: usize) -> ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }> {
+        let start = self
+            .last_reported
+            .and_then(|last| self.members.iter().position(|(ssrc, _)| *ssrc == last))
+            .map_or(0, |position| position.saturating_add(1));
+        let in_turn = self
+            .members
+            .iter()
+            .skip(start)
+            .chain(self.members.iter().take(start));
+
+        let blocks = in_turn.filter_map(|(ssrc, entry)| {
+            // Not every member with statistics: there is a block only for a source "from
+            // which this receiver has received RTP data packets since the last report"
+            // (RFC 3550 §6.4).
+            let statistics = entry
+                .member
+                .reception_statistics()
+                .filter(|statistics| statistics.has_received_in_interval())?;
+            Some(ReportBlock {
+                ssrc: *ssrc,
+                fraction_lost: statistics.fraction_lost(),
+                cumulative_lost: statistics.cumulative_lost(),
+                extended_highest_sequence_number: statistics.extended_highest_sequence_number(),
+                interarrival_jitter: statistics.interarrival_jitter(),
+                last_sr: entry.member.last_sr(),
+                delay_since_last_sr: entry.member.delay_since_last_sr(self.tc),
+            })
+        });
+        let mut report_blocks = ReportBlocksBuf::new();
+        for block in blocks.take(max_count) {
+            if report_blocks.push(block).is_err() {
+                break;
+            }
+        }
+        report_blocks
     }
 }
 
@@ -456,14 +578,20 @@ impl Joined {
             }
         }
 
-        let packet_size = u32::try_from(compound.as_bytes().len())
-            .unwrap_or(u32::MAX)
-            .saturating_add(u32::from(context.lower_layer_header_size));
+        self.update_avg_rtcp_size(packet_size(
+            compound.as_bytes().len(),
+            context.lower_layer_header_size,
+        ));
+        self.reverse_reconsideration(context.member_count(), arrival)
+    }
+
+    /// Updates `avg_rtcp_size` with the size of a compound RTCP packet that was
+    /// received (RFC 3550 §6.3.3) or transmitted (RFC 3550 §6.3.6).
+    fn update_avg_rtcp_size(&mut self, packet_size: u32) {
         self.avg_rtcp_size = self
             .avg_rtcp_size
             .saturating_sub(self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE)
             .saturating_add(packet_size);
-        self.reverse_reconsideration(context.member_count(), arrival)
     }
 
     fn handle_timeout<const N: usize, const P: usize>(
@@ -517,6 +645,59 @@ impl Joined {
         }
         state.pmembers = members;
         state
+    }
+
+    /// Writes the compound RTCP packet that is to be transmitted, and returns the
+    /// state after it and its length, or `None` if there is nothing to transmit.
+    fn poll_transmit<const N: usize, const P: usize>(
+        mut self,
+        context: &mut Context<N, P>,
+        buf: &mut [u8],
+    ) -> Result<Option<(Self, usize)>, Error> {
+        if !self.transmit_pending {
+            return Ok(None);
+        }
+        let free = buf
+            .len()
+            .checked_sub(smallest_compound_packet_size(context.cname_len))
+            .ok_or(Error::BufferTooSmall)?;
+        // Not an error when a block does not fit, and no additional receiver report
+        // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
+        // be included in each interval", and the subsets are "selected round-robin"
+        // (RFC 3550 §6.4).
+        let max_count = (free / REPORT_BLOCK_SIZE).min(ReportBlocks::MAX_COUNT);
+        let report_blocks = context.report_blocks(max_count);
+
+        // Not changing any state before the whole compound packet is written: after an
+        // error, the reporting intervals would have started without a report.
+        let report_len = ReceiverReport {
+            ssrc: self.ssrc,
+            report_blocks: &report_blocks,
+            extension: &[],
+        }
+        .encode_into(buf)?;
+        let mut chunks = SdesChunksBuf::<MAX_CNAME_CHUNK_SIZE>::new();
+        chunks.push(
+            self.ssrc,
+            [SdesItem {
+                item_type: SdesItemType::CANONICAL_NAME,
+                text: context.cname(),
+            }],
+        )?;
+        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let description_len = SourceDescription { chunks: &chunks }.encode_into(rest)?;
+        let len = report_len.saturating_add(description_len);
+
+        for block in &*report_blocks {
+            if let Some(entry) = context.members.get_mut(&block.ssrc) {
+                entry.member.handle_report_sent();
+            }
+            context.last_reported = Some(block.ssrc);
+        }
+        self.transmit_pending = false;
+        self.initial = false;
+        self.update_avg_rtcp_size(packet_size(len, context.lower_layer_header_size));
+        Ok(Some((self, len)))
     }
 
     /// Schedules the first RTCP packet (RFC 3550 §6.3.2), if that is not done yet
@@ -635,6 +816,35 @@ impl Joined {
     }
 }
 
+/// The octets of the smallest compound RTCP packet that the participant sends: a
+/// receiver report without report blocks, and an SDES packet with a CNAME of
+/// `cname_len` octets.
+///
+/// It is also "the probable size of the first RTCP packet" (RFC 3550 §6.3.2),
+/// before the lower-layer headers.
+fn smallest_compound_packet_size(cname_len: usize) -> usize {
+    EMPTY_RECEIVER_REPORT_SIZE.saturating_add(cname_description_size(cname_len))
+}
+
+/// The octets of an SDES packet whose only item is a CNAME of `cname_len` octets:
+/// the header, the SSRC identifier, the item with its type and length, and one or
+/// more null octets up to a 32-bit boundary (RFC 3550 §6.5).
+fn cname_description_size(cname_len: usize) -> usize {
+    cname_len
+        .saturating_add(3)
+        .div_ceil(4)
+        .saturating_mul(4)
+        .saturating_add(8)
+}
+
+/// The size of a compound RTCP packet of `len` octets, with the lower-layer
+/// headers (RFC 3550 §6.3).
+fn packet_size(len: usize, lower_layer_header_size: u16) -> u32 {
+    u32::try_from(len)
+        .unwrap_or(u32::MAX)
+        .saturating_add(u32::from(lower_layer_header_size))
+}
+
 /// The instant later than `instant` by `duration`, or the latest one if that does
 /// not fit.
 fn saturating_add(instant: Instant, duration: Duration) -> Instant {
@@ -651,12 +861,12 @@ mod tests {
     use crate::codec::Encode;
     use crate::ntp;
     use crate::rtcp::{
-        self, ByeSources, CumulativeLost, ExtendedSequenceNumber, ReportBlock, ReportBlocks,
-        ReportBlocksBuf, SdesChunksBuf, SdesItem, SenderInformation,
+        self, ByeSources, CumulativeLost, ExtendedSequenceNumber, SenderInformation,
     };
     use crate::rtp::{CsrcList, SequenceNumber, Timestamp};
 
     const OWN: u32 = 100;
+    const CNAME: &[u8] = b"a@b";
     const ADDRESS_A: SocketAddr = address(1);
     const ADDRESS_B: SocketAddr = address(2);
     /// The host of `ADDRESS_A` with another port.
@@ -696,10 +906,12 @@ mod tests {
         Participant::new(
             now,
             SsrcIdentifier::new(OWN),
+            CNAME,
             [(payload_type(96), ClockRate::new(90_000))],
             RTCP_BW,
             LOWER_LAYER_HEADER_SIZE,
         )
+        .unwrap()
     }
 
     const fn joined<const N: usize, const P: usize>(participant: &Participant<N, P>) -> Joined {
@@ -1028,10 +1240,12 @@ mod tests {
             let mut participant = Participant::<4, P>::new(
                 at(0),
                 SsrcIdentifier::new(OWN),
+                CNAME,
                 payload_types,
                 RTCP_BW,
                 LOWER_LAYER_HEADER_SIZE,
-            );
+            )
+            .unwrap();
             for (arrival_ms, sequence_number) in [(0, 10), (20, 11), (40, 12)] {
                 let packet = packet(1, sequence_number);
                 assert!(receive(&mut participant, arrival_ms, ADDRESS_A, &packet));
@@ -1282,7 +1496,7 @@ mod tests {
                 tn: None,
                 pmembers: 1,
                 initial: true,
-                avg_rtcp_size: 576,
+                avg_rtcp_size: 832,
                 transmit_pending: false,
             }
         );
@@ -1443,11 +1657,11 @@ mod tests {
         let compound = report_with_cnames([1]);
         assert_eq!(compound.octets().len(), 20);
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
-        assert_eq!(joined(&participant).avg_rtcp_size, 588);
+        assert_eq!(joined(&participant).avg_rtcp_size, 828);
 
         let received = participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, &[]);
         assert!(received.is_err());
-        assert_eq!(joined(&participant).avg_rtcp_size, 588);
+        assert_eq!(joined(&participant).avg_rtcp_size, 828);
     }
 
     #[test]
@@ -1567,5 +1781,340 @@ mod tests {
             Err(Error::UnexpectedPacketType)
         );
         assert_eq!(joined(&participant), before);
+    }
+
+    /// Makes a compound packet due for transmission at `now_ms`.
+    const fn make_due<const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+        now_ms: u64,
+    ) {
+        let State::Joined(state) = &mut participant.state;
+        state.transmit_pending = true;
+        participant.context.tc = at(now_ms);
+    }
+
+    /// Transmits a compound packet at `now_ms`, checks everything in it but the
+    /// report blocks, and returns its length and the report blocks.
+    fn transmit<'a, const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+        now_ms: u64,
+        buf: &'a mut [u8],
+    ) -> (usize, &'a ReportBlocks) {
+        make_due(participant, now_ms);
+        let len = participant.poll_transmit(buf).unwrap().unwrap();
+        assert_eq!(participant.poll_transmit(buf), Ok(None));
+
+        let compound = CompoundPacket::from_bytes(buf.get(..len).unwrap()).unwrap();
+        let mut packets = compound.iter();
+        let report = ReceiverReport::try_from(packets.next().unwrap()).unwrap();
+        assert_eq!(report.ssrc, SsrcIdentifier::new(OWN));
+        assert!(report.extension.is_empty());
+        let description = SourceDescription::try_from(packets.next().unwrap()).unwrap();
+        let mut chunks = description.chunks.iter();
+        let chunk = chunks.next().unwrap();
+        assert_eq!(chunk.ssrc, SsrcIdentifier::new(OWN));
+        assert!(chunk.items.iter().eq([SdesItem {
+            item_type: SdesItemType::CANONICAL_NAME,
+            text: CNAME,
+        }]));
+        assert!(chunks.next().is_none());
+        assert!(packets.next().is_none());
+        (len, report.report_blocks)
+    }
+
+    /// Passes RTP packets of `ssrc` that all arrive at `arrival_ms`.
+    fn receive_all<const N: usize, const P: usize, const C: usize>(
+        participant: &mut Participant<N, P>,
+        arrival_ms: u64,
+        ssrc: u32,
+        sequence_numbers: [u16; C],
+    ) {
+        for sequence_number in sequence_numbers {
+            let packet = packet(ssrc, sequence_number);
+            assert!(receive(participant, arrival_ms, ADDRESS_A, &packet));
+        }
+    }
+
+    /// A sender report of `ssrc` with the NTP timestamp `0x12345678_9abcdef0`.
+    fn sender_report(ssrc: u32) -> CompoundBuf {
+        CompoundBuf::new().with(&SenderReport {
+            ssrc: SsrcIdentifier::new(ssrc),
+            sender_info: SenderInformation {
+                ntp_timestamp: ntp::Timestamp::new(0x1234_5678, 0x9abc_def0),
+                rtp_timestamp: Timestamp::new(0),
+                packet_count: 0,
+                octet_count: 0,
+            },
+            report_blocks: ReportBlocks::EMPTY,
+            extension: &[],
+        })
+    }
+
+    fn sources(report_blocks: &ReportBlocks) -> impl Iterator<Item = u32> + '_ {
+        report_blocks.iter().map(|block| block.ssrc.get())
+    }
+
+    #[test]
+    fn nothing_is_transmitted_unless_a_packet_is_due() {
+        let mut participant = participant::<4>();
+        let before = joined(&participant);
+        assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(None));
+        assert_eq!(participant.poll_transmit(&mut []), Ok(None));
+        assert_eq!(joined(&participant), before);
+    }
+
+    #[test]
+    fn a_report_without_reception_is_an_empty_receiver_report_and_the_cname() {
+        let mut participant = participant::<4>();
+        make_due(&mut participant, 0);
+        let before = joined(&participant);
+        assert_eq!(before.avg_rtcp_size, 832);
+
+        let mut buf = [0xff; 24];
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(24)));
+        assert_eq!(
+            buf,
+            [
+                0x80, 201, 0, 1, 0, 0, 0, 100, // RR
+                0x81, 202, 0, 3, 0, 0, 0, 100, // SDES
+                1, 3, b'a', b'@', b'b', 0, 0, 0,
+            ]
+        );
+        // The average size stays the same, since the estimate was the size of this
+        // packet.
+        assert_eq!(
+            joined(&participant),
+            Joined {
+                transmit_pending: false,
+                initial: false,
+                ..before
+            }
+        );
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(None));
+    }
+
+    #[test]
+    fn a_buffer_that_is_too_short_changes_nothing() {
+        let mut participant = participant::<4>();
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        let mut buf = [0; 64];
+        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert!(sources(blocks).eq([1]));
+
+        receive_all(&mut participant, 20, 1, [12]);
+        receive_all(&mut participant, 20, 2, [50, 51]);
+        make_due(&mut participant, 40);
+        let state = joined(&participant);
+        let entries = [1, 2].map(|ssrc| entry(&mut participant, ssrc));
+        assert_eq!(
+            participant.poll_transmit(&mut [0; 23]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(joined(&participant), state);
+        assert_eq!([1, 2].map(|ssrc| entry(&mut participant, ssrc)), entries);
+        assert_eq!(
+            participant.context.last_reported,
+            Some(SsrcIdentifier::new(1))
+        );
+    }
+
+    #[test]
+    fn a_report_block_covers_the_interval_since_the_last_report() {
+        let mut participant = participant::<4>();
+        receive_all(&mut participant, 0, 1, [10, 11, 13]);
+        receive_rtcp(&mut participant, 1_000, RTCP_ADDRESS_A, &sender_report(1));
+        let before = joined(&participant).avg_rtcp_size;
+
+        let expected = ReportBlock {
+            ssrc: SsrcIdentifier::new(1),
+            fraction_lost: 85,
+            cumulative_lost: CumulativeLost::saturating(1),
+            extended_highest_sequence_number: ExtendedSequenceNumber::new(13),
+            interarrival_jitter: 0,
+            last_sr: ntp::CompactTimestamp::new(0x5678_9abc),
+            delay_since_last_sr: ntp::CompactDuration::new(163_840),
+        };
+        let mut buf = [0; 128];
+        let (len, blocks) = transmit(&mut participant, 3_500, &mut buf);
+        assert_eq!(len, 48);
+        assert!(blocks.iter().eq([expected]));
+        // One sixteenth of the average is replaced by the 48 octets and the
+        // lower-layer headers.
+        assert_eq!(before, 836);
+        assert_eq!(joined(&participant).avg_rtcp_size, 860);
+
+        let (len, blocks) = transmit(&mut participant, 4_000, &mut buf);
+        assert_eq!(len, 24);
+        assert!(blocks.is_empty());
+
+        receive_all(&mut participant, 4_500, 1, [14]);
+        let (len, blocks) = transmit(&mut participant, 5_000, &mut buf);
+        assert_eq!(len, 48);
+        let block = blocks.iter().next().unwrap();
+        assert_eq!(block.fraction_lost, 0);
+        assert_eq!(block.cumulative_lost, CumulativeLost::saturating(1));
+    }
+
+    #[test]
+    fn a_contributing_source_is_not_reported() {
+        let mut participant = participant::<4>();
+        for sequence_number in [10, 11, 12] {
+            let packet = with_csrc(packet(1, sequence_number), &[0, 0, 0, 7]);
+            assert!(receive(&mut participant, 0, ADDRESS_A, &packet));
+        }
+        assert_eq!(validity(&mut participant, 7), Some(true));
+        let mut buf = [0; 128];
+        let (_, blocks) = transmit(&mut participant, 20, &mut buf);
+        assert!(sources(blocks).eq([1]));
+    }
+
+    #[test]
+    fn sources_are_reported_round_robin() {
+        let mut participant = participant::<4>();
+        for ssrc in [1, 2, 3] {
+            receive_all(&mut participant, 0, ssrc, [10]);
+        }
+        for (sequence_number, expected) in [(11, [1, 2]), (12, [3, 1]), (13, [2, 3])] {
+            for ssrc in [1, 2, 3] {
+                receive_all(&mut participant, 0, ssrc, [sequence_number]);
+            }
+            // One octet less than a third block needs.
+            let mut buf = [0; 95];
+            let (len, blocks) = transmit(&mut participant, 0, &mut buf);
+            assert_eq!(len, 72);
+            assert!(sources(blocks).eq(expected));
+        }
+    }
+
+    #[test]
+    fn the_first_member_is_next_if_the_last_reported_one_is_gone() {
+        let mut participant = participant::<4>();
+        for ssrc in [1, 2, 3] {
+            receive_all(&mut participant, 0, ssrc, [10, 11]);
+        }
+        let mut buf = [0; 72];
+        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert!(sources(blocks).eq([1, 2]));
+
+        receive_all(&mut participant, 0, 1, [12]);
+        participant
+            .context
+            .members
+            .retain(|ssrc, _| *ssrc != SsrcIdentifier::new(2));
+        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert!(sources(blocks).eq([1, 3]));
+    }
+
+    #[test]
+    fn a_source_that_does_not_fit_is_left_for_the_next_report() {
+        let mut participant = participant::<4>();
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        let before = entry(&mut participant, 1);
+        let mut buf = [0; 47];
+        let (len, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert_eq!(len, 24);
+        assert!(blocks.is_empty());
+        assert_eq!(entry(&mut participant, 1), before);
+
+        let mut buf = [0; 48];
+        let (len, blocks) = transmit(&mut participant, 20, &mut buf);
+        assert_eq!(len, 48);
+        assert!(sources(blocks).eq([1]));
+    }
+
+    #[test]
+    fn a_report_has_at_most_31_blocks() {
+        let mut participant = participant::<32>();
+        for ssrc in 1..=32 {
+            receive_all(&mut participant, 0, ssrc, [10, 11]);
+        }
+        let mut buf = [0; 1_024];
+        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert!(sources(blocks).eq(1..=31));
+        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+        assert!(sources(blocks).eq([32]));
+    }
+
+    #[test]
+    fn the_delay_since_an_old_sender_report_wraps_around() {
+        let mut participant = participant::<4>();
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &sender_report(1));
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        let mut buf = [0; 128];
+        let (_, blocks) = transmit(&mut participant, 70_000_000, &mut buf);
+        let block = blocks.iter().next().unwrap();
+        assert_eq!(block.last_sr, ntp::CompactTimestamp::new(0x5678_9abc));
+        assert_eq!(
+            block.delay_since_last_sr,
+            ntp::CompactDuration::new(292_552_704)
+        );
+    }
+
+    #[test]
+    fn a_cname_has_at_most_255_octets() {
+        let with_cname = |cname: &[u8]| {
+            Participant::<4, 0>::new(
+                at(0),
+                SsrcIdentifier::new(OWN),
+                cname,
+                [],
+                RTCP_BW,
+                LOWER_LAYER_HEADER_SIZE,
+            )
+        };
+        assert_eq!(with_cname(&[b'a'; 256]).err(), Some(Error::SdesTextTooLong));
+
+        let mut participant = with_cname(&[b'a'; 255]).unwrap();
+        make_due(&mut participant, 0);
+        let mut buf = [0; 276];
+        assert_eq!(
+            participant.poll_transmit(&mut [0; 275]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(276)));
+        let compound = CompoundPacket::from_bytes(&buf).unwrap();
+        let description = SourceDescription::try_from(compound.iter().nth(1).unwrap()).unwrap();
+        let chunk = description.chunks.iter().next().unwrap();
+        assert_eq!(chunk.items.iter().next().unwrap().text, [b'a'; 255]);
+    }
+
+    #[test]
+    fn only_an_input_that_is_not_ignored_advances_the_time() {
+        let mut participant = joined_at::<4>(at(10));
+        assert_eq!(participant.context.tc, at(10));
+
+        let not_understood = Packet {
+            payload_type: payload_type(0),
+            ..packet(1, 10)
+        };
+        assert!(!receive(&mut participant, 20, ADDRESS_A, &not_understood));
+        let received = participant.handle_rtp_packet(at(20), ADDRESS_A, &[0x80]);
+        assert!(received.is_err());
+        let received = participant.handle_compound_rtcp_packet(at(20), RTCP_ADDRESS_A, &[]);
+        assert!(received.is_err());
+        assert_eq!(participant.context.tc, at(10));
+
+        receive_all(&mut participant, 30, 1, [10]);
+        assert_eq!(participant.context.tc, at(30));
+        let report = CompoundBuf::new().with(&receiver_report(1));
+        receive_rtcp(&mut participant, 40, RTCP_ADDRESS_A, &report);
+        assert_eq!(participant.context.tc, at(40));
+        participant.handle_timeout(at(50));
+        assert_eq!(participant.context.tc, at(50));
+    }
+
+    #[test]
+    fn an_expiration_leads_to_a_compound_packet() {
+        let mut participant = participant::<4>();
+        let mut buf = [0; 128];
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(at(0));
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(None));
+
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(at_nanos(2_052_070_335));
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(24)));
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(None));
     }
 }

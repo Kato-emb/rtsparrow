@@ -11,10 +11,6 @@ mod linear_map;
 mod member;
 mod member_table;
 mod participant;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the participant that uses these is not in yet")
-)]
 mod reception;
 
 pub use instant::Instant;

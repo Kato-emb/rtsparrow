@@ -128,6 +128,13 @@ impl ReceptionStatistics {
         self.received_prior = self.received;
     }
 
+    /// Whether a packet was counted during the reporting interval: whether the
+    /// source is one "from which this receiver has received RTP data packets since
+    /// the last report" (RFC 3550 §6.4).
+    pub(crate) const fn has_received_in_interval(&self) -> bool {
+        self.received != self.received_prior
+    }
+
     /// The fraction lost: the fraction of packets lost during the reporting
     /// interval, multiplied by 256 and rounded down. It is zero if the loss is
     /// negative due to duplicates.
@@ -255,6 +262,21 @@ mod tests {
         assert_eq!(statistics.fraction_lost(), 85);
         assert_eq!(cumulative_lost(&statistics), 4);
         assert_eq!(extended(&statistics), 108);
+    }
+
+    #[test]
+    fn a_reporting_interval_has_received_once_a_packet_is_counted() {
+        let mut statistics = first(100);
+        assert!(statistics.has_received_in_interval());
+
+        statistics.start_reporting_interval();
+        assert!(!statistics.has_received_in_interval());
+        assert!(!receive(&mut statistics, 5000));
+        assert!(!statistics.has_received_in_interval());
+        assert!(receive(&mut statistics, 101));
+        assert!(statistics.has_received_in_interval());
+        assert!(!receive(&mut statistics, 5000));
+        assert!(statistics.has_received_in_interval());
     }
 
     #[test]
