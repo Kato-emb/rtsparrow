@@ -12,6 +12,10 @@ use crate::rtp::{ClockRate, SequenceNumber, Timestamp};
 /// statistics allow at 50 packets per second.
 const BYE_DELAY: Duration = Duration::from_secs(2);
 
+/// The seconds after which the middle 32 bits of an NTP timestamp wrap around
+/// (RFC 3550 §4).
+const COMPACT_TIMESTAMP_PERIOD_SECS: u64 = 65_536;
+
 /// An entry of the member table (RFC 3550 §6.2.1).
 ///
 /// It is what this participant has recorded about the member, not the member
@@ -190,6 +194,12 @@ impl Member {
         self.state = self.state.handle_sender_timeout(now, timeout);
     }
 
+    /// Handles the transmission of a report with a reception report block about the
+    /// member: the next reporting interval of its reception statistics starts.
+    pub(crate) fn handle_report_sent(&mut self) {
+        self.state = self.state.handle_report_sent();
+    }
+
     /// Whether the member is valid and has not left, and so counts as a member
     /// (RFC 3550 §6.3.3).
     pub(crate) const fn is_valid(&self) -> bool {
@@ -208,6 +218,47 @@ impl Member {
             State::DataReceived(state) => state.last_data.is_some(),
             State::NotYetValid(_) | State::NoDataReceived | State::Left(_) => false,
         }
+    }
+
+    /// The statistics on the reception of its RTP data packets, or `None` if the
+    /// member is not valid, has sent no RTP data packet since it became valid, or
+    /// has left.
+    ///
+    /// The entry gives what it has recorded and not a reception report block: the
+    /// block needs the SSRC identifier, which is the key of the member table and
+    /// not known to the entry.
+    pub(crate) const fn reception_statistics(&self) -> Option<&ReceptionStatistics> {
+        match &self.state {
+            State::DataReceived(state) => Some(&state.statistics),
+            State::NotYetValid(_) | State::NoDataReceived | State::Left(_) => None,
+        }
+    }
+
+    /// The middle 32 bits of the NTP timestamp of the last sender report. "If no
+    /// SR has been received yet, the field is set to zero" (RFC 3550 §6.4.1).
+    pub(crate) fn last_sr(&self) -> ntp::CompactTimestamp {
+        self.context
+            .last_sender_report
+            .map_or(ntp::CompactTimestamp::new(0), |report| report.ntp_timestamp)
+    }
+
+    /// The delay from the arrival of the last sender report to `now`, modulo 65536
+    /// seconds, or zero if no sender report has been received (RFC 3550 §6.4.1).
+    pub(crate) fn delay_since_last_sr(&self, now: Instant) -> ntp::CompactDuration {
+        let elapsed = self
+            .context
+            .last_sender_report
+            .map_or(Duration::ZERO, |report| {
+                now.saturating_duration_since(report.arrival)
+            });
+        // Not the largest value for a longer delay: the source subtracts this and the
+        // LSR field from the time it receives the block, and both of those wrap around
+        // after 65536 seconds. Only a delay modulo the same gives the round-trip time.
+        let elapsed = Duration::new(
+            elapsed.as_secs() % COMPACT_TIMESTAMP_PERIOD_SECS,
+            elapsed.subsec_nanos(),
+        );
+        ntp::CompactDuration::from_duration(elapsed).unwrap_or(ntp::CompactDuration::new(0))
     }
 
     /// Whether the entry is due for deletion: no RTP or RTCP packet has been
@@ -291,6 +342,13 @@ impl State {
         }
     }
 
+    fn handle_report_sent(self) -> Self {
+        match self {
+            Self::DataReceived(state) => state.handle_report_sent(),
+            Self::NotYetValid(_) | Self::NoDataReceived | Self::Left(_) => self,
+        }
+    }
+
     /// Records that a packet from the member arrived, which leaves the state as
     /// it is.
     const fn hear(self, context: &mut Context, arrival: Instant) {
@@ -367,6 +425,11 @@ impl DataReceived {
         self.last_data = self
             .last_data
             .filter(|last_data| now.saturating_duration_since(*last_data) <= timeout);
+        State::DataReceived(self)
+    }
+
+    fn handle_report_sent(mut self) -> State {
+        self.statistics.start_reporting_interval();
         State::DataReceived(self)
     }
 }
@@ -632,6 +695,68 @@ mod tests {
         for handle in NOT_VALIDATING {
             handle(&mut member, at(1_100));
             assert_eq!(member, left);
+        }
+    }
+
+    /// A member from which a BYE packet arrived after RTP data packets.
+    fn left() -> Member {
+        let mut member = with_data();
+        member.handle_bye(at(1_000));
+        member
+    }
+
+    #[test]
+    fn only_a_member_with_data_has_reception_statistics() {
+        assert!(with_data().reception_statistics().is_some());
+        for member in [Member::new(at(0)), without_data(), left()] {
+            assert_eq!(member.reception_statistics(), None);
+        }
+    }
+
+    #[test]
+    fn without_a_sender_report_its_timestamp_and_delay_are_zero() {
+        let member = with_data();
+        assert_eq!(member.last_sr(), ntp::CompactTimestamp::new(0));
+        assert_eq!(
+            member.delay_since_last_sr(at(3_500)),
+            ntp::CompactDuration::new(0)
+        );
+    }
+
+    #[test]
+    fn the_delay_since_the_last_sender_report_wraps_around() {
+        let mut member = with_data();
+        member.handle_sender_report(at(1_000), NTP_TIMESTAMP);
+        assert_eq!(member.last_sr(), ntp::CompactTimestamp::new(0x5678_9abc));
+        for (now_ms, delay) in [
+            (500, 0),
+            (1_000, 0),
+            (3_500, 163_840),
+            (70_001_000, 292_552_704),
+        ] {
+            assert_eq!(
+                member.delay_since_last_sr(at(now_ms)),
+                ntp::CompactDuration::new(delay)
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_sent_starts_a_reporting_interval() {
+        let received = |member: &Member| {
+            member
+                .reception_statistics()
+                .map(ReceptionStatistics::has_received_in_interval)
+        };
+        let mut member = with_data();
+        assert_eq!(received(&member), Some(true));
+        member.handle_report_sent();
+        assert_eq!(received(&member), Some(false));
+
+        for before in [Member::new(at(0)), without_data(), left()] {
+            let mut member = before;
+            member.handle_report_sent();
+            assert_eq!(member, before);
         }
     }
 }
