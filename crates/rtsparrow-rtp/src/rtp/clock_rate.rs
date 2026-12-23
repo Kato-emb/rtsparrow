@@ -46,17 +46,17 @@ mod tests {
         for (hertz, duration, expected) in [
             (90_000, Duration::from_secs(1), 90_000),
             (90_000, Duration::from_millis(1), 90),
-            // One tick is 11,111.11 ns.
+            // Just under one tick: rounding to the nearest would give 1.
             (90_000, Duration::from_nanos(11_111), 0),
             (90_000, Duration::from_nanos(11_112), 1),
-            // 47,722 × 90,000 = 2^32 + 12,704.
+            // More than 2^32 ticks: saturating would give `u32::MAX`.
             (90_000, Duration::from_secs(47_722), 12_704),
             (90_000, Duration::ZERO, 0),
             (8_000, Duration::from_nanos(124_999), 0),
             (8_000, Duration::from_micros(125), 1),
             (0, Duration::MAX, 0),
-            // The seconds give (2^32 - 1)^2, which is 1 modulo 2^32, and the
-            // nanoseconds give 4,294,967,290.
+            // The whole seconds times the clock rate overflow a `u64`: a
+            // saturating product would give wrong low 32 bits.
             (u32::MAX, Duration::MAX, 4_294_967_291),
         ] {
             assert_eq!(
