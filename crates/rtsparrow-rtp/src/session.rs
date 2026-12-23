@@ -21,11 +21,8 @@ mod linear_map;
     expect(dead_code, reason = "the participant that uses these is not in yet")
 )]
 mod member;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the participant that uses these is not in yet")
-)]
 mod member_table;
+mod participant;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the participant that uses these is not in yet")
@@ -33,3 +30,4 @@ mod member_table;
 mod reception;
 
 pub use instant::Instant;
+pub use participant::Participant;
