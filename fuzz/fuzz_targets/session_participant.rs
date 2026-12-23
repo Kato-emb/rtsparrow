@@ -7,8 +7,7 @@
 //!
 //! For a compound RTCP packet, checks that it returns the one
 //! `CompoundPacket::from_bytes` decodes, and that it fails exactly when that does,
-//! when the first packet is not a report, or when a packet is not what its packet
-//! type says, with the error of that check.
+//! with its error, or when the first packet is not a report.
 //!
 //! The input is a sequence of records: one octet whose least significant bit
 //! selects an RTP packet (0) or a compound RTCP packet (1), one octet that selects
@@ -28,10 +27,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtcp::{
-    ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, SenderReport,
-    SourceDescription,
-};
+use rtsparrow_rtp::rtcp::{CompoundPacket, PacketType};
 use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType};
 use rtsparrow_rtp::session::{Instant, Participant};
 use rtsparrow_rtp::{Error, SsrcIdentifier};
@@ -45,16 +41,6 @@ fn expected_compound(octets: &[u8]) -> Result<&CompoundPacket, Error> {
     let first = compound.iter().next().unwrap().packet_type;
     if first != PacketType::SENDER_REPORT && first != PacketType::RECEIVER_REPORT {
         return Err(Error::UnexpectedPacketType);
-    }
-    for packet in compound {
-        match packet.packet_type {
-            PacketType::SENDER_REPORT => SenderReport::try_from(packet).map(drop),
-            PacketType::RECEIVER_REPORT => ReceiverReport::try_from(packet).map(drop),
-            PacketType::SOURCE_DESCRIPTION => SourceDescription::try_from(packet).map(drop),
-            PacketType::GOODBYE => Goodbye::try_from(packet).map(drop),
-            PacketType::APPLICATION_DEFINED => ApplicationDefined::try_from(packet).map(drop),
-            _ => Ok(()),
-        }?;
     }
     Ok(compound)
 }

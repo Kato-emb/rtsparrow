@@ -5,7 +5,7 @@ use super::Instant;
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
 use crate::rtcp::{
-    self, ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, SdesItemType,
+    ApplicationDefined, CompoundPacket, Goodbye, PacketType, ReceiverReport, SdesItemType,
     SenderReport, SourceDescription,
 };
 use crate::rtp::{ClockRate, Packet, PayloadType};
@@ -41,22 +41,6 @@ enum State {
 struct Joined {
     /// The SSRC identifier of this participant.
     ssrc: SsrcIdentifier,
-}
-
-/// Checks that an RTCP packet is what its packet type says. A packet with an
-/// unknown packet type passes.
-fn check_rtcp_packet(packet: rtcp::Packet<'_>) -> Result<(), Error> {
-    // Not returning the converted packet in an enum of all the packets: in `rtcp`,
-    // only the packet type spans them. The packet types are listed again where the
-    // packets are processed, and a test catches one that is missing here.
-    match packet.packet_type {
-        PacketType::SENDER_REPORT => SenderReport::try_from(packet).map(drop),
-        PacketType::RECEIVER_REPORT => ReceiverReport::try_from(packet).map(drop),
-        PacketType::SOURCE_DESCRIPTION => SourceDescription::try_from(packet).map(drop),
-        PacketType::GOODBYE => Goodbye::try_from(packet).map(drop),
-        PacketType::APPLICATION_DEFINED => ApplicationDefined::try_from(packet).map(drop),
-        _ => Ok(()),
-    }
 }
 
 impl<const N: usize, const P: usize> Participant<N, P> {
@@ -131,6 +115,10 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///
     /// - The packets with an unknown packet type. "An implementation SHOULD ignore
     ///   incoming RTCP packets with types unknown to it" (RFC 3550 §6.1).
+    /// - The packets that are not what their packet type says: those whose
+    ///   conversion to [`SenderReport`], [`ReceiverReport`], [`SourceDescription`],
+    ///   [`Goodbye`] or [`ApplicationDefined`] fails. The other packets are
+    ///   processed, since each "may be processed independently" (RFC 3550 §6.1).
     /// - Each element, such as an SDES chunk, that indicates a collision or a loop
     ///   (RFC 3550 §8.2): its SSRC or CSRC identifier is the participant's own, or
     ///   was first received in an RTCP packet from another source transport
@@ -147,11 +135,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///
     /// - The errors of [`CompoundPacket::from_bytes`], if `packet` is not a
     ///   compound RTCP packet.
-    /// - [`Error::UnexpectedPacketType`] if the first packet is neither a sender
-    ///   report nor a receiver report.
-    /// - The errors of the conversion to [`SenderReport`], [`ReceiverReport`],
-    ///   [`SourceDescription`], [`Goodbye`] or [`ApplicationDefined`], if a packet
-    ///   is not what its packet type says.
+    /// - [`Error::UnexpectedPacketType`] if the packet type of the first packet is
+    ///   neither that of a sender report nor that of a receiver report.
     pub fn handle_compound_rtcp_packet<'a>(
         &mut self,
         arrival: Instant,
@@ -164,11 +149,6 @@ impl<const N: usize, const P: usize> Participant<N, P> {
             Some(PacketType::SENDER_REPORT | PacketType::RECEIVER_REPORT)
         ) {
             return Err(Error::UnexpectedPacketType);
-        }
-        // Not converting each packet only when it is processed: a malformed packet
-        // would be found after the elements before it had changed the member table.
-        for packet in compound {
-            check_rtcp_packet(packet)?;
         }
         match self.state {
             State::Joined(state) => state.handle_compound_rtcp_packet(
@@ -271,8 +251,9 @@ impl Joined {
         from: SocketAddr,
         compound: &CompoundPacket,
     ) {
-        // Not keeping the packets converted for the check: their number has no limit,
-        // and there is no allocator. The conversion does not copy the octets.
+        // Not rejecting the compound packet when the conversion of a packet fails: each
+        // packet "may be processed independently" (RFC 3550 §6.1), and rejecting them
+        // all would lose the reports of a source that gets one other packet type wrong.
         for packet in compound {
             match packet.packet_type {
                 // Not looking up the SSRC identifiers of the report blocks, here and in a
@@ -378,7 +359,7 @@ mod tests {
     use crate::codec::Encode;
     use crate::ntp;
     use crate::rtcp::{
-        ByeSources, CumulativeLost, ExtendedSequenceNumber, ReportBlock, ReportBlocks,
+        self, ByeSources, CumulativeLost, ExtendedSequenceNumber, ReportBlock, ReportBlocks,
         ReportBlocksBuf, SdesChunksBuf, SdesItem, SenderInformation,
     };
     use crate::rtp::{CsrcList, SequenceNumber, Timestamp};
@@ -774,27 +755,17 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_packet_leaves_the_packets_before_it_unprocessed() {
+    fn no_octets_are_an_error() {
         let mut participant = participant::<4>();
-        let compound = CompoundBuf::new()
-            .with(&receiver_report(1))
-            .with(&rtcp::Packet {
-                packet_type: PacketType::SENDER_REPORT,
-                count: 0,
-                body: &[0; 8],
-                padding: 0,
-            });
-        for octets in [compound.octets(), &[]] {
-            assert_eq!(
-                participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, octets),
-                Err(Error::UnexpectedEnd)
-            );
-            assert!(is_empty(&participant));
-        }
+        assert_eq!(
+            participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, &[]),
+            Err(Error::UnexpectedEnd)
+        );
+        assert!(is_empty(&participant));
     }
 
     #[test]
-    fn a_malformed_packet_of_every_known_type_is_an_error() {
+    fn only_the_malformed_packet_of_a_compound_packet_is_skipped() {
         for (packet_type, count, body) in [
             (PacketType::SENDER_REPORT, 0, &[0; 8][..]),
             (PacketType::RECEIVER_REPORT, 1, &[0; 4]),
@@ -810,14 +781,33 @@ mod tests {
                     count,
                     body,
                     padding: 0,
+                })
+                .with(&SourceDescription {
+                    chunks: &sdes_chunks([(2, SdesItemType::CANONICAL_NAME)]),
                 });
-            assert_eq!(
-                participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, compound.octets()),
-                Err(Error::UnexpectedEnd),
-                "{packet_type:?}"
-            );
-            assert!(is_empty(&participant), "{packet_type:?}");
+            receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+            assert_eq!(validity(&mut participant, 1), Some(false));
+            assert_eq!(validity(&mut participant, 2), Some(true));
+            assert_eq!(participant.context.members.iter().count(), 2);
         }
+    }
+
+    #[test]
+    fn a_malformed_first_packet_does_not_stop_the_packets_after_it() {
+        let mut participant = participant::<4>();
+        let compound = CompoundBuf::new()
+            .with(&rtcp::Packet {
+                packet_type: PacketType::RECEIVER_REPORT,
+                count: 0,
+                body: &[],
+                padding: 0,
+            })
+            .with(&SourceDescription {
+                chunks: &sdes_chunks([(2, SdesItemType::CANONICAL_NAME)]),
+            });
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+        assert_eq!(validity(&mut participant, 2), Some(true));
+        assert_eq!(participant.context.members.iter().count(), 1);
     }
 
     #[test]
