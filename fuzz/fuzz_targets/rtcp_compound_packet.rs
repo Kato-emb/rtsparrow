@@ -1,6 +1,8 @@
 //! Decodes arbitrary octets as a compound RTCP packet, and checks that each
-//! packet it accepts, and each report read from one, encodes to octets that
-//! decode to the same value.
+//! packet it accepts, and each report and source description read from one,
+//! encodes to octets that decode to the same value. The chunks of a source
+//! description, pushed to a buffer one by one, and the private extensions in
+//! them must also encode to the octets they were read from.
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -11,7 +13,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtcp::{CompoundPacket, Packet, ReceiverReport, SenderReport};
+use rtsparrow_rtp::rtcp::{
+    CompoundPacket, Packet, ReceiverReport, SdesChunksBuf, SdesPrivateExtension, SenderReport,
+    SourceDescription,
+};
+
+/// The room for the chunks of one packet: as many octets as libFuzzer puts in an
+/// input by default. Longer chunks are not pushed.
+const CHUNKS_LEN: usize = 4096;
 
 /// Decodes octets that hold exactly one packet.
 fn decode_one(octets: &[u8]) -> Packet<'_> {
@@ -52,6 +61,36 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(ReceiverReport::try_from(decode_one(&buf)), Ok(report));
             if packet.padding == 0 {
                 assert_eq!(buf, octets);
+            }
+        }
+        if let Ok(description) = SourceDescription::try_from(packet) {
+            let len = description.encoded_len();
+            let mut buf = vec![0; len];
+            assert_eq!(description.encode_into(&mut buf), Ok(len));
+            assert_eq!(
+                SourceDescription::try_from(decode_one(&buf)),
+                Ok(description)
+            );
+            if packet.padding == 0 {
+                assert_eq!(buf, octets);
+            }
+
+            let chunks = description.chunks;
+            if chunks.as_bytes().len() <= CHUNKS_LEN {
+                let mut pushed = SdesChunksBuf::<CHUNKS_LEN>::new();
+                for chunk in chunks {
+                    assert_eq!(pushed.push(chunk.ssrc, chunk.items), Ok(()));
+                }
+                assert_eq!(pushed.as_bytes(), chunks.as_bytes());
+            }
+
+            for item in chunks.iter().flat_map(|chunk| chunk.items) {
+                if let Ok(extension) = SdesPrivateExtension::try_from(item) {
+                    let len = extension.encoded_len();
+                    let mut buf = vec![0; len];
+                    assert_eq!(extension.encode_into(&mut buf), Ok(len));
+                    assert_eq!(buf, item.text);
+                }
             }
         }
     }
