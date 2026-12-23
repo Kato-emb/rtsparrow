@@ -29,6 +29,9 @@ pub(crate) struct ReceptionStatistics {
     cycles: u16,
     /// The number of packets received, late and duplicate ones included.
     received: u32,
+    /// The number of packets expected less the number of packets received. The
+    /// difference of the two counts modulo 2^32 would lose its sign.
+    lost: i32,
     /// The number of packets expected when the reporting interval started.
     expected_prior: u32,
     /// The number of packets received when the reporting interval started.
@@ -55,6 +58,7 @@ impl ReceptionStatistics {
             highest: sequence_number,
             cycles: 0,
             received: 1,
+            lost: 0,
             expected_prior: 0,
             received_prior: 0,
             transit: transit(timestamp, arrival, clock_rate),
@@ -76,20 +80,22 @@ impl ReceptionStatistics {
         arrival: Instant,
         clock_rate: ClockRate,
     ) -> bool {
+        if self.after_jump == Some(sequence_number) {
+            // Not keeping the jitter: the RTP timestamps of a restarted source
+            // have a new origin, so the difference from the previous relative
+            // transit time means nothing.
+            *self = Self::new(sequence_number, timestamp, arrival, clock_rate);
+            return true;
+        }
+
         let ahead = sequence_number.get().wrapping_sub(self.highest.get());
         if ahead < MAX_DROPOUT {
             if sequence_number.get() < self.highest.get() {
                 self.cycles = self.cycles.wrapping_add(1);
             }
             self.highest = sequence_number;
+            self.lost = self.lost.saturating_add(i32::from(ahead));
         } else if ahead <= 0_u16.wrapping_sub(MAX_MISORDER) {
-            if self.after_jump == Some(sequence_number) {
-                // Not keeping the jitter: the RTP timestamps of a restarted
-                // source have a new origin, so the difference from the previous
-                // relative transit time means nothing.
-                *self = Self::new(sequence_number, timestamp, arrival, clock_rate);
-                return true;
-            }
             // Not counted yet: one packet cannot tell a restarted source from a
             // stray packet.
             self.after_jump = Some(sequence_number.wrapping_add(1));
@@ -100,6 +106,7 @@ impl ReceptionStatistics {
         // to match it would start the statistics over.
         self.after_jump = None;
         self.received = self.received.wrapping_add(1);
+        self.lost = self.lost.saturating_sub(1);
 
         let transit = transit(timestamp, arrival, clock_rate);
         let difference = transit.wrapping_sub(self.transit);
@@ -135,8 +142,7 @@ impl ReceptionStatistics {
     /// The cumulative number of packets lost: the number of packets expected
     /// less the number of packets received. Duplicates can make it negative.
     pub(crate) fn cumulative_lost(&self) -> CumulativeLost {
-        let lost = self.expected().wrapping_sub(self.received);
-        CumulativeLost::saturating(0_i32.wrapping_add_unsigned(lost))
+        CumulativeLost::saturating(self.lost)
     }
 
     /// The highest sequence number received, extended with the count of
@@ -274,6 +280,17 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_beyond_31_bits_stays_positive() {
+        let mut statistics = first(0);
+        let mut sequence_number = SequenceNumber::new(0);
+        for _ in 0..720_000 {
+            sequence_number = sequence_number.wrapping_add(2999);
+            assert!(receive(&mut statistics, sequence_number.get()));
+        }
+        assert_eq!(statistics.cumulative_lost(), CumulativeLost::MAX);
+    }
+
+    #[test]
     fn a_late_packet_is_counted_and_keeps_the_highest() {
         let mut statistics = first(100);
         assert!(receive(&mut statistics, 102));
@@ -299,6 +316,15 @@ mod tests {
         assert_eq!(extended(&statistics), 100);
         assert!(receive(&mut statistics, 5001));
         assert_eq!(extended(&statistics), 5001);
+        assert_eq!(cumulative_lost(&statistics), 0);
+    }
+
+    #[test]
+    fn a_restart_just_behind_the_window_starts_over() {
+        let mut statistics = first(1000);
+        assert!(!receive(&mut statistics, 900));
+        assert!(receive(&mut statistics, 901));
+        assert_eq!(extended(&statistics), 901);
         assert_eq!(cumulative_lost(&statistics), 0);
     }
 
