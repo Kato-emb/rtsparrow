@@ -7,14 +7,11 @@ use crate::SsrcIdentifier;
 /// The SSRC identifier of this participant is not in the table; the caller must
 /// not insert it.
 ///
-/// The table holds at most `N` members, and a search looks at every entry: `N`
-/// is expected to be a few dozen, and a sorted table would move entries on every
-/// insertion.
+/// The table holds at most `N` members. A search is linear: it looks at all `N`
+/// entries in the worst case.
 ///
-/// A full table takes no new member. If it evicted one instead, a source that
-/// keeps changing its identifier could push out the existing members. This is
-/// provisional: members beyond the capacity are missing from the count of
-/// members.
+/// A full table takes no new member. This is provisional: members beyond the
+/// capacity are missing from the count of members.
 #[derive(Debug)]
 pub(crate) struct MemberTable<const N: usize> {
     entries: [Option<(SsrcIdentifier, Member)>; N],
