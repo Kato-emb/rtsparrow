@@ -65,8 +65,8 @@ struct Context<const N: usize, const P: usize> {
     /// The last member that a reception report block was sent about, or `None` if
     /// there is none yet.
     ///
-    /// It is not a position in the member table: that changes when members are
-    /// deleted and added.
+    /// The next report starts from the SSRC identifier after it. It need not be in
+    /// the member table any more, since only its value is compared.
     last_reported: Option<SsrcIdentifier>,
 }
 
@@ -408,42 +408,50 @@ impl<const N: usize, const P: usize> Context<N, P> {
     }
 
     /// The reception report blocks of the next report, at most `max_count` of
-    /// them: the first ones that are due, starting after the member that the last
-    /// block was sent about.
+    /// them: the first ones that are due, in the order of the SSRC identifiers
+    /// after the one that the last block was sent about, modulo 2^32.
     fn report_blocks(&self, max_count: usize) -> ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }> {
-        let start = self
-            .last_reported
-            .and_then(|last| self.members.iter().position(|(ssrc, _)| *ssrc == last))
-            .map_or(0, |position| position.saturating_add(1));
-        let in_turn = self
-            .members
-            .iter()
-            .skip(start)
-            .chain(self.members.iter().take(start));
-
-        let blocks = in_turn.filter_map(|(ssrc, entry)| {
+        // Not the order of the member table, starting after the last reported member:
+        // that place is lost when the member is deleted, and starting over from the
+        // beginning each time would never reach the members at the end.
+        let turn = |ssrc: SsrcIdentifier| match self.last_reported {
+            Some(last) => ssrc.get().wrapping_sub(last.get()).wrapping_sub(1),
+            None => ssrc.get(),
+        };
+        let mut report_blocks = ReportBlocksBuf::new();
+        let mut previous = None;
+        while report_blocks.len() < max_count {
             // Not every member with statistics: there is a block only for a source "from
             // which this receiver has received RTP data packets since the last report"
             // (RFC 3550 §6.4).
-            let statistics = entry
-                .member
-                .reception_statistics()
-                .filter(|statistics| statistics.has_received_in_interval())?;
-            Some(ReportBlock {
-                ssrc: *ssrc,
+            let next = self
+                .members
+                .iter()
+                .filter(|(ssrc, _)| previous.is_none_or(|previous| turn(**ssrc) > previous))
+                .filter_map(|(ssrc, entry)| {
+                    let statistics = entry
+                        .member
+                        .reception_statistics()
+                        .filter(|statistics| statistics.has_received_in_interval())?;
+                    Some((*ssrc, &entry.member, statistics))
+                })
+                .min_by_key(|(ssrc, _, _)| turn(*ssrc));
+            let Some((ssrc, member, statistics)) = next else {
+                break;
+            };
+            let block = ReportBlock {
+                ssrc,
                 fraction_lost: statistics.fraction_lost(),
                 cumulative_lost: statistics.cumulative_lost(),
                 extended_highest_sequence_number: statistics.extended_highest_sequence_number(),
                 interarrival_jitter: statistics.interarrival_jitter(),
-                last_sr: entry.member.last_sr(),
-                delay_since_last_sr: entry.member.delay_since_last_sr(self.tc),
-            })
-        });
-        let mut report_blocks = ReportBlocksBuf::new();
-        for block in blocks.take(max_count) {
+                last_sr: member.last_sr(),
+                delay_since_last_sr: member.delay_since_last_sr(self.tc),
+            };
             if report_blocks.push(block).is_err() {
                 break;
             }
+            previous = Some(turn(ssrc));
         }
         report_blocks
     }
@@ -1986,22 +1994,43 @@ mod tests {
     }
 
     #[test]
-    fn the_first_member_is_next_if_the_last_reported_one_is_gone() {
-        let mut participant = participant::<4>();
+    fn every_source_is_reported_while_others_are_replaced() {
+        let mut participant = participant::<3>();
         for ssrc in [1, 2, 3] {
             receive_all(&mut participant, 0, ssrc, [10, 11]);
         }
-        let mut buf = [0; 72];
-        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
-        assert!(sources(blocks).eq([1, 2]));
+        for (gone, new, sequence_number, expected) in [
+            (2, 4, 12, [1, 2]),
+            (4, 5, 13, [3, 4]),
+            (5, 6, 14, [5, 1]),
+            (6, 7, 15, [3, 6]),
+            (7, 8, 16, [7, 1]),
+            (8, 9, 17, [3, 8]),
+        ] {
+            let mut buf = [0; 72];
+            let (_, blocks) = transmit(&mut participant, 0, &mut buf);
+            assert!(sources(blocks).eq(expected));
 
-        receive_all(&mut participant, 0, 1, [12]);
-        participant
-            .context
-            .members
-            .retain(|ssrc, _| *ssrc != SsrcIdentifier::new(2));
+            participant
+                .context
+                .members
+                .retain(|ssrc, _| ssrc.get() != gone);
+            receive_all(&mut participant, 0, new, [10, 11]);
+            for ssrc in [1, 3] {
+                receive_all(&mut participant, 0, ssrc, [sequence_number]);
+            }
+        }
+    }
+
+    #[test]
+    fn sources_are_reported_in_the_order_of_their_identifiers() {
+        let mut participant = participant::<4>();
+        for ssrc in [3, 1, 2] {
+            receive_all(&mut participant, 0, ssrc, [10, 11]);
+        }
+        let mut buf = [0; 96];
         let (_, blocks) = transmit(&mut participant, 0, &mut buf);
-        assert!(sources(blocks).eq([1, 3]));
+        assert!(sources(blocks).eq([1, 2, 3]));
     }
 
     #[test]
