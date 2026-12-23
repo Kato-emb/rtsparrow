@@ -12,10 +12,12 @@
 //! For a time, checks that the next timeout is later than it if the first RTCP
 //! packet was scheduled, the participant had the random numbers it needs, and it was
 //! not told to leave. Then asks for the compound RTCP packet to transmit, with a
-//! buffer as long as the content of the record. Checks that what is written is a compound RTCP packet that
-//! starts with a receiver report, that it ends with a BYE packet exactly when the
-//! participant was told to leave, that there is nothing more to transmit after it,
-//! and that the only error is that the buffer is too small.
+//! buffer as long as the content of the record. Checks that what is written is a
+//! compound RTCP packet that starts with a receiver report, that it ends with a BYE
+//! packet if the participant was told to leave, that there is nothing more to transmit
+//! after it, and that the only error is that the buffer is too small. A collision of the
+//! SSRC identifier also leads to a BYE packet; after that one, a report without a BYE
+//! packet may follow.
 //!
 //! After every record, checks that there is a next timeout, unless the participant
 //! was told to leave. Once there is none, asks for the compound RTCP packet to
@@ -135,7 +137,13 @@ fuzz_target!(|data: &[u8]| {
                 let buf = &mut buf[..octets.len()];
                 match participant.poll_transmit(buf) {
                     Ok(Some(len)) => {
-                        assert_eq!(ends_with_goodbye(&buf[..len]), leaving);
+                        let goodbye = ends_with_goodbye(&buf[..len]);
+                        assert!(goodbye || !leaving);
+                        if goodbye && !leaving {
+                            if let Some(len) = participant.poll_transmit(buf).unwrap() {
+                                assert!(!ends_with_goodbye(&buf[..len]));
+                            }
+                        }
                         assert_eq!(participant.poll_transmit(buf), Ok(None));
                     }
                     Ok(None) => {}
@@ -164,6 +172,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(participant.poll_transmit(&mut [0; 255]), Ok(None));
             assert_eq!(participant.poll_timeout(), None);
             assert!(!participant.poll_random());
+            assert!(!participant.poll_ssrc());
         }
     }
 });
