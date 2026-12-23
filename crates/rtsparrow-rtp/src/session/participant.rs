@@ -1938,8 +1938,7 @@ mod tests {
         let (len, blocks) = transmit(&mut participant, 3_500, &mut buf);
         assert_eq!(len, 48);
         assert!(blocks.iter().eq([expected]));
-        // One sixteenth of the average is replaced by the 48 octets and the
-        // lower-layer headers.
+        // Using the encoded length alone would omit the lower-layer headers.
         assert_eq!(before, 836);
         assert_eq!(joined(&participant).avg_rtcp_size, 860);
 
