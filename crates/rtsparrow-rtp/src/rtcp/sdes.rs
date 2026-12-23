@@ -564,7 +564,8 @@ pub struct SdesPrivateExtension<'a> {
     /// this application might receive" (RFC 3550 §6.5.8).
     ///
     /// With `value`, it has at most 254 octets: the prefix length takes one of
-    /// the 255 octets of the text. This is checked when encoding.
+    /// the 255 octets of the text. This is checked when encoding, and not when
+    /// converting from an [`SdesItem`].
     pub prefix: &'a [u8],
     /// The value string, "filling the remainder of the item" (RFC 3550 §6.5.8).
     pub value: &'a [u8],
@@ -614,17 +615,11 @@ impl<'a> TryFrom<SdesItem<'a>> for SdesPrivateExtension<'a> {
     ///
     /// - [`Error::UnexpectedSdesItemType`] if the item type is not
     ///   [`SdesItemType::PRIVATE_EXTENSIONS`].
-    /// - [`Error::SdesTextTooLong`] if the text has more than
-    ///   [`SdesItem::MAX_TEXT_LEN`] octets. An item of a received chunk never
-    ///   fails with this error.
     /// - [`Error::UnexpectedEnd`] if the text is empty, or if the prefix length
     ///   exceeds the octets after it.
     fn try_from(item: SdesItem<'a>) -> Result<Self, Error> {
         if item.item_type != SdesItemType::PRIVATE_EXTENSIONS {
             return Err(Error::UnexpectedSdesItemType);
-        }
-        if item.text.len() > SdesItem::MAX_TEXT_LEN {
-            return Err(Error::SdesTextTooLong);
         }
         let mut r = Reader::new(item.text);
         let prefix_len = usize::from(r.read_u8()?);
@@ -1439,18 +1434,28 @@ mod tests {
     }
 
     #[test]
-    fn private_extension_reads_a_text_of_at_most_255_octets() {
-        let text = [0; 256];
-        let longest = text.get(..255).unwrap();
+    fn private_extension_reads_a_text_of_more_than_255_octets_but_does_not_write_it() {
         assert_eq!(
-            SdesPrivateExtension::try_from(private_item(longest)),
+            SdesPrivateExtension::try_from(private_item(&[0; 255])),
             Ok(SdesPrivateExtension {
                 prefix: &[],
                 value: &[0; 254],
             })
         );
+
+        let value = [b'v'; 252];
+        let text = [&[3, b'a', b'p', b'p'][..], &value].concat();
+        assert_eq!(text.len(), 256);
+        let extension = SdesPrivateExtension {
+            prefix: b"app",
+            value: &value,
+        };
         assert_eq!(
             SdesPrivateExtension::try_from(private_item(&text)),
+            Ok(extension)
+        );
+        assert_eq!(
+            extension.encode_into(&mut [0; 256]),
             Err(Error::SdesTextTooLong)
         );
     }
