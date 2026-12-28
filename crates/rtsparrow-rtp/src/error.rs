@@ -25,15 +25,17 @@ use crate::{rtcp, rtp, session};
 /// ```
 ///
 /// [`kind`](Self::kind) gives the kind of the error, whichever part it is of.
-/// [`source`](core::error::Error::source) gives the error of the part, to
-/// downcast to its type.
+/// [`get_ref`](Self::get_ref) gives the error of the part, to downcast to its
+/// type.
+/// [`source`](core::error::Error::source) gives the source of the error returned by
+/// [`get_ref`](Self::get_ref).
 #[derive(Debug)]
 pub struct Error {
-    source: Source,
+    layer: Layer,
 }
 
 #[derive(Debug)]
-enum Source {
+enum Layer {
     Rtp(rtp::Error),
     Rtcp(rtcp::Error),
     Session(session::Error),
@@ -43,8 +45,8 @@ impl Error {
     /// The kind of the error.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
-        match self.source {
-            Source::Rtp(error) => match error {
+        match self.layer {
+            Layer::Rtp(error) => match error {
                 rtp::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
                 rtp::Error::BufferTooSmall => ErrorKind::WriteZero,
                 rtp::Error::IncompleteCsrcIdentifier
@@ -56,7 +58,7 @@ impl Error {
                 | rtp::Error::IncompleteExtensionWord
                 | rtp::Error::TooManyExtensionWords => ErrorKind::InvalidData,
             },
-            Source::Rtcp(error) => match error {
+            Layer::Rtcp(error) => match error {
                 rtcp::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
                 rtcp::Error::BufferTooSmall => ErrorKind::WriteZero,
                 rtcp::Error::TrailingBytes
@@ -79,7 +81,7 @@ impl Error {
                 | rtcp::Error::NonNullByePadding
                 | rtcp::Error::ByeReasonTooLong => ErrorKind::InvalidData,
             },
-            Source::Session(error) => match error {
+            Layer::Session(error) => match error {
                 session::Error::UnknownPayloadType => ErrorKind::Unsupported,
                 // Not a kind of its own: `std::io::ErrorKind` has no name for it.
                 session::Error::CollisionOrLoop => ErrorKind::Other,
@@ -87,32 +89,47 @@ impl Error {
             },
         }
     }
+
+    /// The error of the part of the crate: an [`rtp::Error`], an [`rtcp::Error`] or a
+    /// [`session::Error`].
+    ///
+    /// ```
+    /// use rtsparrow_rtp::{Error, rtp};
+    ///
+    /// let error = Error::from(rtp::Error::UnsupportedVersion);
+    /// assert_eq!(
+    ///     error.get_ref().downcast_ref(),
+    ///     Some(&rtp::Error::UnsupportedVersion)
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn get_ref(&self) -> &(dyn core::error::Error + Send + Sync + 'static) {
+        match &self.layer {
+            Layer::Rtp(error) => error,
+            Layer::Rtcp(error) => error,
+            Layer::Session(error) => error,
+        }
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.source {
-            Source::Rtp(error) => error.fmt(f),
-            Source::Rtcp(error) => error.fmt(f),
-            Source::Session(error) => error.fmt(f),
-        }
+        fmt::Display::fmt(self.get_ref(), f)
     }
 }
 
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(match &self.source {
-            Source::Rtp(error) => error,
-            Source::Rtcp(error) => error,
-            Source::Session(error) => error,
-        })
+        // Not the error of the part: its text is that of `Display` already, and would
+        // appear twice where an error is shown with its sources.
+        self.get_ref().source()
     }
 }
 
 impl From<rtp::Error> for Error {
     fn from(error: rtp::Error) -> Self {
         Self {
-            source: Source::Rtp(error),
+            layer: Layer::Rtp(error),
         }
     }
 }
@@ -120,7 +137,7 @@ impl From<rtp::Error> for Error {
 impl From<rtcp::Error> for Error {
     fn from(error: rtcp::Error) -> Self {
         Self {
-            source: Source::Rtcp(error),
+            layer: Layer::Rtcp(error),
         }
     }
 }
@@ -128,7 +145,7 @@ impl From<rtcp::Error> for Error {
 impl From<session::Error> for Error {
     fn from(error: session::Error) -> Self {
         Self {
-            source: Source::Session(error),
+            layer: Layer::Session(error),
         }
     }
 }
@@ -170,7 +187,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "the version is not 2");
         assert_eq!(
-            error.source().unwrap().downcast_ref(),
+            error.get_ref().downcast_ref(),
             Some(&rtp::Error::UnsupportedVersion)
         );
 
@@ -181,7 +198,7 @@ mod tests {
             "the buffer is shorter than the encoded length"
         );
         assert_eq!(
-            error.source().unwrap().downcast_ref(),
+            error.get_ref().downcast_ref(),
             Some(&rtcp::Error::BufferTooSmall)
         );
 
@@ -192,9 +209,20 @@ mod tests {
             "an SSRC or CSRC identifier indicates a collision or a loop"
         );
         assert_eq!(
-            error.source().unwrap().downcast_ref(),
+            error.get_ref().downcast_ref(),
             Some(&session::Error::CollisionOrLoop)
         );
+    }
+
+    #[test]
+    fn source_does_not_repeat_the_text() {
+        for error in [
+            Error::from(rtp::Error::UnsupportedVersion),
+            rtcp::Error::BufferTooSmall.into(),
+            session::Error::CollisionOrLoop.into(),
+        ] {
+            assert!(error.source().is_none(), "{error:?}");
+        }
     }
 
     #[test]
@@ -231,10 +259,10 @@ mod tests {
 
         let error = read(&[], &[]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
-        assert!(error.source().unwrap().is::<rtp::Error>());
+        assert!(error.get_ref().is::<rtp::Error>());
 
         let error = read(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
-        assert!(error.source().unwrap().is::<rtcp::Error>());
+        assert!(error.get_ref().is::<rtcp::Error>());
     }
 }

@@ -132,7 +132,7 @@ impl<'a> Writer<'a> {
 
 /// A value read from the wire format.
 pub(crate) trait Decode<'a>: Sized {
-    type Error: From<UnexpectedEof>;
+    type Error;
 
     fn decode(r: &mut Reader<'a>) -> Result<Self, Self::Error>;
 }
