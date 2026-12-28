@@ -14,11 +14,15 @@
 //! packet was scheduled, the participant had the random numbers it needs, and it was
 //! not told to leave. Then asks for the compound RTCP packet to transmit, with a
 //! buffer as long as the content of the record. Checks that what is written is a
-//! compound RTCP packet that starts with a receiver report, that it ends with a BYE
-//! packet if the participant was told to leave, that there is nothing more to transmit
-//! after it, and that the only error is that the buffer is too small. A collision of the
-//! SSRC identifier also leads to a BYE packet; after that one, a report without a BYE
-//! packet may follow.
+//! compound RTCP packet that starts with a sender report or a receiver report, that it
+//! ends with a BYE packet if the participant was told to leave, that there is nothing
+//! more to transmit after it, and that the only error is that the buffer is too small. A
+//! collision of the SSRC identifier also leads to a BYE packet; after that one, a report
+//! without a BYE packet may follow.
+//!
+//! For an RTP data packet to send, checks that the participant gives an SSRC identifier
+//! only if it was not told to leave and does not ask for a new one. For a reading of the
+//! wallclock, checks nothing more: the sender reports after it use it.
 //!
 //! For a new SSRC identifier, checks that the participant does not ask for one after it
 //! if it did not before.
@@ -41,9 +45,16 @@
 //! record, and its content is not used. The input ends at the first record that is
 //! not complete.
 //!
-//! The kind is to leave if the three least significant bits of its octet are 4, and a
-//! new SSRC identifier if they are 5. Else the two least significant bits select an RTP
-//! packet (0), a compound RTCP packet (1), a time (2) or a random number (3).
+//! An RTP data packet is sent at the time of the record. Its RTP timestamp is in the first
+//! four octets of the content, its payload is as long as the content, and its sampling
+//! instant is as many milliseconds earlier as the octet of the host says. A reading of the
+//! wallclock is at the time of the record. The seconds of its NTP timestamp are in the
+//! first four octets of the content, and the octet of the host is the most significant one
+//! of the fraction.
+//!
+//! The three least significant bits of the octet of the kind select an RTP packet (0), a
+//! compound RTCP packet (1), a time (2), a random number (3), to leave (4), a new SSRC
+//! identifier (5), an RTP data packet to send (6) or a reading of the wallclock (7).
 //!
 //! Run it at the root of the repository, with `cargo-fuzz` installed:
 //!
@@ -58,10 +69,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::SsrcIdentifier;
 use rtsparrow_rtp::rtcp::{self, CompoundPacket, PacketType};
-use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType};
+use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType, Timestamp};
 use rtsparrow_rtp::session::{self, Instant, Participant};
+use rtsparrow_rtp::{SsrcIdentifier, ntp};
 
 /// The capacity of the member table: small, so that an input fills it.
 const MEMBERS: usize = 4;
@@ -72,12 +83,11 @@ fn starts_with_report(compound: &CompoundPacket) -> bool {
     first == PacketType::SENDER_REPORT || first == PacketType::RECEIVER_REPORT
 }
 
-/// Checks that `octets` are a compound RTCP packet that starts with a receiver
-/// report, and returns whether it ends with a BYE packet.
+/// Checks that `octets` are a compound RTCP packet that starts with a report, and
+/// returns whether it ends with a BYE packet.
 fn ends_with_goodbye(octets: &[u8]) -> bool {
     let compound = CompoundPacket::from_bytes(octets).unwrap();
-    let first = compound.iter().next().unwrap().packet_type;
-    assert_eq!(first, PacketType::RECEIVER_REPORT);
+    assert!(starts_with_report(compound));
     compound.iter().last().unwrap().packet_type == PacketType::GOODBYE
 }
 
@@ -108,24 +118,41 @@ fuzz_target!(|data: &[u8]| {
     let (mut random, mut scheduled) = (false, false);
     let (mut leaving, mut left) = (false, false);
     let mut rest = data;
-    while let [kind, host, elapsed_ms, len, after @ ..] = rest {
+    while let [kind, host_octet, elapsed_ms, len, after @ ..] = rest {
         let Some((octets, after)) = after.split_at_checked(usize::from(*len)) else {
             return;
         };
         rest = after;
         now += Duration::from_millis(u64::from(*elapsed_ms));
         let arrival = Instant::new(now);
-        let host = Ipv4Addr::new(192, 0, 2, *host);
+        let host = Ipv4Addr::new(192, 0, 2, *host_octet);
 
-        match kind & 3 {
-            _ if kind & 7 == 4 => {
+        match kind & 7 {
+            4 => {
                 participant.leave(arrival);
                 leaving = true;
             }
-            _ if kind & 7 == 5 => {
+            5 => {
                 let needed = participant.poll_ssrc();
                 participant.handle_ssrc(SsrcIdentifier::new(first_u32(octets)));
                 assert!(needed || !participant.poll_ssrc());
+            }
+            6 => {
+                let needed = participant.poll_ssrc();
+                let early = Duration::from_millis(u64::from(*host_octet));
+                let ssrc = participant.send_rtp_packet(
+                    arrival,
+                    Timestamp::new(first_u32(octets)),
+                    Instant::new(now.saturating_sub(early)),
+                    ClockRate::new(90_000),
+                    octets.len(),
+                );
+                assert!(ssrc.is_none() || !(leaving || needed));
+            }
+            7 => {
+                let fraction = u32::from(*host_octet) << 24;
+                let wallclock = ntp::Timestamp::new(first_u32(octets), fraction);
+                participant.handle_wallclock(arrival, wallclock);
             }
             0 => {
                 if let Ok(packet) = Packet::from_bytes(octets) {
