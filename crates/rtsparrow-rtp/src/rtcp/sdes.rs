@@ -87,10 +87,10 @@ impl SdesItem<'_> {
 impl<'a> Decode<'a> for SdesItem<'a> {
     type Error = Error;
 
-    /// Fails with [`Error::UnexpectedEnd`] on END, which a caller looks for
+    /// Fails with [`Error::UnexpectedEof`] on END, which a caller looks for
     /// first.
     fn decode(r: &mut Reader<'a>) -> Result<Self, Error> {
-        let item_type = SdesItemType::new(r.read_u8()?).ok_or(Error::UnexpectedEnd)?;
+        let item_type = SdesItemType::new(r.read_u8()?).ok_or(Error::UnexpectedEof)?;
         let len = usize::from(r.read_u8()?);
         Ok(Self {
             item_type,
@@ -205,12 +205,12 @@ impl<'a> Decode<'a> for SdesChunk<'a> {
         let ssrc = SsrcIdentifier::new(r.read_u32()?);
         let after_ssrc = r.as_slice();
         let start = r.position();
-        while *r.as_slice().first().ok_or(Error::UnexpectedEnd)? != END {
+        while *r.as_slice().first().ok_or(Error::UnexpectedEof)? != END {
             SdesItem::decode(r)?;
         }
         let items = after_ssrc
             .get(..r.position().saturating_sub(start))
-            .ok_or(Error::UnexpectedEnd)?;
+            .ok_or(Error::UnexpectedEof)?;
         r.read_u8()?;
         let null_octets = r.read_slice(null_octets_to_boundary(r.position()))?;
         if null_octets.iter().any(|&octet| octet != 0) {
@@ -251,7 +251,7 @@ impl SdesChunks {
     /// The chunks are checked one after another. For each, in the order of the
     /// checks:
     ///
-    /// - [`Error::UnexpectedEnd`] if `bytes` ends within the SSRC/CSRC identifier
+    /// - [`Error::UnexpectedEof`] if `bytes` ends within the SSRC/CSRC identifier
     ///   or an item, before END, or before the 32-bit boundary after END.
     /// - [`Error::NonNullSdesPadding`] if an octet between END and that boundary
     ///   is not null: "additional null octets MUST be included if needed to pad
@@ -489,7 +489,7 @@ impl<'a> TryFrom<Packet<'a>> for SourceDescription<'a> {
     /// Then `count` chunks are checked one after another. For each, in the order
     /// of the checks:
     ///
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the chunk, or before it.
+    /// - [`Error::UnexpectedEof`] if `body` ends within the chunk, or before it.
     /// - [`Error::NonNullSdesPadding`] if an octet between END and the next 32-bit
     ///   boundary is not null.
     ///
@@ -608,7 +608,7 @@ impl<'a> TryFrom<SdesItem<'a>> for SdesPrivateExtension<'a> {
     ///
     /// - [`Error::UnexpectedSdesItemType`] if the item type is not
     ///   [`SdesItemType::PRIVATE_EXTENSIONS`].
-    /// - [`Error::UnexpectedEnd`] if the text is empty, or if the prefix length
+    /// - [`Error::UnexpectedEof`] if the text is empty, or if the prefix length
     ///   exceeds the octets after it.
     fn try_from(item: SdesItem<'a>) -> Result<Self, Error> {
         if item.item_type != SdesItemType::PRIVATE_EXTENSIONS {
@@ -739,7 +739,7 @@ mod tests {
         ] {
             assert_eq!(
                 SdesItem::decode_prefix(octets),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{octets:?}"
             );
         }
@@ -880,7 +880,7 @@ mod tests {
         for len in (1..TWO_CHUNKS.len()).filter(|&len| len != 16) {
             assert_eq!(
                 SdesChunks::from_bytes(TWO_CHUNKS.get(..len).unwrap()),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }
@@ -890,7 +890,7 @@ mod tests {
     fn chunks_reject_a_length_that_exceeds_the_input() {
         assert_eq!(
             SdesChunks::from_bytes(&[0, 0, 0, 9, 1, 3, b'a', 0]),
-            Err(Error::UnexpectedEnd)
+            Err(Error::UnexpectedEof)
         );
     }
 
@@ -898,7 +898,7 @@ mod tests {
     fn chunks_reject_items_without_end_at_a_boundary() {
         assert_eq!(
             SdesChunks::from_bytes(&[0, 0, 0, 9, 1, 2, b'a', b'b']),
-            Err(Error::UnexpectedEnd)
+            Err(Error::UnexpectedEof)
         );
     }
 
@@ -928,7 +928,7 @@ mod tests {
         );
         assert_eq!(
             SdesChunks::from_bytes(octets.get(..32 * 8 - 1).unwrap()),
-            Err(Error::UnexpectedEnd)
+            Err(Error::UnexpectedEof)
         );
     }
 
@@ -1227,7 +1227,7 @@ mod tests {
         for (count, error) in [
             (0, Error::TrailingBytes),
             (1, Error::TrailingBytes),
-            (3, Error::UnexpectedEnd),
+            (3, Error::UnexpectedEof),
         ] {
             let packet = unpadded(PacketType::SOURCE_DESCRIPTION, count, &TWO_CHUNKS);
             assert_eq!(SourceDescription::try_from(packet), Err(error), "{count}");
@@ -1240,7 +1240,7 @@ mod tests {
             let body = TWO_CHUNKS.get(..len).unwrap();
             assert_eq!(
                 SourceDescription::try_from(unpadded(PacketType::SOURCE_DESCRIPTION, 2, body)),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }
@@ -1262,7 +1262,7 @@ mod tests {
     #[test]
     fn source_description_rejects_more_than_31_chunks_last() {
         for (chunks, error) in [
-            (31, Error::UnexpectedEnd),
+            (31, Error::UnexpectedEof),
             (32, Error::TooManySdesChunks),
             (33, Error::TrailingBytes),
         ] {
@@ -1458,7 +1458,7 @@ mod tests {
         for text in [&[][..], &[1], &[4, b'a', b'p', b'p'], &[255, b'a']] {
             assert_eq!(
                 SdesPrivateExtension::try_from(private_item(text)),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{text:?}"
             );
         }

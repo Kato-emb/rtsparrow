@@ -6,7 +6,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DecodeError {
     /// Fewer octets are left than the read needs.
-    UnexpectedEnd,
+    UnexpectedEof,
     /// Octets are left after a value that must fill the input.
     TrailingBytes,
 }
@@ -53,7 +53,7 @@ impl<'a> Reader<'a> {
         let array = self
             .as_slice()
             .first_chunk()
-            .ok_or(DecodeError::UnexpectedEnd)?;
+            .ok_or(DecodeError::UnexpectedEof)?;
         self.pos = self.pos.saturating_add(N);
         Ok(array)
     }
@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
         let slice = self
             .as_slice()
             .get(..len)
-            .ok_or(DecodeError::UnexpectedEnd)?;
+            .ok_or(DecodeError::UnexpectedEof)?;
         self.pos = self.pos.saturating_add(len);
         Ok(slice)
     }
@@ -219,14 +219,14 @@ mod tests {
     fn failed_read_does_not_move() {
         let mut r = Reader::new(&[1, 2, 3, 4]);
         assert_eq!(r.read_u8(), Ok(1));
-        assert_eq!(r.read_u32(), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.read_array::<4>(), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.read_slice(4), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.read_slice(usize::MAX), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.read_u32(), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_array::<4>(), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_slice(4), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_slice(usize::MAX), Err(DecodeError::UnexpectedEof));
         assert_eq!(r.read_u16(), Ok(0x0203));
-        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEof));
         assert_eq!(r.read_u8(), Ok(4));
-        assert_eq!(r.read_u8(), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.read_u8(), Err(DecodeError::UnexpectedEof));
     }
 
     #[test]
@@ -241,8 +241,8 @@ mod tests {
         assert_eq!(r.position(), 7);
         assert_eq!(r.read_slice(2), Ok([0, 0].as_slice()));
         assert_eq!(r.position(), 9);
-        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEnd));
-        assert_eq!(r.read_slice(2), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_slice(2), Err(DecodeError::UnexpectedEof));
         assert_eq!(r.position(), 9);
         assert_eq!(r.read_array(), Ok(&[0]));
         assert_eq!(r.position(), 10);
@@ -304,7 +304,7 @@ mod tests {
             Word::decode_prefix(&[1, 2, 3]),
             Ok((Word(0x0102), [3].as_slice()))
         );
-        assert_eq!(Word::decode_prefix(&[1]), Err(DecodeError::UnexpectedEnd));
+        assert_eq!(Word::decode_prefix(&[1]), Err(DecodeError::UnexpectedEof));
     }
 
     #[test]

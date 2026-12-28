@@ -413,7 +413,7 @@ impl<'a> TryFrom<Packet<'a>> for SenderReport<'a> {
     ///
     /// - [`Error::UnexpectedPacketType`] if the packet type is not
     ///   [`PacketType::SENDER_REPORT`].
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the SSRC, the sender
+    /// - [`Error::UnexpectedEof`] if `body` ends within the SSRC, the sender
     ///   information or the `count` report blocks.
     /// - [`Error::TooManyReportBlocks`] if `count` is above
     ///   [`ReportBlocks::MAX_COUNT`]. A packet of a
@@ -539,7 +539,7 @@ impl<'a> TryFrom<Packet<'a>> for ReceiverReport<'a> {
     ///
     /// - [`Error::UnexpectedPacketType`] if the packet type is not
     ///   [`PacketType::RECEIVER_REPORT`].
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the SSRC or the `count`
+    /// - [`Error::UnexpectedEof`] if `body` ends within the SSRC or the `count`
     ///   report blocks.
     /// - [`Error::TooManyReportBlocks`] if `count` is above
     ///   [`ReportBlocks::MAX_COUNT`]. A packet of a
@@ -959,9 +959,9 @@ mod tests {
     #[test]
     fn sender_report_rejects_a_short_body_before_too_many_blocks() {
         for (count, len, error) in [
-            (0, 23, Error::UnexpectedEnd),
-            (1, 24 + 23, Error::UnexpectedEnd),
-            (32, 24 + 32 * 24 - 1, Error::UnexpectedEnd),
+            (0, 23, Error::UnexpectedEof),
+            (1, 24 + 23, Error::UnexpectedEof),
+            (32, 24 + 32 * 24 - 1, Error::UnexpectedEof),
             (32, 24 + 32 * 24, Error::TooManyReportBlocks),
         ] {
             let body = vec![0; len];
@@ -1117,9 +1117,9 @@ mod tests {
     #[test]
     fn receiver_report_rejects_a_short_body_before_too_many_blocks() {
         for (count, len, error) in [
-            (0, 3, Error::UnexpectedEnd),
-            (1, 4 + 23, Error::UnexpectedEnd),
-            (32, 4 + 32 * 24 - 1, Error::UnexpectedEnd),
+            (0, 3, Error::UnexpectedEof),
+            (1, 4 + 23, Error::UnexpectedEof),
+            (32, 4 + 32 * 24 - 1, Error::UnexpectedEof),
             (32, 4 + 32 * 24, Error::TooManyReportBlocks),
         ] {
             let body = vec![0; len];

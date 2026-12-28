@@ -13,7 +13,7 @@ pub enum Error {
     /// The CSRC list has more than 15 identifiers.
     TooManyCsrcIdentifiers,
     /// The octets end before the structure does.
-    UnexpectedEnd,
+    UnexpectedEof,
     /// Octets are left after the structure.
     TrailingBytes,
     /// The buffer is shorter than the encoded length.
@@ -72,7 +72,7 @@ impl fmt::Display for Error {
                 "the CSRC list is not a whole number of 32-bit identifiers"
             }
             Self::TooManyCsrcIdentifiers => "the CSRC list has more than 15 identifiers",
-            Self::UnexpectedEnd => "the octets end before the structure does",
+            Self::UnexpectedEof => "the octets end before the structure does",
             Self::TrailingBytes => "octets are left after the structure",
             Self::BufferTooSmall => "the buffer is shorter than the encoded length",
             Self::UnsupportedVersion => "the version is not 2",
@@ -123,7 +123,7 @@ impl core::error::Error for Error {}
 impl From<DecodeError> for Error {
     fn from(error: DecodeError) -> Self {
         match error {
-            DecodeError::UnexpectedEnd => Self::UnexpectedEnd,
+            DecodeError::UnexpectedEof => Self::UnexpectedEof,
             DecodeError::TrailingBytes => Self::TrailingBytes,
         }
     }
@@ -157,7 +157,7 @@ mod tests {
                 "the CSRC list has more than 15 identifiers",
             ),
             (
-                Error::UnexpectedEnd,
+                Error::UnexpectedEof,
                 "the octets end before the structure does",
             ),
             (Error::TrailingBytes, "octets are left after the structure"),
@@ -251,8 +251,8 @@ mod tests {
     #[test]
     fn codec_errors_keep_their_meaning() {
         assert_eq!(
-            Error::from(DecodeError::UnexpectedEnd),
-            Error::UnexpectedEnd
+            Error::from(DecodeError::UnexpectedEof),
+            Error::UnexpectedEof
         );
         assert_eq!(
             Error::from(DecodeError::TrailingBytes),

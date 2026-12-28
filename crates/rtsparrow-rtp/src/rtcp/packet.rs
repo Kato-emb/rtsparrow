@@ -195,7 +195,7 @@ impl<'a> Decode<'a> for Packet<'a> {
         let after_header = r.read_slice(header.packet_len.saturating_sub(HEADER_LEN))?;
         let padding = if header.padding {
             match after_header.last() {
-                None => return Err(Error::UnexpectedEnd),
+                None => return Err(Error::UnexpectedEof),
                 Some(0) => return Err(Error::MissingPadding),
                 Some(count) if count % 4 != 0 => return Err(Error::IncompletePaddingWord),
                 Some(&count) => count,
@@ -270,7 +270,7 @@ impl CompoundPacket {
     /// checks:
     ///
     /// - [`Error::UnsupportedVersion`] if the version is not 2.
-    /// - [`Error::UnexpectedEnd`] if `bytes` ends within the header or before the
+    /// - [`Error::UnexpectedEof`] if `bytes` ends within the header or before the
     ///   length of the packet, or if the padding bit is set and no octet follows
     ///   the header. Empty input fails with this error too: a compound packet has
     ///   at least one packet.
@@ -445,7 +445,7 @@ mod tests {
             let octets = FULL.get(..len).unwrap();
             assert_eq!(
                 Packet::from_bytes(octets),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }
@@ -455,7 +455,7 @@ mod tests {
     fn rejects_a_wrong_count_of_padding_octets() {
         assert_eq!(
             Packet::from_bytes(&[0xa0, 0, 0x00, 0x00]),
-            Err(Error::UnexpectedEnd)
+            Err(Error::UnexpectedEof)
         );
         for (count, error) in [
             (0, Error::MissingPadding),
@@ -643,7 +643,7 @@ mod tests {
         for len in (0..TWO_PACKETS.len()).filter(|&len| len != 8) {
             assert_eq!(
                 CompoundPacket::from_bytes(TWO_PACKETS.get(..len).unwrap()),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }

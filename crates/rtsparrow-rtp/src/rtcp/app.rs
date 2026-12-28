@@ -90,7 +90,7 @@ impl<'a> TryFrom<Packet<'a>> for ApplicationDefined<'a> {
     ///
     /// - [`Error::UnexpectedPacketType`] if the packet type is not
     ///   [`PacketType::APPLICATION_DEFINED`].
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the SSRC/CSRC identifier
+    /// - [`Error::UnexpectedEof`] if `body` ends within the SSRC/CSRC identifier
     ///   or the name.
     fn try_from(packet: Packet<'a>) -> Result<Self, Error> {
         if packet.packet_type != PacketType::APPLICATION_DEFINED {
@@ -227,7 +227,7 @@ mod tests {
         for len in 0..8 {
             assert_eq!(
                 ApplicationDefined::try_from(app_packet(0, [0; 8].get(..len).unwrap())),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }

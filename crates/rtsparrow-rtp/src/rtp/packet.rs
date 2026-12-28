@@ -138,7 +138,7 @@ impl<'a> Packet<'a> {
     ///
     /// - [`Error::UnsupportedVersion`] if the version is not 2.
     /// - [`Error::ReservedPayloadType`] if the payload type is 72 or 73.
-    /// - [`Error::UnexpectedEnd`] if `bytes` ends within the fixed header, the
+    /// - [`Error::UnexpectedEof`] if `bytes` ends within the fixed header, the
     ///   CSRC list or the header extension, or if the padding bit is set and no
     ///   octet follows the header. Input too short to hold the version or the
     ///   payload type fails with this error too.
@@ -216,7 +216,7 @@ impl<'a> Decode<'a> for Packet<'a> {
             0
         } else {
             match r.as_slice().last() {
-                None => return Err(Error::UnexpectedEnd),
+                None => return Err(Error::UnexpectedEof),
                 Some(0) => return Err(Error::MissingPadding),
                 Some(&count) => count,
             }
@@ -468,7 +468,7 @@ mod tests {
             let octets = header.get(..len).unwrap();
             assert_eq!(
                 Packet::from_bytes(octets),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn rejects_a_wrong_count_of_padding_octets() {
         let header = [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(Packet::from_bytes(&header), Err(Error::UnexpectedEnd));
+        assert_eq!(Packet::from_bytes(&header), Err(Error::UnexpectedEof));
         for (count, error) in [(0, Error::MissingPadding), (4, Error::TooManyPaddingOctets)] {
             let octets = [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, count];
             assert_eq!(Packet::from_bytes(&octets), Err(error));
