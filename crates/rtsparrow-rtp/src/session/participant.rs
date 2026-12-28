@@ -1823,6 +1823,19 @@ mod tests {
         );
     }
 
+    /// Passes a compound packet with only a BYE packet to the participant, and checks
+    /// that it is not accepted.
+    fn reject_rtcp<const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+        arrival_ms: u64,
+    ) {
+        let compound = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
+        assert_eq!(
+            try_receive_rtcp(participant, arrival_ms, RTCP_ADDRESS_A, &compound),
+            Err(session::Error::UnexpectedPacketType)
+        );
+    }
+
     const fn receiver_report(ssrc: u32) -> ReceiverReport<'static> {
         ReceiverReport {
             ssrc: SsrcIdentifier::new(ssrc),
@@ -2551,11 +2564,7 @@ mod tests {
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
         assert_eq!(joined(&participant).avg_rtcp_size, 828);
 
-        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
-        assert_eq!(
-            try_receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &rejected),
-            Err(session::Error::UnexpectedPacketType)
-        );
+        reject_rtcp(&mut participant, 0);
         assert_eq!(joined(&participant).avg_rtcp_size, 828);
     }
 
@@ -3005,11 +3014,7 @@ mod tests {
             ..packet(1, 10)
         };
         assert!(!receive(&mut participant, 20, ADDRESS_A, &not_understood));
-        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
-        assert_eq!(
-            try_receive_rtcp(&mut participant, 20, RTCP_ADDRESS_A, &rejected),
-            Err(session::Error::UnexpectedPacketType)
-        );
+        reject_rtcp(&mut participant, 20);
         assert_eq!(participant.context.tc, at(10));
 
         receive_all(&mut participant, 30, 1, [10]);
@@ -3398,11 +3403,7 @@ mod tests {
             .with(&receiver_report(1))
             .with(&goodbye(&[0, 0, 0, 1]));
         receive_rtcp(&mut participant, 5_000, RTCP_ADDRESS_A, &compound);
-        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
-        assert_eq!(
-            try_receive_rtcp(&mut participant, 5_000, RTCP_ADDRESS_A, &rejected),
-            Err(session::Error::UnexpectedPacketType)
-        );
+        reject_rtcp(&mut participant, 5_000);
 
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(at(60_000));
