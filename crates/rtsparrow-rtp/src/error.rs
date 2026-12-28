@@ -27,6 +27,8 @@ use crate::{rtcp, rtp, session};
 /// [`kind`](Self::kind) gives the kind of the error, whichever part it is of.
 /// [`get_ref`](Self::get_ref) gives the error of the part, to downcast to its
 /// type.
+/// [`source`](core::error::Error::source) gives the source of the error returned by
+/// [`get_ref`](Self::get_ref).
 #[derive(Debug)]
 pub struct Error {
     layer: Layer,
