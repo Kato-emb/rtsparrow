@@ -4,8 +4,9 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::Error;
+use crate::SsrcIdentifier;
 use crate::codec::{Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 pub(super) const CSRC_LEN: usize = 4;
 const MAX_CSRC_BYTES: usize = CsrcList::MAX_COUNT * CSRC_LEN;

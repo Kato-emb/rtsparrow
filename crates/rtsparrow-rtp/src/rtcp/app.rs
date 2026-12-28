@@ -1,8 +1,9 @@
 //! The application-defined packet (RFC 3550 §6.7).
 
+use super::Error;
 use super::packet::{Header, Packet, PacketType};
+use crate::SsrcIdentifier;
 use crate::codec::{Encode, Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 /// The octets of a packet before its application-dependent data: the header, the
 /// SSRC/CSRC identifier and the name.
@@ -90,7 +91,7 @@ impl<'a> TryFrom<Packet<'a>> for ApplicationDefined<'a> {
     ///
     /// - [`Error::UnexpectedPacketType`] if the packet type is not
     ///   [`PacketType::APPLICATION_DEFINED`].
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the SSRC/CSRC identifier
+    /// - [`Error::UnexpectedEof`] if `body` ends within the SSRC/CSRC identifier
     ///   or the name.
     fn try_from(packet: Packet<'a>) -> Result<Self, Error> {
         if packet.packet_type != PacketType::APPLICATION_DEFINED {
@@ -135,7 +136,6 @@ mod tests {
     use std::vec;
 
     use super::*;
-    use crate::codec::Decode;
 
     /// Application-defined packets and their octets.
     const PACKETS: [(ApplicationDefined<'static>, &[u8]); 4] = [
@@ -227,7 +227,7 @@ mod tests {
         for len in 0..8 {
             assert_eq!(
                 ApplicationDefined::try_from(app_packet(0, [0; 8].get(..len).unwrap())),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{len} octets"
             );
         }

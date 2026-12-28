@@ -4,9 +4,10 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::Error;
 use super::packet::{Header, Packet, PacketType, null_octets_to_boundary};
+use crate::SsrcIdentifier;
 use crate::codec::{Encode, Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 /// The octets of a packet before its SSRC/CSRC identifiers: the header.
 const GOODBYE_LEN: usize = 4;
@@ -277,14 +278,14 @@ impl<'a> TryFrom<Packet<'a>> for Goodbye<'a> {
     ///
     /// - [`Error::UnexpectedPacketType`] if the packet type is not
     ///   [`PacketType::GOODBYE`].
-    /// - [`Error::UnexpectedEnd`] if `body` ends before `count` identifiers do.
+    /// - [`Error::UnexpectedEof`] if `body` ends before `count` identifiers do.
     /// - [`Error::TooManyByeSources`] if `count` is above
     ///   [`ByeSources::MAX_COUNT`]. A packet of a
     ///   [`CompoundPacket`](super::CompoundPacket) never fails with this error.
     ///
     /// If octets are left after the identifiers:
     ///
-    /// - [`Error::UnexpectedEnd`] if `body` ends within the reason for leaving, or
+    /// - [`Error::UnexpectedEof`] if `body` ends within the reason for leaving, or
     ///   before the 32-bit boundary after it.
     /// - [`Error::NonNullByePadding`] if an octet between the end of the reason
     ///   and that boundary is not null: "the BYE packet MUST be padded with null
@@ -628,7 +629,7 @@ mod tests {
         ] {
             assert_eq!(
                 Goodbye::try_from(goodbye_packet(count, body)),
-                Err(Error::UnexpectedEnd),
+                Err(Error::UnexpectedEof),
                 "{count} and {body:?}"
             );
         }
@@ -639,7 +640,7 @@ mod tests {
         for (len, error) in [
             (128, Error::TooManyByeSources),
             (129, Error::TooManyByeSources),
-            (124, Error::UnexpectedEnd),
+            (124, Error::UnexpectedEof),
         ] {
             assert_eq!(
                 Goodbye::try_from(goodbye_packet(32, [0; 129].get(..len).unwrap())),

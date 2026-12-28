@@ -14,8 +14,7 @@ use crate::rtcp::{
     SenderReport, SourceDescription,
 };
 use crate::rtp::{ClockRate, Packet, PayloadType};
-use crate::session;
-use crate::{Error, SsrcIdentifier};
+use crate::{SsrcIdentifier, rtcp, session};
 
 /// The timeout multiplier M (RFC 3550 §6.3.5).
 const TIMEOUT_MULTIPLIER: u32 = 5;
@@ -207,7 +206,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///
     /// # Errors
     ///
-    /// [`Error::SdesTextTooLong`] if `cname` has more than
+    /// [`rtcp::Error::SdesTextTooLong`] if `cname` has more than
     /// [`SdesItem::MAX_TEXT_LEN`] octets, which an SDES item cannot hold
     /// (RFC 3550 §6.5).
     pub fn new(
@@ -217,11 +216,11 @@ impl<const N: usize, const P: usize> Participant<N, P> {
         payload_types: [(PayloadType, ClockRate); P],
         rtcp_bw: NonZeroU32,
         lower_layer_header_size: u16,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, rtcp::Error> {
         let mut cname_octets = [0; SdesItem::MAX_TEXT_LEN];
         cname_octets
             .get_mut(..cname.len())
-            .ok_or(Error::SdesTextTooLong)?
+            .ok_or(rtcp::Error::SdesTextTooLong)?
             .copy_from_slice(cname);
         let avg_rtcp_size = packet_size(
             smallest_compound_packet_size(cname.len()),
@@ -607,11 +606,11 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///
     /// # Errors
     ///
-    /// [`Error::BufferTooSmall`] if `buf` is too short for the receiver report
+    /// [`rtcp::Error::BufferTooSmall`] if `buf` is too short for the receiver report
     /// without blocks, the SDES packet and, after [`leave`](Self::leave) or a
     /// collision, the BYE packet. The participant does not change then: the packet is
     /// still to be transmitted.
-    pub fn poll_transmit(&mut self, buf: &mut [u8]) -> Result<Option<usize>, Error> {
+    pub fn poll_transmit(&mut self, buf: &mut [u8]) -> Result<Option<usize>, rtcp::Error> {
         match self.state {
             State::Joined(state) => {
                 let Some((state, len)) = state.poll_transmit(&mut self.context, buf)? else {
@@ -932,11 +931,11 @@ impl<const N: usize, const P: usize> Context<N, P> {
         &self,
         ssrc: SsrcIdentifier,
         buf: &mut [u8],
-    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), Error> {
+    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), rtcp::Error> {
         let free = buf
             .len()
             .checked_sub(smallest_compound_packet_size(self.cname_len))
-            .ok_or(Error::BufferTooSmall)?;
+            .ok_or(rtcp::Error::BufferTooSmall)?;
         // Not an error when a block does not fit, and no additional receiver report
         // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
         // be included in each interval", and the subsets are "selected round-robin"
@@ -957,7 +956,9 @@ impl<const N: usize, const P: usize> Context<N, P> {
                 text: self.cname(),
             }],
         )?;
-        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let rest = buf
+            .get_mut(report_len..)
+            .ok_or(rtcp::Error::BufferTooSmall)?;
         let description_len = SourceDescription { chunks: &chunks }.encode_into(rest)?;
         Ok((report_len.saturating_add(description_len), report_blocks))
     }
@@ -970,18 +971,22 @@ impl<const N: usize, const P: usize> Context<N, P> {
         &self,
         ssrc: SsrcIdentifier,
         buf: &mut [u8],
-    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), Error> {
+    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), rtcp::Error> {
         // Not all of `buf` for the report: its blocks would leave no room for the BYE
         // packet.
         let report_buf = buf
             .len()
             .checked_sub(GOODBYE_SIZE)
             .and_then(|len| buf.get_mut(..len))
-            .ok_or(Error::BufferTooSmall)?;
+            .ok_or(rtcp::Error::BufferTooSmall)?;
         let (report_len, report_blocks) = self.encode_report(ssrc, report_buf)?;
-        let rest = buf.get_mut(report_len..).ok_or(Error::BufferTooSmall)?;
+        let rest = buf
+            .get_mut(report_len..)
+            .ok_or(rtcp::Error::BufferTooSmall)?;
         let mut sources = ByeSourcesBuf::new();
-        sources.push(ssrc).map_err(|_| Error::TooManyByeSources)?;
+        sources
+            .push(ssrc)
+            .map_err(|_| rtcp::Error::TooManyByeSources)?;
         let goodbye_len = Goodbye {
             sources: &sources,
             reason: &[],
@@ -1144,7 +1149,7 @@ impl Joined {
         mut self,
         context: &mut Context<N, P>,
         buf: &mut [u8],
-    ) -> Result<Option<(Self, usize)>, Error> {
+    ) -> Result<Option<(Self, usize)>, rtcp::Error> {
         if !self.transmit_pending {
             return Ok(None);
         }
@@ -1354,7 +1359,7 @@ impl AwaitingSsrc {
         mut self,
         context: &mut Context<N, P>,
         buf: &mut [u8],
-    ) -> Result<Option<(State, usize)>, Error> {
+    ) -> Result<Option<(State, usize)>, rtcp::Error> {
         // Not writing a report that is due either: there is no SSRC identifier to send it
         // with until the caller passes a new one.
         if !self.goodbye_pending {
@@ -1496,7 +1501,7 @@ impl Leaving {
         self,
         context: &Context<N, P>,
         buf: &mut [u8],
-    ) -> Result<Option<usize>, Error> {
+    ) -> Result<Option<usize>, rtcp::Error> {
         if !self.transmit_pending {
             return Ok(None);
         }
@@ -1787,7 +1792,7 @@ mod tests {
             }
         }
 
-        fn with(mut self, packet: &impl Encode<Error = Error>) -> Self {
+        fn with(mut self, packet: &impl Encode<Error = rtcp::Error>) -> Self {
             let free = self.buf.get_mut(self.len..).unwrap();
             let len = packet.encode_into(free).unwrap();
             self.len = self.len.saturating_add(len);
@@ -2814,7 +2819,7 @@ mod tests {
         let entries = [1, 2].map(|ssrc| entry(&mut participant, ssrc));
         assert_eq!(
             participant.poll_transmit(&mut [0; 23]),
-            Err(Error::BufferTooSmall)
+            Err(rtcp::Error::BufferTooSmall)
         );
         assert_eq!(joined(&participant), state);
         assert_eq!([1, 2].map(|ssrc| entry(&mut participant, ssrc)), entries);
@@ -2988,14 +2993,17 @@ mod tests {
                 LOWER_LAYER_HEADER_SIZE,
             )
         };
-        assert_eq!(with_cname(&[b'a'; 256]).err(), Some(Error::SdesTextTooLong));
+        assert_eq!(
+            with_cname(&[b'a'; 256]).err(),
+            Some(rtcp::Error::SdesTextTooLong)
+        );
 
         let mut participant = with_cname(&[b'a'; 255]).unwrap();
         make_due(&mut participant, 0);
         let mut buf = [0; 276];
         assert_eq!(
             participant.poll_transmit(&mut [0; 275]),
-            Err(Error::BufferTooSmall)
+            Err(rtcp::Error::BufferTooSmall)
         );
         assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(276)));
         let compound = CompoundPacket::from_bytes(&buf).unwrap();
@@ -3139,7 +3147,7 @@ mod tests {
 
         assert_eq!(
             participant.poll_transmit(&mut [0; 31]),
-            Err(Error::BufferTooSmall)
+            Err(rtcp::Error::BufferTooSmall)
         );
         assert_eq!(leaving(&participant), state);
 
@@ -3599,7 +3607,7 @@ mod tests {
         let source = entry(&mut participant, 1);
         assert_eq!(
             participant.poll_transmit(&mut [0; 31]),
-            Err(Error::BufferTooSmall)
+            Err(rtcp::Error::BufferTooSmall)
         );
         assert_eq!(awaiting_ssrc(&participant), state);
         assert_eq!(entry(&mut participant, 1), source);
