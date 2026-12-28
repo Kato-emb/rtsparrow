@@ -23,6 +23,10 @@ const TIMEOUT_MULTIPLIER: u32 = 5;
 /// RTP packet is no longer a sender (RFC 3550 §6.3.5).
 const SENDER_TIMEOUT_INTERVALS: u32 = 2;
 
+/// The number of reports after an RTP data packet that are sender reports
+/// (RFC 3550 §6.4).
+const SENDER_REPORTS_AFTER_DATA: u32 = 2;
+
 /// The largest number of members with which a participant that leaves transmits
 /// its BYE packet immediately.
 ///
@@ -134,8 +138,9 @@ struct Joined {
     avg_rtcp_size: u32,
     /// Whether a compound RTCP packet is to be transmitted.
     transmit_pending: bool,
-    /// The last RTP data packet sent, or `None` if the participant is not a sender:
-    /// `we_sent` is false (RFC 3550 §6.3.8).
+    /// Whether the participant is a sender (RFC 3550 §6.3.8).
+    we_sent: bool,
+    /// The last RTP data packet sent with `ssrc`, or `None` if there is none.
     last_data: Option<LastData>,
     /// The number of RTP data packets sent with `ssrc`, modulo 2^32.
     packet_count: u32,
@@ -154,6 +159,8 @@ struct LastData {
     sampling_instant: Instant,
     /// The clock rate of `timestamp`.
     clock_rate: ClockRate,
+    /// The number of reports issued since it was sent.
+    reports: u32,
 }
 
 /// A participant whose SSRC identifier collided with that of another source.
@@ -205,6 +212,12 @@ struct Leaving {
     /// a collision asks for (RFC 3550 §8.2), is to be transmitted anyway, and nothing
     /// comes after it.
     collided: bool,
+    /// The last RTP data packet sent, or `None` if there is none.
+    last_data: Option<LastData>,
+    /// The number of RTP data packets sent, modulo 2^32.
+    packet_count: u32,
+    /// The number of payload octets sent in them, modulo 2^32.
+    octet_count: u32,
 }
 
 impl<const N: usize, const P: usize> Participant<N, P> {
@@ -281,6 +294,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 initial: true,
                 avg_rtcp_size,
                 transmit_pending: false,
+                we_sent: false,
                 last_data: None,
                 packet_count: 0,
                 octet_count: 0,
@@ -296,9 +310,9 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// know of a packet that is sent without this call, and the identifier can change
     /// from one packet to the next (RFC 3550 §8.2).
     ///
-    /// The participant is then a sender: its reports are sender reports, until it has
-    /// sent no RTP data packet for two RTCP report intervals (RFC 3550 §6.3.8). The next
-    /// report can become due earlier, so call [`poll_timeout`](Self::poll_timeout) again.
+    /// The participant is then a sender (RFC 3550 §6.3.8), and its next two reports are
+    /// sender reports (RFC 3550 §6.4). The next report can become due earlier, so call
+    /// [`poll_timeout`](Self::poll_timeout) again.
     ///
     /// `timestamp` is the RTP timestamp of the packet, `sampling_instant` is the time that
     /// corresponds to it, and `clock_rate` is its clock rate. The RTP timestamp of the
@@ -689,18 +703,19 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// input, not counting packets that were ignored or were an error.
     ///
     /// The compound packet is a report and an SDES packet with the CNAME of the
-    /// participant (RFC 3550 §6.1). The report is a sender report if the participant is
-    /// a sender, as [`send_rtp_packet`](Self::send_rtp_packet) describes, and a receiver
-    /// report if not. It has a reception report block for each source from which RTP data
-    /// packets were received since the last report about it. The blocks that do not fit
-    /// in `buf`, or are beyond the 31 that a report can hold, are left for the next
-    /// compound packets, so that all sources are reported in turn (RFC 3550 §6.4). Make
-    /// `buf` as long as the largest packet that the network path takes.
+    /// participant (RFC 3550 §6.1). The report is a sender report if the participant has
+    /// sent an RTP data packet since the last report or the one before it, and a receiver
+    /// report if not (RFC 3550 §6.4). It has a reception report block for each source from
+    /// which RTP data packets were received since the last report about it. The blocks
+    /// that do not fit in `buf`, or are beyond the 31 that a report can hold, are left for
+    /// the next compound packets, so that all sources are reported in turn
+    /// (RFC 3550 §6.4). Make `buf` as long as the largest packet that the network path
+    /// takes.
     ///
-    /// After [`leave`](Self::leave), the report is a receiver report, and the compound
-    /// packet also has a BYE packet with the SSRC identifier of the participant at its
-    /// end, which takes 8 octets of `buf`. It is the last one: the participant has left
-    /// the session once it is written, and the blocks that do not fit are not sent.
+    /// After [`leave`](Self::leave), the compound packet also has a BYE packet with
+    /// the SSRC identifier of the participant at its end, which takes 8 octets of
+    /// `buf`. It is the last one: the participant has left the session once it is
+    /// written, and the blocks that do not fit are not sent.
     ///
     /// After a collision of the SSRC identifier of the participant (RFC 3550 §8.2), the
     /// compound packet also has a BYE packet at its end, and all of it is with the old
@@ -1044,11 +1059,10 @@ impl<const N: usize, const P: usize> Context<N, P> {
         sender_info: Option<SenderInformation>,
         buf: &mut [u8],
     ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), rtcp::Error> {
-        let sender_info_size = sender_info.map_or(0, |_| SENDER_INFORMATION_SIZE);
         let free = buf
             .len()
             .checked_sub(smallest_compound_packet_size(self.cname_len))
-            .and_then(|free| free.checked_sub(sender_info_size))
+            .and_then(|free| free.checked_sub(sender_information_size(sender_info)))
             .ok_or(rtcp::Error::BufferTooSmall)?;
         // Not an error when a block does not fit, and no additional receiver report
         // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
@@ -1056,9 +1070,6 @@ impl<const N: usize, const P: usize> Context<N, P> {
         // (RFC 3550 §6.4).
         let max_count = (free / REPORT_BLOCK_SIZE).min(ReportBlocks::MAX_COUNT);
         let report_blocks = self.report_blocks(max_count);
-        // Not a sender report only if a packet was sent since the last report: "The SR is
-        // issued if a site has sent any data packets during the interval since issuing the
-        // last report or the previous one, otherwise the RR is issued" (RFC 3550 §6.4).
         let report_len = match sender_info {
             Some(sender_info) => SenderReport {
                 ssrc,
@@ -1123,6 +1134,52 @@ impl<const N: usize, const P: usize> Context<N, P> {
         Ok((report_len.saturating_add(goodbye_len), report_blocks))
     }
 
+    /// The sender information of a sender report sent at tc (RFC 3550 §6.4.1), or `None`
+    /// if the report is a receiver report.
+    ///
+    /// `last_data` is the last RTP data packet that the participant sent, and
+    /// `packet_count` and `octet_count` are the counts of all of them.
+    fn sender_information(
+        &self,
+        last_data: Option<LastData>,
+        packet_count: u32,
+        octet_count: u32,
+    ) -> Option<SenderInformation> {
+        // Not whether `we_sent` is true: its timeout is twice the interval that is
+        // running, which can be longer or shorter than the last two. "The SR is issued if
+        // a site has sent any data packets during the interval since issuing the last
+        // report or the previous one, otherwise the RR is issued" (RFC 3550 §6.4).
+        let last = last_data.filter(|last| last.reports < SENDER_REPORTS_AFTER_DATA)?;
+        let tc = self.tc;
+        let (at, wallclock) = self.wallclock;
+        // Not assuming that the reading and the sampling instant are before tc: either can
+        // be later. Both timestamps wrap around, so going back is adding the rest of the
+        // period.
+        let since_reading = if tc >= at {
+            tc.saturating_duration_since(at)
+        } else {
+            NTP_TIMESTAMP_PERIOD.saturating_sub(at.saturating_duration_since(tc))
+        };
+        // Not the RTP timestamp of the last packet: it "MUST be calculated from the
+        // corresponding NTP timestamp using the relationship between the RTP timestamp
+        // counter and real time as maintained by periodically checking the wallclock time
+        // at a sampling instant" (RFC 3550 §6.4.1).
+        let ticks = if tc >= last.sampling_instant {
+            last.clock_rate
+                .ticks(tc.saturating_duration_since(last.sampling_instant))
+        } else {
+            last.clock_rate
+                .ticks(last.sampling_instant.saturating_duration_since(tc))
+                .wrapping_neg()
+        };
+        Some(SenderInformation {
+            ntp_timestamp: wallclock.wrapping_add(since_reading),
+            rtp_timestamp: last.timestamp.wrapping_add(ticks),
+            packet_count,
+            octet_count,
+        })
+    }
+
     /// The reception report blocks of the next report, at most `max_count` of
     /// them: the first ones that are due, in the order of the SSRC identifiers
     /// after the one that the last block was sent about, modulo 2^32.
@@ -1185,12 +1242,14 @@ impl Joined {
         clock_rate: ClockRate,
         payload_len: usize,
     ) -> (Self, SsrcIdentifier) {
-        let was_sender = self.last_data.is_some();
+        let was_sender = self.we_sent;
+        self.we_sent = true;
         self.last_data = Some(LastData {
             sent: now,
             timestamp,
             sampling_instant,
             clock_rate,
+            reports: 0,
         });
         self.packet_count = self.packet_count.wrapping_add(1);
         // Not saturating, neither here nor in the conversion of the length: the field of
@@ -1233,6 +1292,12 @@ impl Joined {
             .after_receipt(collided)
     }
 
+    /// Whether the participant has sent an RTP or RTCP packet (RFC 3550 §6.3.7).
+    const fn has_sent_packet(self) -> bool {
+        // Not `packet_count`, which wraps around to zero.
+        !self.initial || self.last_data.is_some()
+    }
+
     /// The next state after the receipt of a packet. `collided` is whether the packet
     /// showed that another source has the SSRC identifier of the participant
     /// (RFC 3550 §8.2).
@@ -1244,7 +1309,7 @@ impl Joined {
                 // RTCP packet, the others do not know the old identifier as its own. For
                 // the same reason, a participant that leaves then sends none
                 // (RFC 3550 §6.3.7).
-                goodbye_pending: !self.initial || self.packet_count > 0,
+                goodbye_pending: self.has_sent_packet(),
                 new_ssrc: None,
                 new_ssrc_in_use: false,
             })
@@ -1274,20 +1339,18 @@ impl Joined {
         now: Instant,
     ) -> Self {
         let sender_timeout = sender_timeout(self.tp, self.tn);
-        context.time_out_members(
-            now,
-            sender_timeout,
-            self.last_data.is_some(),
-            self.avg_rtcp_size,
-        );
+        context.time_out_members(now, sender_timeout, self.we_sent, self.avg_rtcp_size);
         // Not derived from the time of the packet whenever it is needed: a longer interval
         // would make the participant a sender again, but "if an RTP packet has not been
         // transmitted since time tc - 2T, the participant removes itself from the sender
         // table, decrements the sender count, and sets we_sent to false"
         // (RFC 3550 §6.3.8).
-        self.last_data = self.last_data.filter(|last| {
-            sender_timeout.is_none_or(|timeout| now.saturating_duration_since(last.sent) <= timeout)
-        });
+        if sender_timeout
+            .zip(self.last_data)
+            .is_some_and(|(timeout, last)| now.saturating_duration_since(last.sent) > timeout)
+        {
+            self.we_sent = false;
+        }
         let members = context.member_count();
         let mut state = self
             .reverse_reconsideration(members, now)
@@ -1329,49 +1392,20 @@ impl Joined {
         if !self.transmit_pending {
             return Ok(None);
         }
+        let sender_info = self.sender_information(context);
         // Not changing any state before the whole compound packet is written: after an
         // error, the reporting intervals would have started without a report.
-        let (len, report_blocks) =
-            context.encode_report(self.ssrc, self.sender_information(context), buf)?;
+        let (len, report_blocks) = context.encode_report(self.ssrc, sender_info, buf)?;
         self.transmit_pending = false;
         Ok(Some((self.report_sent(context, &report_blocks, len), len)))
     }
 
-    /// The sender information of a sender report sent at tc (RFC 3550 §6.4.1), or `None`
-    /// if the participant is not a sender.
+    /// The sender information of the next report, or `None` if it is a receiver report.
     fn sender_information<const N: usize, const P: usize>(
         self,
         context: &Context<N, P>,
     ) -> Option<SenderInformation> {
-        let last = self.last_data?;
-        let tc = context.tc;
-        let (at, wallclock) = context.wallclock;
-        // Not assuming that the reading and the sampling instant are before tc: either can
-        // be later. Both timestamps wrap around, so going back is adding the rest of the
-        // period.
-        let since_reading = if tc >= at {
-            tc.saturating_duration_since(at)
-        } else {
-            NTP_TIMESTAMP_PERIOD.saturating_sub(at.saturating_duration_since(tc))
-        };
-        // Not the RTP timestamp of the last packet: it "MUST be calculated from the
-        // corresponding NTP timestamp using the relationship between the RTP timestamp
-        // counter and real time as maintained by periodically checking the wallclock time
-        // at a sampling instant" (RFC 3550 §6.4.1).
-        let ticks = if tc >= last.sampling_instant {
-            last.clock_rate
-                .ticks(tc.saturating_duration_since(last.sampling_instant))
-        } else {
-            last.clock_rate
-                .ticks(last.sampling_instant.saturating_duration_since(tc))
-                .wrapping_neg()
-        };
-        Some(SenderInformation {
-            ntp_timestamp: wallclock.wrapping_add(since_reading),
-            rtp_timestamp: last.timestamp.wrapping_add(ticks),
-            packet_count: self.packet_count,
-            octet_count: self.octet_count,
-        })
+        context.sender_information(self.last_data, self.packet_count, self.octet_count)
     }
 
     /// Updates the variables after the transmission of a compound RTCP packet of
@@ -1389,6 +1423,9 @@ impl Joined {
             }
             context.last_reported = Some(block.ssrc);
         }
+        if let Some(last) = &mut self.last_data {
+            last.reports = last.reports.saturating_add(1);
+        }
         self.initial = false;
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
@@ -1405,8 +1442,8 @@ impl Joined {
     ) -> State {
         // Not a BYE packet from every participant: one "which never sent an RTP or RTCP
         // packet MUST NOT send a BYE packet when they leave the group"
-        // (RFC 3550 §6.3.7). `initial` alone tells only of the RTCP packets.
-        if self.initial && self.packet_count == 0 {
+        // (RFC 3550 §6.3.7).
+        if !self.has_sent_packet() {
             return State::Left;
         }
         State::Leaving(self.leaving(context, now))
@@ -1419,9 +1456,11 @@ impl Joined {
         context: &mut Context<N, P>,
         now: Instant,
     ) -> Leaving {
+        let sender_info = self.sender_information(context);
         let avg_rtcp_size = packet_size(
             goodbye_compound_packet_size(
                 context.cname_len,
+                sender_info,
                 context.report_blocks(ReportBlocks::MAX_COUNT).len(),
             ),
             context.lower_layer_header_size,
@@ -1436,6 +1475,9 @@ impl Joined {
             avg_rtcp_size,
             transmit_pending: context.member_count() <= MAX_MEMBERS_WITHOUT_BYE_BACKOFF,
             collided: false,
+            last_data: self.last_data,
+            packet_count: self.packet_count,
+            octet_count: self.octet_count,
         }
         .schedule(context)
     }
@@ -1468,12 +1510,13 @@ impl Joined {
         context: &Context<N, P>,
         members: u32,
     ) -> Duration {
-        let we_sent = self.last_data.is_some();
         deterministic_calculated_interval(
             members,
-            context.sender_count().saturating_add(u32::from(we_sent)),
+            context
+                .sender_count()
+                .saturating_add(u32::from(self.we_sent)),
             context.rtcp_bw,
-            we_sent,
+            self.we_sent,
             self.avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
             self.initial,
         )
@@ -1579,11 +1622,8 @@ impl AwaitingSsrc {
         if !self.goodbye_pending {
             return Ok(None);
         }
-        let (len, report_blocks) = context.encode_goodbye(
-            self.joined.ssrc,
-            self.joined.sender_information(context),
-            buf,
-        )?;
+        let sender_info = self.joined.sender_information(context);
+        let (len, report_blocks) = context.encode_goodbye(self.joined.ssrc, sender_info, buf)?;
         self.joined = self.joined.report_sent(context, &report_blocks, len);
         self.goodbye_pending = false;
         Ok(Some((self.rejoin(), len)))
@@ -1626,6 +1666,7 @@ impl AwaitingSsrc {
             // reset if the sender changes its SSRC identifier" (RFC 3550 §6.4.1).
             Some(ssrc) => State::Joined(Joined {
                 ssrc,
+                we_sent: false,
                 last_data: None,
                 packet_count: 0,
                 octet_count: 0,
@@ -1733,9 +1774,9 @@ impl Leaving {
         if !self.transmit_pending {
             return Ok(None);
         }
-        // Not a sender report, even if RTP packets were sent just before: when the
-        // participant decides to leave, "we_sent is set to false" (RFC 3550 §6.3.7).
-        let (len, _) = context.encode_goodbye(self.ssrc, None, buf)?;
+        let sender_info =
+            context.sender_information(self.last_data, self.packet_count, self.octet_count);
+        let (len, _) = context.encode_goodbye(self.ssrc, sender_info, buf)?;
         Ok(Some(len))
     }
 
@@ -1833,19 +1874,29 @@ const fn updated_avg_rtcp_size(avg_rtcp_size: u32, packet_size: u32) -> u32 {
         .saturating_add(packet_size)
 }
 
-/// The octets of the compound RTCP packet with the BYE packet: a receiver report
-/// with `report_block_count` blocks, an SDES packet with a CNAME of `cname_len`
-/// octets, and the BYE packet. A report must be first, the CNAME must be there, and
-/// the BYE packet should be last (RFC 3550 §6.1).
+/// The octets of the compound RTCP packet with the BYE packet: a report with
+/// `sender_info`, if it is a sender report, and `report_block_count` blocks, an SDES
+/// packet with a CNAME of `cname_len` octets, and the BYE packet. A report must be
+/// first, the CNAME must be there, and the BYE packet should be last (RFC 3550 §6.1).
 ///
 /// It is an estimate when the participant decides to leave, which is when
 /// `avg_rtcp_size` "is set to the size of the compound BYE packet"
 /// (RFC 3550 §6.3.7): the length of the buffer is not known yet, and packets that
 /// arrive during the backoff can add blocks.
-fn goodbye_compound_packet_size(cname_len: usize, report_block_count: usize) -> usize {
+fn goodbye_compound_packet_size(
+    cname_len: usize,
+    sender_info: Option<SenderInformation>,
+    report_block_count: usize,
+) -> usize {
     smallest_compound_packet_size(cname_len)
+        .saturating_add(sender_information_size(sender_info))
         .saturating_add(report_block_count.saturating_mul(REPORT_BLOCK_SIZE))
         .saturating_add(GOODBYE_SIZE)
+}
+
+/// The octets that `sender_info` adds to a report.
+fn sender_information_size(sender_info: Option<SenderInformation>) -> usize {
+    sender_info.map_or(0, |_| SENDER_INFORMATION_SIZE)
 }
 
 /// The octets of the smallest compound RTCP packet that the participant sends: a
@@ -2638,6 +2689,7 @@ mod tests {
                 initial: true,
                 avg_rtcp_size: 832,
                 transmit_pending: false,
+                we_sent: false,
                 last_data: None,
                 packet_count: 0,
                 octet_count: 0,
@@ -3468,6 +3520,9 @@ mod tests {
             avg_rtcp_size: 960,
             transmit_pending: false,
             collided: false,
+            last_data: None,
+            packet_count: 0,
+            octet_count: 0,
         };
         assert_eq!(leaving(&participant), state);
         assert_eq!(participant.poll_timeout(), Some(LEAVE));
@@ -3881,6 +3936,7 @@ mod tests {
                     initial: false,
                     avg_rtcp_size: 861,
                     transmit_pending: false,
+                    we_sent: false,
                     last_data: None,
                     packet_count: 0,
                     octet_count: 0,
@@ -4125,11 +4181,13 @@ mod tests {
         assert_eq!(
             joined(&participant),
             Joined {
+                we_sent: true,
                 last_data: Some(LastData {
                     sent: at(20),
                     timestamp: Timestamp::new(1000),
                     sampling_instant: at(20),
                     clock_rate: ClockRate::new(8_000),
+                    reports: 0,
                 }),
                 packet_count: 1,
                 octet_count: 160,
@@ -4212,13 +4270,13 @@ mod tests {
             participant.handle_random(FACTOR_ONE);
             participant.handle_random(FACTOR_ONE);
             participant.handle_timeout(at_nanos(now));
-            assert_eq!(joined(&participant).last_data.is_some(), is_sender);
+            assert_eq!(joined(&participant).we_sent, is_sender);
         }
         assert_eq!(joined(&participant).packet_count, 1);
         assert_eq!(joined(&participant).octet_count, 160);
 
         assert!(send(&mut participant, 13_000, 1000).is_some());
-        assert!(joined(&participant).last_data.is_some());
+        assert!(joined(&participant).we_sent);
         assert_eq!(joined(&participant).packet_count, 2);
     }
 
@@ -4240,10 +4298,91 @@ mod tests {
         let mut participant = participant::<4>();
         assert!(send(&mut participant, 0, 1000).is_some());
         participant.leave(at(1_000));
+        let state = leaving(&participant);
+        assert_eq!(state.avg_rtcp_size, 1_280);
+        assert_eq!(
+            participant.poll_transmit(&mut [0; 51]),
+            Err(rtcp::Error::BufferTooSmall)
+        );
+        assert_eq!(leaving(&participant), state);
+
+        let mut buf = [0xff; 52];
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(52)));
+        assert_eq!(
+            buf,
+            [
+                0x80, 200, 0, 6, 0, 0, 0, 100, // SR
+                0, 0, 0, 1, 0, 0, 0, 0, // NTP timestamp
+                0, 0, 0x23, 0x28, // RTP timestamp
+                0, 0, 0, 1, 0, 0, 0, 160, // packet count and octet count
+                0x81, 202, 0, 3, 0, 0, 0, 100, // SDES
+                1, 3, b'a', b'@', b'b', 0, 0, 0, //
+                0x81, 203, 0, 1, 0, 0, 0, 100, // BYE
+            ]
+        );
+        assert_left(&mut participant);
+    }
+
+    #[test]
+    fn leaving_after_two_sender_reports_has_a_receiver_report() {
+        let mut participant = participant::<4>();
+        assert!(send(&mut participant, 0, 1000).is_some());
+        for now_ms in [1_000, 2_000] {
+            make_due(&mut participant, now_ms);
+            assert_eq!(participant.poll_transmit(&mut [0; 44]), Ok(Some(44)));
+        }
+        participant.leave(at(3_000));
         let mut buf = [0xff; 32];
         assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(32)));
         assert_eq!(buf, GOODBYE_OCTETS);
-        assert_left(&mut participant);
+    }
+
+    #[test]
+    fn a_packet_count_that_wraps_around_does_not_prevent_the_bye_packet() {
+        let mut participant = participant::<4>();
+        participant.state = State::Joined(Joined {
+            packet_count: u32::MAX,
+            ..joined(&participant)
+        });
+        assert!(send(&mut participant, 0, 1000).is_some());
+        assert_eq!(joined(&participant).packet_count, 0);
+        participant.leave(at(1_000));
+        assert!(leaving(&participant).transmit_pending);
+    }
+
+    #[test]
+    fn the_two_reports_after_an_rtp_packet_are_sender_reports_whatever_the_interval() {
+        for (sent_ms, sender_reports) in [
+            (0, [true, true, false, false]),
+            (3_200, [false, false, true, true]),
+        ] {
+            let mut participant = participant::<4>();
+            participant.handle_random(0);
+            participant.handle_timeout(at(0));
+            for ((tn, next), is_sender_report) in [
+                (1_026_035_167, FACTOR_ONE),
+                (3_078_105_502, u32::MAX),
+                (9_234_316_508, 0),
+                (11_286_386_843, 0),
+            ]
+            .into_iter()
+            .zip(sender_reports)
+            {
+                let tn = at_nanos(tn);
+                assert_eq!(participant.poll_timeout(), Some(tn));
+                if joined(&participant).last_data.is_none() && at(sent_ms) < tn {
+                    assert!(send(&mut participant, sent_ms, 1000).is_some());
+                }
+                participant.handle_random(0);
+                participant.handle_random(next);
+                participant.handle_timeout(tn);
+                let mut buf = [0; 64];
+                let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+                let compound = CompoundPacket::from_bytes(buf.get(..len).unwrap()).unwrap();
+                let first = compound.iter().next().unwrap().packet_type;
+                assert_eq!(first == PacketType::SENDER_REPORT, is_sender_report);
+            }
+        }
     }
 
     #[test]
@@ -4360,6 +4499,7 @@ mod tests {
 
         participant.handle_ssrc(SsrcIdentifier::new(200));
         let state = joined(&participant);
+        assert!(!state.we_sent);
         assert_eq!(state.last_data, None);
         assert_eq!((state.packet_count, state.octet_count), (0, 0));
         assert_eq!(
