@@ -14,6 +14,7 @@ use crate::rtcp::{
     SenderReport, SourceDescription,
 };
 use crate::rtp::{ClockRate, Packet, PayloadType};
+use crate::session;
 use crate::{Error, SsrcIdentifier};
 
 /// The timeout multiplier M (RFC 3550 §6.3.5).
@@ -255,91 +256,104 @@ impl<const N: usize, const P: usize> Participant<N, P> {
         })
     }
 
-    /// Handles the octets of one RTP packet, and returns the packet decoded from
-    /// them.
+    /// Handles one RTP packet, which [`Packet::from_bytes`] decodes from its octets.
     ///
     /// `arrival` is when the packet arrived, and `source_transport_address` is
     /// where it came from.
     ///
-    /// Returns `Ok(None)`, and does not process the packet, in two cases:
-    ///
-    /// - The payload type is not one the participant understands. "A receiver
-    ///   MUST ignore packets with payload types that it does not understand"
-    ///   (RFC 3550 §5.1).
-    /// - The packet indicates a collision or a loop (RFC 3550 §8.2): its SSRC
-    ///   identifier or one of its CSRC identifiers was first received in an RTP packet
-    ///   from another source transport address, or is the participant's own and
-    ///   `source_transport_address` is already known to be conflicting.
-    ///
     /// The first RTP packet with the participant's own SSRC identifier from a source
     /// transport address is a new collision. The identifier is then that of the other
-    /// source, so the packet is processed and returned like any other, and
+    /// source, so the packet is processed and accepted like any other (the algorithm of
+    /// RFC 3550 §8.2 does not abort the processing there), and
     /// [`poll_ssrc`](Self::poll_ssrc) asks for a new identifier, unless the participant
     /// is leaving. If the packets of the participant are being looped, this happens
     /// only once for each address, as long as the participant remembers it: it
     /// remembers the last two.
     ///
-    /// Every other packet is returned, even if its source is not yet valid, has
-    /// sent a BYE packet or does not fit in the member table, and even if the
-    /// packet is not counted in the reception statistics.
+    /// Every packet that is not an error below is accepted, even if its source is not
+    /// yet valid, has sent a BYE packet or does not fit in the member table, and even if
+    /// the packet is not counted in the reception statistics.
     ///
     /// Once the participant has left the session, it no longer keeps track of
-    /// sources: every packet with a payload type that it understands is returned, and
+    /// sources: every packet with a payload type that it understands is accepted, and
     /// nothing changes.
     ///
     /// # Errors
     ///
-    /// The errors of [`Packet::from_bytes`], if `packet` is not an RTP packet.
-    /// Nothing changes then.
-    pub fn handle_rtp_packet<'a>(
+    /// The packet is to be discarded, and the participant has not processed it: the
+    /// members, their validity and their reception statistics are as they were.
+    ///
+    /// - [`session::Error::UnknownPayloadType`] if the payload type is not one the
+    ///   participant understands. "A receiver MUST ignore packets with payload types
+    ///   that it does not understand" (RFC 3550 §5.1). Nothing changes.
+    /// - [`session::Error::CollisionOrLoop`] if the packet indicates a collision or a
+    ///   loop (RFC 3550 §8.2): its SSRC identifier or one of its CSRC identifiers was
+    ///   first received in an RTP packet from another source transport address, or is the
+    ///   participant's own and `source_transport_address` is already known to be
+    ///   conflicting.
+    ///
+    /// After `CollisionOrLoop`, only what the participant records about collisions of its
+    /// own identifier can have changed:
+    ///
+    /// - The participant remembers an address that is already known to be conflicting
+    ///   anew: "mark current time in conflicting address list entry; abort processing of
+    ///   data packet or control element" (RFC 3550 §8.2).
+    /// - A new collision still counts if another identifier of the same packet then
+    ///   indicates a collision or a loop, and [`poll_ssrc`](Self::poll_ssrc) asks for a
+    ///   new identifier as above: "If a source discovers at any time that another source
+    ///   is using the same SSRC identifier as its own, it MUST send an RTCP BYE packet for
+    ///   the old identifier and choose another random one" (RFC 3550 §8.2).
+    /// - A new identifier that the participant has not taken yet is still given up if the
+    ///   packet has it, as [`poll_ssrc`](Self::poll_ssrc) describes.
+    pub fn handle_rtp_packet(
         &mut self,
         arrival: Instant,
         source_transport_address: SocketAddr,
-        packet: &'a [u8],
-    ) -> Result<Option<Packet<'a>>, Error> {
-        let packet = Packet::from_bytes(packet)?;
+        packet: &Packet<'_>,
+    ) -> Result<(), session::Error> {
         let (state, received) = match self.state {
             State::Joined(state) => state.handle_rtp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                packet,
+                *packet,
             ),
             State::AwaitingSsrc(state) => state.handle_rtp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                packet,
+                *packet,
             ),
             State::Leaving(state) => state.handle_rtp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                packet,
+                *packet,
             ),
-            // Not `None` for every packet: RFC 3550 does not say to discard the packets
+            // Not an error for every packet: RFC 3550 does not say to discard the packets
             // that arrive after leaving, only those with a payload type that is not
             // understood (RFC 3550 §5.1).
             State::Left => {
-                let clock_rate = self.context.clock_rate(packet.payload_type);
-                return Ok(clock_rate.map(|_| packet));
+                return match self.context.clock_rate(packet.payload_type) {
+                    Some(_) => Ok(()),
+                    None => Err(session::Error::UnknownPayloadType),
+                };
             }
         };
         self.state = state;
-        if received.is_some() {
+        if received.is_ok() {
             self.context.tc = arrival;
         }
-        Ok(received)
+        received
     }
 
-    /// Handles the octets of one compound RTCP packet, and returns the compound
-    /// packet decoded from them.
+    /// Handles one compound RTCP packet, which [`CompoundPacket::from_bytes`] decodes
+    /// from its octets.
     ///
     /// `arrival` is when the compound packet arrived, and
     /// `source_transport_address` is where it came from.
     ///
-    /// The returned compound packet is all that was received. It includes what the
-    /// participant did not process:
+    /// An accepted compound packet can include what the participant did not process:
     ///
     /// - The packets with an unknown packet type. "An implementation SHOULD ignore
     ///   incoming RTCP packets with types unknown to it" (RFC 3550 §6.1).
@@ -361,52 +375,49 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// single packet or without a CNAME is accepted.
     ///
     /// Once the participant has left the session, it no longer keeps track of
-    /// sources: the compound packet is returned, and nothing changes.
+    /// sources: a compound packet that starts with a report is accepted, and nothing
+    /// changes.
     ///
     /// # Errors
     ///
-    /// Nothing changes in these cases:
-    ///
-    /// - The errors of [`CompoundPacket::from_bytes`], if `packet` is not a
-    ///   compound RTCP packet.
-    /// - [`Error::UnexpectedPacketType`] if the packet type of the first packet is
-    ///   neither that of a sender report nor that of a receiver report.
-    pub fn handle_compound_rtcp_packet<'a>(
+    /// [`session::Error::UnexpectedPacketType`] if the packet type of the first packet
+    /// is neither that of a sender report nor that of a receiver report. Nothing changes
+    /// then.
+    pub fn handle_compound_rtcp_packet(
         &mut self,
         arrival: Instant,
         source_transport_address: SocketAddr,
-        packet: &'a [u8],
-    ) -> Result<&'a CompoundPacket, Error> {
-        let compound = CompoundPacket::from_bytes(packet)?;
+        packet: &CompoundPacket,
+    ) -> Result<(), session::Error> {
         if !matches!(
-            compound.iter().next().map(|first| first.packet_type),
+            packet.iter().next().map(|first| first.packet_type),
             Some(PacketType::SENDER_REPORT | PacketType::RECEIVER_REPORT)
         ) {
-            return Err(Error::UnexpectedPacketType);
+            return Err(session::Error::UnexpectedPacketType);
         }
         self.state = match self.state {
             State::Joined(state) => state.handle_compound_rtcp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                compound,
+                packet,
             ),
             State::AwaitingSsrc(state) => State::AwaitingSsrc(state.handle_compound_rtcp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                compound,
+                packet,
             )),
             State::Leaving(state) => State::Leaving(state.handle_compound_rtcp_packet(
                 &mut self.context,
                 arrival,
                 source_transport_address,
-                compound,
+                packet,
             )),
-            State::Left => return Ok(compound),
+            State::Left => return Ok(()),
         };
         self.context.tc = arrival;
-        Ok(compound)
+        Ok(())
     }
 
     /// Handles a random number, which the participant uses to randomize the RTCP
@@ -630,18 +641,18 @@ impl<const N: usize, const P: usize> Participant<N, P> {
 
 impl<const N: usize, const P: usize> Context<N, P> {
     /// Handles an RTP packet as the participant with the SSRC identifier `ssrc`, or
-    /// `None` if the participant has none, since its own collided. Returns the packet
-    /// unless it is to be ignored (RFC 3550 §5.1, §6.3.3 and §8.2), and whether `ssrc`
+    /// `None` if the participant has none, since its own collided. Returns an error if
+    /// the packet is to be ignored (RFC 3550 §5.1, §6.3.3 and §8.2), and whether `ssrc`
     /// collided with that of another source.
-    fn receive_rtp_packet<'a>(
+    fn receive_rtp_packet(
         &mut self,
         ssrc: Option<SsrcIdentifier>,
         arrival: Instant,
         from: SocketAddr,
-        packet: Packet<'a>,
-    ) -> (Option<Packet<'a>>, bool) {
+        packet: Packet<'_>,
+    ) -> (Result<(), session::Error>, bool) {
         let Some(clock_rate) = self.clock_rate(packet.payload_type) else {
-            return (None, false);
+            return (Err(session::Error::UnknownPayloadType), false);
         };
 
         // Not checking each identifier just before its entry changes: a conflicting
@@ -651,7 +662,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
         for identifier in iter::once(packet.ssrc).chain(packet.csrc_list) {
             if !collided && ssrc == Some(identifier) {
                 if !record_conflict(&mut self.conflicting_rtp_addresses, from, arrival) {
-                    return (None, false);
+                    return (Err(session::Error::CollisionOrLoop), false);
                 }
                 // Not dropping the packet: after a new collision, the identifier is the
                 // other source's, which gets "a new entry in the source identifier table
@@ -663,7 +674,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
                 .get_mut(&identifier)
                 .and_then(|entry| entry.rtp_address);
             if saved.is_some_and(|saved| saved != from) {
-                return (None, collided);
+                return (Err(session::Error::CollisionOrLoop), collided);
             }
         }
 
@@ -701,7 +712,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
                 self.store(csrc, from, member);
             }
         }
-        (Some(packet), collided)
+        (Ok(()), collided)
     }
 
     /// Handles the packets of a compound RTCP packet as the participant with the SSRC
@@ -1030,13 +1041,13 @@ impl<const N: usize, const P: usize> Context<N, P> {
 }
 
 impl Joined {
-    fn handle_rtp_packet<'a, const N: usize, const P: usize>(
+    fn handle_rtp_packet<const N: usize, const P: usize>(
         self,
         context: &mut Context<N, P>,
         arrival: Instant,
         from: SocketAddr,
-        packet: Packet<'a>,
-    ) -> (State, Option<Packet<'a>>) {
+        packet: Packet<'_>,
+    ) -> (State, Result<(), session::Error>) {
         let (received, collided) =
             context.receive_rtp_packet(Some(self.ssrc), arrival, from, packet);
         (self.after_receipt(collided), received)
@@ -1277,14 +1288,14 @@ impl Joined {
 }
 
 impl AwaitingSsrc {
-    fn handle_rtp_packet<'a, const N: usize, const P: usize>(
+    fn handle_rtp_packet<const N: usize, const P: usize>(
         mut self,
         context: &mut Context<N, P>,
         arrival: Instant,
         from: SocketAddr,
-        packet: Packet<'a>,
-    ) -> (State, Option<Packet<'a>>) {
-        // Not only for a packet that is returned: one that indicates a collision of
+        packet: Packet<'_>,
+    ) -> (State, Result<(), session::Error>) {
+        // Not only for a packet that is accepted: one that indicates a collision of
         // other sources still shows that its identifiers are in use.
         self.new_ssrc_in_use |= context.clock_rate(packet.payload_type).is_some()
             && iter::once(packet.ssrc)
@@ -1404,13 +1415,13 @@ impl Leaving {
         (!self.collided).then_some(self.ssrc)
     }
 
-    fn handle_rtp_packet<'a, const N: usize, const P: usize>(
+    fn handle_rtp_packet<const N: usize, const P: usize>(
         mut self,
         context: &mut Context<N, P>,
         arrival: Instant,
         from: SocketAddr,
-        packet: Packet<'a>,
-    ) -> (State, Option<Packet<'a>>) {
+        packet: Packet<'_>,
+    ) -> (State, Result<(), session::Error>) {
         let (received, collided) =
             context.receive_rtp_packet(self.own_ssrc(), arrival, from, packet);
         self.collided |= collided;
@@ -1750,24 +1761,16 @@ mod tests {
         }
     }
 
-    /// Passes the octets of `packet` to the participant, and returns whether the
-    /// packet came back.
+    /// Passes `packet` to the participant, and returns whether it was accepted.
     fn receive<const N: usize, const P: usize>(
         participant: &mut Participant<N, P>,
         arrival_ms: u64,
         from: SocketAddr,
         packet: &Packet<'_>,
     ) -> bool {
-        let mut buf = [0; 64];
-        let len = packet.encode_into(&mut buf).unwrap();
-        let octets = buf.get(..len).unwrap();
-        let received = participant
-            .handle_rtp_packet(at(arrival_ms), from, octets)
-            .unwrap();
-        if received.is_some() {
-            assert_eq!(received, Packet::from_bytes(octets).ok());
-        }
-        received.is_some()
+        participant
+            .handle_rtp_packet(at(arrival_ms), from, packet)
+            .is_ok()
     }
 
     /// The octets of RTCP packets, one after another.
@@ -1796,18 +1799,28 @@ mod tests {
         }
     }
 
-    /// Passes the compound packet to the participant, and checks that it comes
-    /// back.
+    /// Passes the compound packet to the participant, and returns the result.
+    fn try_receive_rtcp<const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+        arrival_ms: u64,
+        from: SocketAddr,
+        compound: &CompoundBuf,
+    ) -> Result<(), session::Error> {
+        let compound = CompoundPacket::from_bytes(compound.octets()).unwrap();
+        participant.handle_compound_rtcp_packet(at(arrival_ms), from, compound)
+    }
+
+    /// Passes the compound packet to the participant, and checks that it is accepted.
     fn receive_rtcp<const N: usize, const P: usize>(
         participant: &mut Participant<N, P>,
         arrival_ms: u64,
         from: SocketAddr,
         compound: &CompoundBuf,
     ) {
-        let octets = compound.octets();
-        let received = participant.handle_compound_rtcp_packet(at(arrival_ms), from, octets);
-        assert!(received.is_ok());
-        assert_eq!(received, CompoundPacket::from_bytes(octets));
+        assert_eq!(
+            try_receive_rtcp(participant, arrival_ms, from, compound),
+            Ok(())
+        );
     }
 
     const fn receiver_report(ssrc: u32) -> ReceiverReport<'static> {
@@ -1946,16 +1959,6 @@ mod tests {
             let entry = entry(&mut participant, packet.ssrc.get()).unwrap();
             assert_eq!(entry.rtp_address, Some(ADDRESS_A));
         }
-    }
-
-    #[test]
-    fn octets_that_are_not_an_rtp_packet_are_an_error() {
-        let mut participant = participant::<4>();
-        assert_eq!(
-            participant.handle_rtp_packet(at(0), ADDRESS_A, &[0x80]),
-            Err(Error::UnexpectedEnd)
-        );
-        assert!(is_empty(&participant));
     }
 
     #[test]
@@ -2135,20 +2138,71 @@ mod tests {
             })
             .with(&receiver_report(1));
         assert_eq!(
-            participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, compound.octets()),
-            Err(Error::UnexpectedPacketType)
+            try_receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound),
+            Err(session::Error::UnexpectedPacketType)
         );
         assert!(is_empty(&participant));
     }
 
     #[test]
-    fn no_octets_are_an_error() {
+    fn a_packet_that_is_not_accepted_has_the_reason() {
+        let not_understood = Packet {
+            payload_type: payload_type(0),
+            ..packet(1, 10)
+        };
+        let no_report_first = [
+            CompoundBuf::new()
+                .with(&SourceDescription {
+                    chunks: &sdes_chunks([(1, SdesItemType::CANONICAL_NAME)]),
+                })
+                .with(&receiver_report(1)),
+            CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1])),
+        ];
+
         let mut participant = participant::<4>();
+        schedule_first(&mut participant, FACTOR_ONE);
         assert_eq!(
-            participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, &[]),
-            Err(Error::UnexpectedEnd)
+            participant.handle_rtp_packet(at(0), ADDRESS_A, &packet(1, 10)),
+            Ok(())
         );
-        assert!(is_empty(&participant));
+        let before = format!("{participant:?}");
+        assert_eq!(
+            participant.handle_rtp_packet(at(20), ADDRESS_A, &not_understood),
+            Err(session::Error::UnknownPayloadType)
+        );
+        assert_eq!(
+            participant.handle_rtp_packet(at(20), ADDRESS_B, &packet(1, 11)),
+            Err(session::Error::CollisionOrLoop)
+        );
+        for compound in &no_report_first {
+            assert_eq!(
+                try_receive_rtcp(&mut participant, 20, RTCP_ADDRESS_A, compound),
+                Err(session::Error::UnexpectedPacketType)
+            );
+        }
+        assert_eq!(format!("{participant:?}"), before);
+
+        assert_eq!(
+            participant.handle_rtp_packet(at(40), ADDRESS_C, &packet(OWN, 10)),
+            Ok(())
+        );
+        assert!(participant.poll_ssrc());
+        participant.handle_ssrc(SsrcIdentifier::new(200));
+        assert_eq!(
+            participant.handle_rtp_packet(at(60), ADDRESS_C, &packet(200, 11)),
+            Err(session::Error::CollisionOrLoop)
+        );
+
+        participant.leave(at(80));
+        assert_left(&mut participant);
+        assert_eq!(
+            participant.handle_rtp_packet(at(100), ADDRESS_A, &not_understood),
+            Err(session::Error::UnknownPayloadType)
+        );
+        assert_eq!(
+            participant.handle_rtp_packet(at(100), ADDRESS_A, &packet(1, 12)),
+            Ok(())
+        );
     }
 
     #[test]
@@ -2497,8 +2551,11 @@ mod tests {
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
         assert_eq!(joined(&participant).avg_rtcp_size, 828);
 
-        let received = participant.handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, &[]);
-        assert!(received.is_err());
+        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
+        assert_eq!(
+            try_receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &rejected),
+            Err(session::Error::UnexpectedPacketType)
+        );
         assert_eq!(joined(&participant).avg_rtcp_size, 828);
     }
 
@@ -2615,8 +2672,8 @@ mod tests {
             chunks: &sdes_chunks([(1, SdesItemType::CANONICAL_NAME)]),
         });
         assert_eq!(
-            participant.handle_compound_rtcp_packet(at(20), RTCP_ADDRESS_A, compound.octets()),
-            Err(Error::UnexpectedPacketType)
+            try_receive_rtcp(&mut participant, 20, RTCP_ADDRESS_A, &compound),
+            Err(session::Error::UnexpectedPacketType)
         );
         assert_eq!(joined(&participant), before);
     }
@@ -2948,10 +3005,11 @@ mod tests {
             ..packet(1, 10)
         };
         assert!(!receive(&mut participant, 20, ADDRESS_A, &not_understood));
-        let received = participant.handle_rtp_packet(at(20), ADDRESS_A, &[0x80]);
-        assert!(received.is_err());
-        let received = participant.handle_compound_rtcp_packet(at(20), RTCP_ADDRESS_A, &[]);
-        assert!(received.is_err());
+        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
+        assert_eq!(
+            try_receive_rtcp(&mut participant, 20, RTCP_ADDRESS_A, &rejected),
+            Err(session::Error::UnexpectedPacketType)
+        );
         assert_eq!(participant.context.tc, at(10));
 
         receive_all(&mut participant, 30, 1, [10]);
@@ -3335,15 +3393,16 @@ mod tests {
             ADDRESS_A,
             &not_understood
         ));
-        let received = participant.handle_rtp_packet(at(5_000), ADDRESS_A, &[0x80]);
-        assert!(received.is_err());
 
         let compound = CompoundBuf::new()
             .with(&receiver_report(1))
             .with(&goodbye(&[0, 0, 0, 1]));
         receive_rtcp(&mut participant, 5_000, RTCP_ADDRESS_A, &compound);
-        let received = participant.handle_compound_rtcp_packet(at(5_000), RTCP_ADDRESS_A, &[]);
-        assert!(received.is_err());
+        let rejected = CompoundBuf::new().with(&goodbye(&[0, 0, 0, 1]));
+        assert_eq!(
+            try_receive_rtcp(&mut participant, 5_000, RTCP_ADDRESS_A, &rejected),
+            Err(session::Error::UnexpectedPacketType)
+        );
 
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(at(60_000));
