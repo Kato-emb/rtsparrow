@@ -348,6 +348,20 @@ impl<'a> Iterator for CompoundPacketIter<'a> {
 impl FusedIterator for CompoundPacketIter<'_> {}
 
 #[cfg(test)]
+impl<'a> Packet<'a> {
+    /// Reads a packet that must fill `bytes`.
+    pub(crate) fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(bytes);
+        let packet = Self::decode(&mut r)?;
+        if r.remaining() == 0 {
+            Ok(packet)
+        } else {
+            Err(Error::TrailingBytes)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 

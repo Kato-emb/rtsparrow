@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::codec::{DecodeError, EncodeError};
+use crate::codec::{EncodeError, UnexpectedEof};
 
 /// Why octets or a value were rejected as the wire format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,12 +120,9 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-impl From<DecodeError> for Error {
-    fn from(error: DecodeError) -> Self {
-        match error {
-            DecodeError::UnexpectedEof => Self::UnexpectedEof,
-            DecodeError::TrailingBytes => Self::TrailingBytes,
-        }
+impl From<UnexpectedEof> for Error {
+    fn from(_: UnexpectedEof) -> Self {
+        Self::UnexpectedEof
     }
 }
 
@@ -250,14 +247,7 @@ mod tests {
 
     #[test]
     fn codec_errors_keep_their_meaning() {
-        assert_eq!(
-            Error::from(DecodeError::UnexpectedEof),
-            Error::UnexpectedEof
-        );
-        assert_eq!(
-            Error::from(DecodeError::TrailingBytes),
-            Error::TrailingBytes
-        );
+        assert_eq!(Error::from(UnexpectedEof), Error::UnexpectedEof);
         assert_eq!(
             Error::from(EncodeError::BufferTooSmall),
             Error::BufferTooSmall

@@ -721,10 +721,11 @@ mod tests {
 
     #[test]
     fn item_decodes_its_type_and_text_and_leaves_the_rest() {
-        let (item, rest) = SdesItem::decode_prefix(&[1, 3, b'a', b'@', b'b', 7]).unwrap();
+        let mut r = Reader::new(&[1, 3, b'a', b'@', b'b', 7]);
+        let item = SdesItem::decode(&mut r).unwrap();
         assert_eq!(item.item_type, SdesItemType::CANONICAL_NAME);
         assert_eq!(item.text, b"a@b");
-        assert_eq!(rest, [7]);
+        assert_eq!(r.as_slice(), [7]);
     }
 
     #[test]
@@ -738,7 +739,7 @@ mod tests {
             &[1, 3, b'a', b'@'],
         ] {
             assert_eq!(
-                SdesItem::decode_prefix(octets),
+                SdesItem::decode(&mut Reader::new(octets)),
                 Err(Error::UnexpectedEof),
                 "{octets:?}"
             );

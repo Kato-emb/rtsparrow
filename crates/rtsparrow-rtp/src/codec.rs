@@ -2,14 +2,9 @@
 //!
 //! Alignment is not checked.
 
-/// Why reading failed.
+/// Fewer octets are left than the read needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodeError {
-    /// Fewer octets are left than the read needs.
-    UnexpectedEof,
-    /// Octets are left after a value that must fill the input.
-    TrailingBytes,
-}
+pub(crate) struct UnexpectedEof;
 
 /// Why writing failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,35 +29,29 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0 }
     }
 
-    pub(crate) fn read_u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, UnexpectedEof> {
         self.read_array().copied().map(u8::from_be_bytes)
     }
 
-    pub(crate) fn read_u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, UnexpectedEof> {
         self.read_array().copied().map(u16::from_be_bytes)
     }
 
-    pub(crate) fn read_u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn read_u32(&mut self) -> Result<u32, UnexpectedEof> {
         self.read_array().copied().map(u32::from_be_bytes)
     }
 
-    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<&'a [u8; N], DecodeError> {
+    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<&'a [u8; N], UnexpectedEof> {
         // No alignment check: `pos` counts from the start of the slice given to
         // `new`, not of the packet. The structures of RFC 3550 are all naturally
         // aligned by the order of their fields, so a check would never fail.
-        let array = self
-            .as_slice()
-            .first_chunk()
-            .ok_or(DecodeError::UnexpectedEof)?;
+        let array = self.as_slice().first_chunk().ok_or(UnexpectedEof)?;
         self.pos = self.pos.saturating_add(N);
         Ok(array)
     }
 
-    pub(crate) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
-        let slice = self
-            .as_slice()
-            .get(..len)
-            .ok_or(DecodeError::UnexpectedEof)?;
+    pub(crate) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], UnexpectedEof> {
+        let slice = self.as_slice().get(..len).ok_or(UnexpectedEof)?;
         self.pos = self.pos.saturating_add(len);
         Ok(slice)
     }
@@ -143,26 +132,9 @@ impl<'a> Writer<'a> {
 
 /// A value read from the wire format.
 pub(crate) trait Decode<'a>: Sized {
-    type Error: From<DecodeError>;
+    type Error: From<UnexpectedEof>;
 
     fn decode(r: &mut Reader<'a>) -> Result<Self, Self::Error>;
-
-    /// Reads a value from the start of `bytes` and returns the octets after it.
-    fn decode_prefix(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Self::Error> {
-        let mut r = Reader::new(bytes);
-        let this = Self::decode(&mut r)?;
-        Ok((this, r.as_slice()))
-    }
-
-    /// Reads a value that must fill `bytes`.
-    fn from_bytes(bytes: &'a [u8]) -> Result<Self, Self::Error> {
-        let (this, rest) = Self::decode_prefix(bytes)?;
-        if rest.is_empty() {
-            Ok(this)
-        } else {
-            Err(DecodeError::TrailingBytes.into())
-        }
-    }
 }
 
 /// A value written to the wire format.
@@ -219,14 +191,14 @@ mod tests {
     fn failed_read_does_not_move() {
         let mut r = Reader::new(&[1, 2, 3, 4]);
         assert_eq!(r.read_u8(), Ok(1));
-        assert_eq!(r.read_u32(), Err(DecodeError::UnexpectedEof));
-        assert_eq!(r.read_array::<4>(), Err(DecodeError::UnexpectedEof));
-        assert_eq!(r.read_slice(4), Err(DecodeError::UnexpectedEof));
-        assert_eq!(r.read_slice(usize::MAX), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_u32(), Err(UnexpectedEof));
+        assert_eq!(r.read_array::<4>(), Err(UnexpectedEof));
+        assert_eq!(r.read_slice(4), Err(UnexpectedEof));
+        assert_eq!(r.read_slice(usize::MAX), Err(UnexpectedEof));
         assert_eq!(r.read_u16(), Ok(0x0203));
-        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_u16(), Err(UnexpectedEof));
         assert_eq!(r.read_u8(), Ok(4));
-        assert_eq!(r.read_u8(), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_u8(), Err(UnexpectedEof));
     }
 
     #[test]
@@ -241,8 +213,8 @@ mod tests {
         assert_eq!(r.position(), 7);
         assert_eq!(r.read_slice(2), Ok([0, 0].as_slice()));
         assert_eq!(r.position(), 9);
-        assert_eq!(r.read_u16(), Err(DecodeError::UnexpectedEof));
-        assert_eq!(r.read_slice(2), Err(DecodeError::UnexpectedEof));
+        assert_eq!(r.read_u16(), Err(UnexpectedEof));
+        assert_eq!(r.read_slice(2), Err(UnexpectedEof));
         assert_eq!(r.position(), 9);
         assert_eq!(r.read_array(), Ok(&[0]));
         assert_eq!(r.position(), 10);
@@ -279,9 +251,9 @@ mod tests {
     struct Word(u16);
 
     impl<'a> Decode<'a> for Word {
-        type Error = DecodeError;
+        type Error = UnexpectedEof;
 
-        fn decode(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
+        fn decode(r: &mut Reader<'a>) -> Result<Self, UnexpectedEof> {
             r.read_u16().map(Self)
         }
     }
@@ -299,21 +271,11 @@ mod tests {
     }
 
     #[test]
-    fn decode_prefix_returns_the_rest() {
-        assert_eq!(
-            Word::decode_prefix(&[1, 2, 3]),
-            Ok((Word(0x0102), [3].as_slice()))
-        );
-        assert_eq!(Word::decode_prefix(&[1]), Err(DecodeError::UnexpectedEof));
-    }
-
-    #[test]
-    fn from_bytes_rejects_trailing_bytes() {
-        assert_eq!(Word::from_bytes(&[1, 2]), Ok(Word(0x0102)));
-        assert_eq!(
-            Word::from_bytes(&[1, 2, 3]),
-            Err(DecodeError::TrailingBytes)
-        );
+    fn decode_leaves_the_rest() {
+        let mut r = Reader::new(&[1, 2, 3]);
+        assert_eq!(Word::decode(&mut r), Ok(Word(0x0102)));
+        assert_eq!(r.as_slice(), [3]);
+        assert_eq!(Word::decode(&mut r), Err(UnexpectedEof));
     }
 
     #[test]

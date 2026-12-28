@@ -5,7 +5,7 @@ use core::iter::FusedIterator;
 use core::ops::Deref;
 
 use super::packet::{Header, Packet, PacketType};
-use crate::codec::{Decode, DecodeError, Encode, EncodeError, Reader, Writer};
+use crate::codec::{Decode, Encode, EncodeError, Reader, UnexpectedEof, Writer};
 use crate::{Error, SsrcIdentifier, ntp, rtp};
 
 const BLOCK_LEN: usize = 24;
@@ -120,9 +120,9 @@ pub struct ReportBlock {
 }
 
 impl Decode<'_> for ReportBlock {
-    type Error = DecodeError;
+    type Error = UnexpectedEof;
 
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, UnexpectedEof> {
         let ssrc = SsrcIdentifier::new(r.read_u32()?);
         let lost = r.read_u32()?;
         Ok(Self {
@@ -700,7 +700,7 @@ mod tests {
         for (word, fraction_lost, cumulative_lost) in LOST {
             let mut octets = [0; 24];
             octets[4..8].copy_from_slice(&word);
-            let block = ReportBlock::from_bytes(&octets).unwrap();
+            let block = ReportBlock::decode(&mut Reader::new(&octets)).unwrap();
             assert_eq!(block.fraction_lost, fraction_lost);
             assert_eq!(block.cumulative_lost.get(), cumulative_lost);
         }

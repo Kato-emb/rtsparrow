@@ -135,7 +135,6 @@ mod tests {
     use std::vec;
 
     use super::*;
-    use crate::codec::Decode;
 
     /// Application-defined packets and their octets.
     const PACKETS: [(ApplicationDefined<'static>, &[u8]); 4] = [

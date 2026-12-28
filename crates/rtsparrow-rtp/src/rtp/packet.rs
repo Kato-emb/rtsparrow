@@ -147,7 +147,7 @@ impl<'a> Packet<'a> {
     /// - [`Error::TooManyPaddingOctets`] if that count exceeds the octets after
     ///   the header.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        <Self as Decode<'a>>::from_bytes(bytes)
+        Self::decode(&mut Reader::new(bytes))
     }
 
     /// The number of octets the packet takes when encoded.
