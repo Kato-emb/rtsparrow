@@ -1,13 +1,14 @@
 //! Passes arbitrary octets to a participant as the RTP packets, the compound RTCP
 //! packets, the times, the random numbers and the new SSRC identifiers of a session.
 //!
-//! For an RTP packet, checks that each packet it returns is the one
-//! `Packet::from_bytes` decodes, that it ignores only octets that are an RTP
-//! packet, and that it fails with the error of `Packet::from_bytes`.
+//! The octets of an RTP packet are passed only if `Packet::from_bytes` decodes them.
+//! Checks that the participant fails with `UnknownPayloadType` exactly when the payload
+//! type is not in its table, that the only other error is `CollisionOrLoop`, and that
+//! there is none of those once the participant has left.
 //!
-//! For a compound RTCP packet, checks that it returns the one
-//! `CompoundPacket::from_bytes` decodes, and that it fails exactly when that does,
-//! with its error, or when the first packet is not a report.
+//! The octets of a compound RTCP packet are passed only if `CompoundPacket::from_bytes`
+//! decodes them. Checks that the participant accepts it if the first packet is a report,
+//! and fails with `UnexpectedPacketType` if not.
 //!
 //! For a time, checks that the next timeout is later than it if the first RTCP
 //! packet was scheduled, the participant had the random numbers it needs, and it was
@@ -59,26 +60,22 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp::rtcp::{CompoundPacket, PacketType};
 use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType};
-use rtsparrow_rtp::session::{Instant, Participant};
+use rtsparrow_rtp::session::{self, Instant, Participant};
 use rtsparrow_rtp::{Error, SsrcIdentifier};
 
 /// The capacity of the member table: small, so that an input fills it.
 const MEMBERS: usize = 4;
 
-/// What the participant is to return for the octets of a compound RTCP packet.
-fn expected_compound(octets: &[u8]) -> Result<&CompoundPacket, Error> {
-    let compound = CompoundPacket::from_bytes(octets)?;
+/// Whether the first packet of `compound` is a sender report or a receiver report.
+fn starts_with_report(compound: &CompoundPacket) -> bool {
     let first = compound.iter().next().unwrap().packet_type;
-    if first != PacketType::SENDER_REPORT && first != PacketType::RECEIVER_REPORT {
-        return Err(Error::UnexpectedPacketType);
-    }
-    Ok(compound)
+    first == PacketType::SENDER_REPORT || first == PacketType::RECEIVER_REPORT
 }
 
 /// Checks that `octets` are a compound RTCP packet that starts with a receiver
 /// report, and returns whether it ends with a BYE packet.
 fn ends_with_goodbye(octets: &[u8]) -> bool {
-    let compound = expected_compound(octets).unwrap();
+    let compound = CompoundPacket::from_bytes(octets).unwrap();
     let first = compound.iter().next().unwrap().packet_type;
     assert_eq!(first, PacketType::RECEIVER_REPORT);
     compound.iter().last().unwrap().packet_type == PacketType::GOODBYE
@@ -131,17 +128,34 @@ fuzz_target!(|data: &[u8]| {
                 assert!(needed || !participant.poll_ssrc());
             }
             0 => {
-                let decoded = Packet::from_bytes(octets);
-                match participant.handle_rtp_packet(arrival, (host, 5004).into(), octets) {
-                    Ok(Some(packet)) => assert_eq!(decoded, Ok(packet)),
-                    Ok(None) => assert!(decoded.is_ok()),
-                    Err(error) => assert_eq!(decoded, Err(error)),
+                if let Ok(packet) = Packet::from_bytes(octets) {
+                    let understood = [0, 96].contains(&packet.payload_type.get());
+                    match participant.handle_rtp_packet(arrival, (host, 5004).into(), &packet) {
+                        Ok(()) => assert!(understood),
+                        Err(session::Error::UnknownPayloadType) => assert!(!understood),
+                        Err(error) => {
+                            assert_eq!(error, session::Error::CollisionOrLoop);
+                            assert!(understood && !left);
+                        }
+                    }
                 }
             }
-            1 => assert_eq!(
-                participant.handle_compound_rtcp_packet(arrival, (host, 5005).into(), octets),
-                expected_compound(octets)
-            ),
+            1 => {
+                if let Ok(compound) = CompoundPacket::from_bytes(octets) {
+                    assert_eq!(
+                        participant.handle_compound_rtcp_packet(
+                            arrival,
+                            (host, 5005).into(),
+                            compound
+                        ),
+                        if starts_with_report(compound) {
+                            Ok(())
+                        } else {
+                            Err(session::Error::UnexpectedPacketType)
+                        }
+                    );
+                }
+            }
             2 => {
                 let expires = scheduled && !participant.poll_random();
                 participant.handle_timeout(arrival);
