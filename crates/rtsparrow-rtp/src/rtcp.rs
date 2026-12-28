@@ -2,12 +2,14 @@
 
 mod app;
 mod bye;
+mod error;
 mod packet;
 mod report;
 mod sdes;
 
 pub use app::ApplicationDefined;
 pub use bye::{ByeSources, ByeSourcesBuf, ByeSourcesIter, Goodbye};
+pub use error::Error;
 pub use packet::{CompoundPacket, CompoundPacketIter, Packet, PacketType};
 pub use report::{
     CumulativeLost, ExtendedSequenceNumber, ReceiverReport, ReportBlock, ReportBlocks,

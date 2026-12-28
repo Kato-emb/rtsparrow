@@ -3,7 +3,7 @@
 use core::fmt;
 use core::iter::FusedIterator;
 
-use crate::Error;
+use super::Error;
 use crate::codec::{Decode, Encode, Reader, Writer};
 
 const VERSION: u8 = 2;

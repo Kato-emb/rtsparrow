@@ -4,9 +4,10 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::Error;
 use super::packet::{Header, Packet, PacketType};
 use crate::codec::{Decode, Encode, EncodeError, Reader, UnexpectedEof, Writer};
-use crate::{Error, SsrcIdentifier, ntp, rtp};
+use crate::{SsrcIdentifier, ntp, rtp};
 
 const BLOCK_LEN: usize = 24;
 /// The octets of a sender report before its report blocks.

@@ -1,8 +1,9 @@
 //! The RTP packet (RFC 3550 §5.1 and §5.3.1).
 
+use super::Error;
 use super::csrc::{CSRC_LEN, CsrcList};
+use crate::SsrcIdentifier;
 use crate::codec::{Decode, Encode, Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 const VERSION: u8 = 2;
 const HEADER_LEN: usize = 12;

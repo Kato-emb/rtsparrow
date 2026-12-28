@@ -4,9 +4,10 @@ use core::fmt;
 use core::iter::FusedIterator;
 use core::ops::Deref;
 
+use super::Error;
 use super::packet::{Header, Packet, PacketType, null_octets_to_boundary};
+use crate::SsrcIdentifier;
 use crate::codec::{Encode, Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 /// The octets of a packet before its SSRC/CSRC identifiers: the header.
 const GOODBYE_LEN: usize = 4;

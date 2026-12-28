@@ -13,5 +13,5 @@ pub mod rtp;
 pub mod session;
 mod ssrc;
 
-pub use error::Error;
+pub use error::{Error, ErrorKind};
 pub use ssrc::SsrcIdentifier;

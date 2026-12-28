@@ -1,8 +1,9 @@
 //! The application-defined packet (RFC 3550 §6.7).
 
+use super::Error;
 use super::packet::{Header, Packet, PacketType};
+use crate::SsrcIdentifier;
 use crate::codec::{Encode, Reader, Writer};
-use crate::{Error, SsrcIdentifier};
 
 /// The octets of a packet before its application-dependent data: the header, the
 /// SSRC/CSRC identifier and the name.

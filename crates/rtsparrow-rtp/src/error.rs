@@ -1,256 +1,240 @@
-//! The error of the wire format.
+//! The error of the crate.
 
 use core::fmt;
 
-use crate::codec::{EncodeError, UnexpectedEof};
+use crate::{rtcp, rtp, session};
 
-/// Why octets or a value were rejected as the wire format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Error {
-    /// The CSRC list is not a whole number of 32-bit identifiers.
-    IncompleteCsrcIdentifier,
-    /// The CSRC list has more than 15 identifiers.
-    TooManyCsrcIdentifiers,
-    /// The octets end before the structure does.
-    UnexpectedEof,
-    /// Octets are left after the structure.
-    TrailingBytes,
-    /// The buffer is shorter than the encoded length.
-    BufferTooSmall,
-    /// The version is not 2.
-    UnsupportedVersion,
-    /// The payload type is 72 or 73.
-    ReservedPayloadType,
-    /// The padding bit is set and the count of padding octets is zero.
-    MissingPadding,
-    /// The count of padding octets exceeds the octets after the header.
-    TooManyPaddingOctets,
-    /// The header extension is not a whole number of 32-bit words.
-    IncompleteExtensionWord,
-    /// The header extension has more than 65535 words.
-    TooManyExtensionWords,
-    /// The padding of the RTCP packet is not a whole number of 32-bit words.
-    IncompletePaddingWord,
-    /// The count or subtype of the RTCP packet does not fit in five bits.
-    CountTooLarge,
-    /// The RTCP packet is not a whole number of 32-bit words.
-    IncompleteRtcpWord,
-    /// The RTCP packet has more than 65536 32-bit words.
-    TooManyRtcpWords,
-    /// The packet type is not that of the packet being read.
-    UnexpectedPacketType,
-    /// The report blocks are not a whole number of 24-octet blocks.
-    IncompleteReportBlock,
-    /// There are more than 31 report blocks.
-    TooManyReportBlocks,
-    /// An octet between the end of an SDES item list and the next 32-bit
-    /// boundary is not null.
-    NonNullSdesPadding,
-    /// There are more than 31 SDES chunks.
-    TooManySdesChunks,
-    /// The text of an SDES item has more than 255 octets.
-    SdesTextTooLong,
-    /// The SDES item type is not that of the item being read.
-    UnexpectedSdesItemType,
-    /// The SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit
-    /// identifiers.
-    IncompleteByeSource,
-    /// A BYE packet has more than 31 SSRC/CSRC identifiers.
-    TooManyByeSources,
-    /// An octet between the end of the reason for leaving and the next 32-bit
-    /// boundary is not null.
-    NonNullByePadding,
-    /// The reason for leaving has more than 255 octets.
-    ByeReasonTooLong,
+/// An error of any part of the crate: of the wire format of RTP packets
+/// ([`rtp::Error`]) or of RTCP packets ([`rtcp::Error`]), or of a participant in a
+/// session ([`session::Error`]).
+///
+/// No function of the crate returns it: each returns the error of its part, whose
+/// variants name the broken rule. An application that does not need to tell the
+/// parts apart converts to this type with `?`:
+///
+/// ```
+/// use rtsparrow_rtp::{Error, ErrorKind, rtcp, rtp};
+///
+/// fn read(rtp_octets: &[u8], rtcp_octets: &[u8]) -> Result<(), Error> {
+///     let _packet = rtp::Packet::from_bytes(rtp_octets)?;
+///     let _compound = rtcp::CompoundPacket::from_bytes(rtcp_octets)?;
+///     Ok(())
+/// }
+///
+/// assert_eq!(read(&[], &[]).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+/// ```
+///
+/// [`kind`](Self::kind) gives the kind of the error, whichever part it is of.
+/// [`source`](core::error::Error::source) gives the error of the part, to
+/// downcast to its type.
+#[derive(Debug)]
+pub struct Error {
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Rtp(rtp::Error),
+    Rtcp(rtcp::Error),
+    Session(session::Error),
+}
+
+impl Error {
+    /// The kind of the error.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self.source {
+            Source::Rtp(error) => match error {
+                rtp::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
+                rtp::Error::BufferTooSmall => ErrorKind::WriteZero,
+                rtp::Error::IncompleteCsrcIdentifier
+                | rtp::Error::TooManyCsrcIdentifiers
+                | rtp::Error::UnsupportedVersion
+                | rtp::Error::ReservedPayloadType
+                | rtp::Error::MissingPadding
+                | rtp::Error::TooManyPaddingOctets
+                | rtp::Error::IncompleteExtensionWord
+                | rtp::Error::TooManyExtensionWords => ErrorKind::InvalidData,
+            },
+            Source::Rtcp(error) => match error {
+                rtcp::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
+                rtcp::Error::BufferTooSmall => ErrorKind::WriteZero,
+                rtcp::Error::TrailingBytes
+                | rtcp::Error::UnsupportedVersion
+                | rtcp::Error::MissingPadding
+                | rtcp::Error::TooManyPaddingOctets
+                | rtcp::Error::IncompletePaddingWord
+                | rtcp::Error::CountTooLarge
+                | rtcp::Error::IncompleteRtcpWord
+                | rtcp::Error::TooManyRtcpWords
+                | rtcp::Error::UnexpectedPacketType
+                | rtcp::Error::IncompleteReportBlock
+                | rtcp::Error::TooManyReportBlocks
+                | rtcp::Error::NonNullSdesPadding
+                | rtcp::Error::TooManySdesChunks
+                | rtcp::Error::SdesTextTooLong
+                | rtcp::Error::UnexpectedSdesItemType
+                | rtcp::Error::IncompleteByeSource
+                | rtcp::Error::TooManyByeSources
+                | rtcp::Error::NonNullByePadding
+                | rtcp::Error::ByeReasonTooLong => ErrorKind::InvalidData,
+            },
+            Source::Session(error) => match error {
+                session::Error::UnknownPayloadType => ErrorKind::Unsupported,
+                // Not a kind of its own: `std::io::ErrorKind` has no name for it.
+                session::Error::CollisionOrLoop => ErrorKind::Other,
+                session::Error::UnexpectedPacketType => ErrorKind::InvalidData,
+            },
+        }
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::IncompleteCsrcIdentifier => {
-                "the CSRC list is not a whole number of 32-bit identifiers"
-            }
-            Self::TooManyCsrcIdentifiers => "the CSRC list has more than 15 identifiers",
-            Self::UnexpectedEof => "the octets end before the structure does",
-            Self::TrailingBytes => "octets are left after the structure",
-            Self::BufferTooSmall => "the buffer is shorter than the encoded length",
-            Self::UnsupportedVersion => "the version is not 2",
-            Self::ReservedPayloadType => "the payload type is 72 or 73",
-            Self::MissingPadding => {
-                "the padding bit is set and the count of padding octets is zero"
-            }
-            Self::TooManyPaddingOctets => {
-                "the count of padding octets exceeds the octets after the header"
-            }
-            Self::IncompleteExtensionWord => {
-                "the header extension is not a whole number of 32-bit words"
-            }
-            Self::TooManyExtensionWords => "the header extension has more than 65535 words",
-            Self::IncompletePaddingWord => {
-                "the padding of the RTCP packet is not a whole number of 32-bit words"
-            }
-            Self::CountTooLarge => "the count or subtype of the RTCP packet does not fit in five bits",
-            Self::IncompleteRtcpWord => "the RTCP packet is not a whole number of 32-bit words",
-            Self::TooManyRtcpWords => "the RTCP packet has more than 65536 32-bit words",
-            Self::UnexpectedPacketType => "the packet type is not that of the packet being read",
-            Self::IncompleteReportBlock => {
-                "the report blocks are not a whole number of 24-octet blocks"
-            }
-            Self::TooManyReportBlocks => "there are more than 31 report blocks",
-            Self::NonNullSdesPadding => {
-                "an octet between the end of an SDES item list and the next 32-bit boundary is not null"
-            }
-            Self::TooManySdesChunks => "there are more than 31 SDES chunks",
-            Self::SdesTextTooLong => "the text of an SDES item has more than 255 octets",
-            Self::UnexpectedSdesItemType => {
-                "the SDES item type is not that of the item being read"
-            }
-            Self::IncompleteByeSource => {
-                "the SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit identifiers"
-            }
-            Self::TooManyByeSources => "a BYE packet has more than 31 SSRC/CSRC identifiers",
-            Self::NonNullByePadding => {
-                "an octet between the end of the reason for leaving and the next 32-bit boundary is not null"
-            }
-            Self::ByeReasonTooLong => "the reason for leaving has more than 255 octets",
+        match &self.source {
+            Source::Rtp(error) => error.fmt(f),
+            Source::Rtcp(error) => error.fmt(f),
+            Source::Session(error) => error.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(match &self.source {
+            Source::Rtp(error) => error,
+            Source::Rtcp(error) => error,
+            Source::Session(error) => error,
         })
     }
 }
 
-impl core::error::Error for Error {}
-
-impl From<UnexpectedEof> for Error {
-    fn from(_: UnexpectedEof) -> Self {
-        Self::UnexpectedEof
+impl From<rtp::Error> for Error {
+    fn from(error: rtp::Error) -> Self {
+        Self {
+            source: Source::Rtp(error),
+        }
     }
 }
 
-impl From<EncodeError> for Error {
-    fn from(error: EncodeError) -> Self {
-        match error {
-            EncodeError::BufferTooSmall => Self::BufferTooSmall,
+impl From<rtcp::Error> for Error {
+    fn from(error: rtcp::Error) -> Self {
+        Self {
+            source: Source::Rtcp(error),
         }
     }
+}
+
+impl From<session::Error> for Error {
+    fn from(error: session::Error) -> Self {
+        Self {
+            source: Source::Session(error),
+        }
+    }
+}
+
+/// The kind of an [`Error`], whichever part of the crate it is of.
+///
+/// The names are those of `std::io::ErrorKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// The octets end before the structure does.
+    UnexpectedEof,
+    /// Octets or a value break a rule of the wire format, or a compound RTCP packet
+    /// does not start with a report.
+    InvalidData,
+    /// The buffer is shorter than the encoded length.
+    ///
+    /// `write_all` of `std::io::Write` returns this kind if a `&mut [u8]` is too
+    /// short.
+    WriteZero,
+    /// The participant does not understand the payload type of the RTP packet.
+    Unsupported,
+    /// Any other error: an SSRC or CSRC identifier indicates a collision or a loop.
+    Other,
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
 
-    use std::format;
+    use core::error::Error as _;
+    use std::string::ToString;
 
     use super::*;
 
     #[test]
-    fn display_names_the_broken_rule() {
-        for (error, text) in [
+    fn keeps_the_error_of_the_layer() {
+        let error = Error::from(rtp::Error::UnsupportedVersion);
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "the version is not 2");
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&rtp::Error::UnsupportedVersion)
+        );
+
+        let error = Error::from(rtcp::Error::BufferTooSmall);
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!(
+            error.to_string(),
+            "the buffer is shorter than the encoded length"
+        );
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&rtcp::Error::BufferTooSmall)
+        );
+
+        let error = Error::from(session::Error::CollisionOrLoop);
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "an SSRC or CSRC identifier indicates a collision or a loop"
+        );
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&session::Error::CollisionOrLoop)
+        );
+    }
+
+    #[test]
+    fn kind_does_not_depend_on_the_layer() {
+        for (error, kind) in [
             (
-                Error::IncompleteCsrcIdentifier,
-                "the CSRC list is not a whole number of 32-bit identifiers",
+                Error::from(rtp::Error::UnexpectedEof),
+                ErrorKind::UnexpectedEof,
+            ),
+            (rtcp::Error::UnexpectedEof.into(), ErrorKind::UnexpectedEof),
+            (rtp::Error::BufferTooSmall.into(), ErrorKind::WriteZero),
+            (rtcp::Error::TrailingBytes.into(), ErrorKind::InvalidData),
+            (rtcp::Error::SdesTextTooLong.into(), ErrorKind::InvalidData),
+            (
+                session::Error::UnknownPayloadType.into(),
+                ErrorKind::Unsupported,
             ),
             (
-                Error::TooManyCsrcIdentifiers,
-                "the CSRC list has more than 15 identifiers",
-            ),
-            (
-                Error::UnexpectedEof,
-                "the octets end before the structure does",
-            ),
-            (Error::TrailingBytes, "octets are left after the structure"),
-            (
-                Error::BufferTooSmall,
-                "the buffer is shorter than the encoded length",
-            ),
-            (Error::UnsupportedVersion, "the version is not 2"),
-            (Error::ReservedPayloadType, "the payload type is 72 or 73"),
-            (
-                Error::MissingPadding,
-                "the padding bit is set and the count of padding octets is zero",
-            ),
-            (
-                Error::TooManyPaddingOctets,
-                "the count of padding octets exceeds the octets after the header",
-            ),
-            (
-                Error::IncompleteExtensionWord,
-                "the header extension is not a whole number of 32-bit words",
-            ),
-            (
-                Error::TooManyExtensionWords,
-                "the header extension has more than 65535 words",
-            ),
-            (
-                Error::IncompletePaddingWord,
-                "the padding of the RTCP packet is not a whole number of 32-bit words",
-            ),
-            (
-                Error::CountTooLarge,
-                "the count or subtype of the RTCP packet does not fit in five bits",
-            ),
-            (
-                Error::IncompleteRtcpWord,
-                "the RTCP packet is not a whole number of 32-bit words",
-            ),
-            (
-                Error::TooManyRtcpWords,
-                "the RTCP packet has more than 65536 32-bit words",
-            ),
-            (
-                Error::UnexpectedPacketType,
-                "the packet type is not that of the packet being read",
-            ),
-            (
-                Error::IncompleteReportBlock,
-                "the report blocks are not a whole number of 24-octet blocks",
-            ),
-            (
-                Error::TooManyReportBlocks,
-                "there are more than 31 report blocks",
-            ),
-            (
-                Error::NonNullSdesPadding,
-                "an octet between the end of an SDES item list and the next 32-bit boundary is not null",
-            ),
-            (
-                Error::TooManySdesChunks,
-                "there are more than 31 SDES chunks",
-            ),
-            (
-                Error::SdesTextTooLong,
-                "the text of an SDES item has more than 255 octets",
-            ),
-            (
-                Error::UnexpectedSdesItemType,
-                "the SDES item type is not that of the item being read",
-            ),
-            (
-                Error::IncompleteByeSource,
-                "the SSRC/CSRC identifiers of a BYE packet are not a whole number of 32-bit identifiers",
-            ),
-            (
-                Error::TooManyByeSources,
-                "a BYE packet has more than 31 SSRC/CSRC identifiers",
-            ),
-            (
-                Error::NonNullByePadding,
-                "an octet between the end of the reason for leaving and the next 32-bit boundary is not null",
-            ),
-            (
-                Error::ByeReasonTooLong,
-                "the reason for leaving has more than 255 octets",
+                session::Error::UnexpectedPacketType.into(),
+                ErrorKind::InvalidData,
             ),
         ] {
-            assert_eq!(format!("{error}"), text);
+            assert_eq!(error.kind(), kind, "{error:?}");
         }
     }
 
     #[test]
-    fn codec_errors_keep_their_meaning() {
-        assert_eq!(Error::from(UnexpectedEof), Error::UnexpectedEof);
-        assert_eq!(
-            Error::from(EncodeError::BufferTooSmall),
-            Error::BufferTooSmall
-        );
+    fn question_mark_converts_from_two_layers_in_one_function() {
+        fn read(rtp_octets: &[u8], rtcp_octets: &[u8]) -> Result<(), Error> {
+            rtp::Packet::from_bytes(rtp_octets)?;
+            rtcp::CompoundPacket::from_bytes(rtcp_octets)?;
+            Ok(())
+        }
+
+        let error = read(&[], &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert!(error.source().unwrap().is::<rtp::Error>());
+
+        let error = read(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert!(error.source().unwrap().is::<rtcp::Error>());
     }
 }

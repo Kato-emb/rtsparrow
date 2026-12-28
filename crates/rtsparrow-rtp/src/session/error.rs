@@ -4,8 +4,9 @@ use core::fmt;
 
 /// Why a participant did not accept a packet.
 ///
-/// This is not the error of the wire format, [`crate::Error`]: the packet was decoded,
-/// and it is the participant that does not accept it.
+/// This is not an error of the wire format, [`rtp::Error`](crate::rtp::Error) or
+/// [`rtcp::Error`](crate::rtcp::Error): the packet was decoded, and it is the
+/// participant that does not accept it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {

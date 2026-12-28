@@ -58,10 +58,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtcp::{CompoundPacket, PacketType};
+use rtsparrow_rtp::SsrcIdentifier;
+use rtsparrow_rtp::rtcp::{self, CompoundPacket, PacketType};
 use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType};
 use rtsparrow_rtp::session::{self, Instant, Participant};
-use rtsparrow_rtp::{Error, SsrcIdentifier};
 
 /// The capacity of the member table: small, so that an input fills it.
 const MEMBERS: usize = 4;
@@ -178,7 +178,7 @@ fuzz_target!(|data: &[u8]| {
                         assert_eq!(participant.poll_transmit(buf), Ok(None));
                     }
                     Ok(None) => {}
-                    Err(error) => assert_eq!(error, Error::BufferTooSmall),
+                    Err(error) => assert_eq!(error, rtcp::Error::BufferTooSmall),
                 }
             }
             _ => {
