@@ -71,7 +71,8 @@ packet.
 ## The code of RFC 3550, Appendix A
 
 The RFC has C code that reads and writes packets, and that calculates the RTCP
-transmission interval and the statistics of a reception report block. It is not in
+transmission interval, the average size of the RTCP packets, the effect of a BYE packet
+on the next transmission, and the statistics of a reception report block. It is not in
 this repository: the command takes it out of the text of the RFC, which is at
 <https://www.rfc-editor.org/rfc/rfc3550.txt>, compiles it in a temporary directory
 with `xtask/src/appendix_a/harness.c`, and runs it. It needs GCC.

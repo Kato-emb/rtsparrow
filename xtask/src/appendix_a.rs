@@ -19,7 +19,7 @@ struct Fragment {
     hook: Option<(&'static str, usize, &'static str)>,
 }
 
-const FRAGMENTS: [Fragment; 12] = [
+const FRAGMENTS: [Fragment; 14] = [
     Fragment {
         file: "definitions.h",
         lines: (4175, 4341),
@@ -80,6 +80,20 @@ const FRAGMENTS: [Fragment; 12] = [
         file: "a7.h",
         lines: (4941, 5031),
         first: "double rtcp_interval(",
+        last: "}",
+        hook: None,
+    },
+    Fragment {
+        file: "a7-expire.h",
+        lines: (5033, 5122),
+        first: "void OnExpire(",
+        last: "}",
+        hook: None,
+    },
+    Fragment {
+        file: "a7-receive.h",
+        lines: (5124, 5193),
+        first: "void OnReceive(",
         last: "}",
         hook: None,
     },
