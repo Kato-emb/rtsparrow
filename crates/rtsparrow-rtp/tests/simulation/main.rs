@@ -175,6 +175,11 @@ impl Instrument {
 
     /// Lets the time pass until the participant transmits an RTCP packet. Returns how long
     /// that takes, and the packet, or `None` if there is nothing to wait for.
+    ///
+    /// Fails after an hour, so that a participant that has timeouts but never transmits does
+    /// not keep a test running. The longest wait of a correct participant is 1,011 seconds, for
+    /// its second packet in the first test of RFC 3158 §2.4.4: 3 * 101 S / (B Fr (e - 1.5) 2)
+    /// with B = 21.
     fn next_rtcp(&mut self) -> Option<(Duration, Vec<u8>)> {
         let start = self.now;
         let mut buf = [0; 1_500];
@@ -182,10 +187,14 @@ impl Instrument {
             while self.participant.poll_random() {
                 self.participant.handle_random(self.random.number());
             }
+            let waited = self.now.saturating_duration_since(start);
             if let Some(len) = self.participant.poll_transmit(&mut buf).unwrap() {
                 let octets = buf.get(..len).unwrap().to_vec();
-                return Some((self.now.saturating_duration_since(start), octets));
+                return Some((waited, octets));
             }
+            // Not `None`: a participant that has timeouts for ever after its BYE packet would
+            // pass for one that has none.
+            assert!(waited <= Duration::from_secs(3_600), "no RTCP packet");
             let timeout = self.participant.poll_timeout()?.max(self.now);
             if let Some(next_rtp) = self.next_rtp.filter(|next_rtp| *next_rtp <= timeout) {
                 self.now = next_rtp;
