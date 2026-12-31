@@ -4,6 +4,9 @@
 //! copied from there, except the payload of an RTP data packet: the tests compare
 //! it with the `data` of the reading. `README.md` in the directory of the fixtures
 //! says where they come from.
+//!
+//! The elements of a list are compared one by one, because comparing two lists
+//! compares their octets, and does not decode the elements.
 
 use rtsparrow_rtp::rtp;
 
@@ -192,8 +195,7 @@ mod rtpsend {
     /// that they are read in network byte order.
     #[test]
     fn rtp_csrc_list_of_15() {
-        let mut csrc_list = rtp::CsrcListBuf::new();
-        for csrc in [
+        let csrcs = [
             0x01a0_a001,
             0x02a0_a002,
             0x03a0_a003,
@@ -209,11 +211,18 @@ mod rtpsend {
             0x0da0_a00d,
             0x0ea0_a00e,
             0x0fa0_a00f,
-        ] {
-            csrc_list.push(SsrcIdentifier::new(csrc)).unwrap();
+        ]
+        .map(SsrcIdentifier::new);
+        let mut csrc_list = rtp::CsrcListBuf::new();
+        for csrc in csrcs {
+            csrc_list.push(csrc).unwrap();
         }
+
+        let octets = include_bytes!("fixtures/rtpsend/rtp-csrc-15.bin");
+        let packet = rtp::Packet::from_bytes(octets).unwrap();
+        assert_eq!(packet.csrc_list.iter().collect::<Vec<_>>(), csrcs);
         assert_rtp_packet(
-            include_bytes!("fixtures/rtpsend/rtp-csrc-15.bin"),
+            octets,
             include_str!("fixtures/rtpsend/rtp-csrc-15.rtpdump.txt"),
             rtp::Packet {
                 csrc_list: &csrc_list,
@@ -224,10 +233,15 @@ mod rtpsend {
 
     #[test]
     fn rtp_header_extension_after_csrc_list() {
+        let csrc = SsrcIdentifier::new(0x01a0_a001);
         let mut csrc_list = rtp::CsrcListBuf::new();
-        csrc_list.push(SsrcIdentifier::new(0x01a0_a001)).unwrap();
+        csrc_list.push(csrc).unwrap();
+
+        let octets = include_bytes!("fixtures/rtpsend/rtp-csrc-extension.bin");
+        let packet = rtp::Packet::from_bytes(octets).unwrap();
+        assert_eq!(packet.csrc_list.iter().collect::<Vec<_>>(), [csrc]);
         assert_rtp_packet(
-            include_bytes!("fixtures/rtpsend/rtp-csrc-extension.bin"),
+            octets,
             include_str!("fixtures/rtpsend/rtp-csrc-extension.rtpdump.txt"),
             rtp::Packet {
                 csrc_list: &csrc_list,
@@ -286,8 +300,7 @@ mod rtpsend {
 
     #[test]
     fn receiver_report() {
-        let mut report_blocks = rtcp::ReportBlocksBuf::<2>::new();
-        for block in [
+        let blocks = [
             rtcp::ReportBlock {
                 ssrc: SsrcIdentifier::new(0x0506_0708),
                 fraction_lost: 0,
@@ -306,7 +319,9 @@ mod rtpsend {
                 last_sr: ntp::CompactTimestamp::new(589_571_366),
                 delay_since_last_sr: ntp::CompactDuration::new(656_943_402),
             },
-        ] {
+        ];
+        let mut report_blocks = rtcp::ReportBlocksBuf::<2>::new();
+        for block in blocks {
             report_blocks.push(block).unwrap();
         }
         let expected = rtcp::ReceiverReport {
@@ -317,25 +332,28 @@ mod rtpsend {
 
         let octets = include_bytes!("fixtures/rtpsend/rr-blocks.bin");
         let packet = single_packet(octets, rtcp::PacketType::RECEIVER_REPORT, 2, 13 * 4);
-        assert_eq!(rtcp::ReceiverReport::try_from(packet), Ok(expected));
+        let decoded = rtcp::ReceiverReport::try_from(packet).unwrap();
+        assert_eq!(decoded.report_blocks.iter().collect::<Vec<_>>(), blocks);
+        assert_eq!(decoded, expected);
         assert_encodes_to(octets, |buf| expected.encode_into(buf));
     }
 
     #[test]
     fn receiver_report_with_31_report_blocks() {
+        let blocks: Vec<_> = (1..=31)
+            .map(|number| rtcp::ReportBlock {
+                ssrc: SsrcIdentifier::new(number),
+                fraction_lost: 0,
+                cumulative_lost: rtcp::CumulativeLost::saturating(0),
+                extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(number),
+                interarrival_jitter: 0,
+                last_sr: ntp::CompactTimestamp::new(0),
+                delay_since_last_sr: ntp::CompactDuration::new(0),
+            })
+            .collect();
         let mut report_blocks = rtcp::ReportBlocksBuf::<31>::new();
-        for number in 1..=31 {
-            report_blocks
-                .push(rtcp::ReportBlock {
-                    ssrc: SsrcIdentifier::new(number),
-                    fraction_lost: 0,
-                    cumulative_lost: rtcp::CumulativeLost::saturating(0),
-                    extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(number),
-                    interarrival_jitter: 0,
-                    last_sr: ntp::CompactTimestamp::new(0),
-                    delay_since_last_sr: ntp::CompactDuration::new(0),
-                })
-                .unwrap();
+        for &block in &blocks {
+            report_blocks.push(block).unwrap();
         }
         let expected = rtcp::ReceiverReport {
             ssrc: SSRC,
@@ -345,12 +363,31 @@ mod rtpsend {
 
         let octets = include_bytes!("fixtures/rtpsend/rr-31-blocks.bin");
         let packet = single_packet(octets, rtcp::PacketType::RECEIVER_REPORT, 31, 187 * 4);
-        assert_eq!(rtcp::ReceiverReport::try_from(packet), Ok(expected));
+        let decoded = rtcp::ReceiverReport::try_from(packet).unwrap();
+        assert_eq!(decoded.report_blocks.iter().collect::<Vec<_>>(), blocks);
+        assert_eq!(decoded, expected);
         assert_encodes_to(octets, |buf| expected.encode_into(buf));
     }
 
     /// The SSRC of a chunk, and the type and the text of its items.
     type Chunk<'a> = (SsrcIdentifier, &'a [(rtcp::SdesItemType, &'a [u8])]);
+
+    #[track_caller]
+    fn assert_chunks(decoded: rtcp::SourceDescription<'_>, chunks: &[Chunk<'_>]) {
+        let decoded: Vec<(_, Vec<_>)> = decoded
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let items = chunk.items.iter().map(|item| (item.item_type, item.text));
+                (chunk.ssrc, items.collect())
+            })
+            .collect();
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|(ssrc, items)| (*ssrc, items.to_vec()))
+            .collect();
+        assert_eq!(decoded, chunks);
+    }
 
     /// Checks that `octets` are an SDES packet of `chunks`, and that these encode
     /// to `octets`.
@@ -375,20 +412,7 @@ mod rtpsend {
             count,
             body_len,
         );
-        let decoded = rtcp::SourceDescription::try_from(packet).unwrap();
-        let decoded: Vec<(_, Vec<_>)> = decoded
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let items = chunk.items.iter().map(|item| (item.item_type, item.text));
-                (chunk.ssrc, items.collect())
-            })
-            .collect();
-        let chunks: Vec<_> = chunks
-            .iter()
-            .map(|(ssrc, items)| (*ssrc, items.to_vec()))
-            .collect();
-        assert_eq!(decoded, chunks);
+        assert_chunks(rtcp::SourceDescription::try_from(packet).unwrap(), chunks);
 
         let expected = rtcp::SourceDescription { chunks: &expected };
         assert_encodes_to(octets, |buf| expected.encode_into(buf));
@@ -482,7 +506,12 @@ mod rtpsend {
 
         let octets = include_bytes!("fixtures/rtpsend/bye-sources.bin");
         let packet = single_packet(octets, rtcp::PacketType::GOODBYE, 2, 2 * 4);
-        assert_eq!(rtcp::Goodbye::try_from(packet), Ok(expected));
+        let decoded = rtcp::Goodbye::try_from(packet).unwrap();
+        assert_eq!(
+            decoded.sources.iter().collect::<Vec<_>>(),
+            [SSRC, OTHER_SSRC]
+        );
+        assert_eq!(decoded, expected);
         assert_encodes_to(octets, |buf| expected.encode_into(buf));
     }
 
@@ -529,14 +558,18 @@ mod rtpsend {
 
         let packet = packets.next().unwrap();
         assert_header(packet, rtcp::PacketType::SOURCE_DESCRIPTION, 1, 3 * 4);
-        assert_eq!(
-            rtcp::SourceDescription::try_from(packet),
-            Ok(source_description)
+        let decoded = rtcp::SourceDescription::try_from(packet).unwrap();
+        assert_chunks(
+            decoded,
+            &[(SSRC, &[(rtcp::SdesItemType::CANONICAL_NAME, b"abc")])],
         );
+        assert_eq!(decoded, source_description);
 
         let packet = packets.next().unwrap();
         assert_header(packet, rtcp::PacketType::GOODBYE, 1, 4);
-        assert_eq!(rtcp::Goodbye::try_from(packet), Ok(goodbye));
+        let decoded = rtcp::Goodbye::try_from(packet).unwrap();
+        assert_eq!(decoded.sources.iter().collect::<Vec<_>>(), [SSRC]);
+        assert_eq!(decoded, goodbye);
 
         assert_eq!(packets.next(), None);
 
