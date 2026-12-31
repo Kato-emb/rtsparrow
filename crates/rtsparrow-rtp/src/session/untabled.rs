@@ -34,6 +34,9 @@ const CAPACITY: usize = 192;
 pub(crate) struct UntabledMembers {
     /// The SSRC identifier of this participant, so that others have another sample.
     key: u32,
+    /// When the session started. The seconds of the sample count from then: the caller chooses
+    /// the epoch, so those since the epoch may not fit in 32 bits.
+    start: Instant,
     /// The second in which each source was last heard, by its hash.
     sample: LinearMap<u32, NonZeroU32, CAPACITY>,
     zeros: u32,
@@ -69,6 +72,7 @@ impl UntabledMembers {
     pub(crate) const fn new(key: SsrcIdentifier, now: Instant) -> Self {
         Self {
             key: key.get(),
+            start: now,
             sample: LinearMap::new(),
             zeros: 0,
             correction: Correction {
@@ -84,9 +88,9 @@ impl UntabledMembers {
     /// A packet of a source without a place in the member table has arrived.
     pub(crate) fn hear(&mut self, ssrc: SsrcIdentifier, now: Instant) {
         self.now = now;
-        let hash = self.hash(ssrc);
+        let (hash, second) = (self.hash(ssrc), self.seconds(now));
         while hash.trailing_zeros() >= self.zeros {
-            if self.sample.insert(hash, seconds(now)).is_ok() {
+            if self.sample.insert(hash, second).is_ok() {
                 return;
             }
             self.zeros = self.zeros.saturating_add(1);
@@ -107,7 +111,7 @@ impl UntabledMembers {
     pub(crate) fn time_out(&mut self, now: Instant, interval: Duration, timeout: Duration) {
         self.now = now;
         self.interval = interval;
-        let (second, timeout) = (seconds(now), timeout.as_secs().saturating_add(1));
+        let (second, timeout) = (self.seconds(now), timeout.as_secs().saturating_add(1));
         self.sample
             .retain(|_, heard| u64::from(second.get().saturating_sub(heard.get())) <= timeout);
         self.enlarge();
@@ -154,13 +158,13 @@ impl UntabledMembers {
         let hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
         hash ^ (hash >> 16)
     }
-}
 
-/// The second of `at`, counted from 1: never zero, so that the sample needs 8 octets for a source
-/// and not 12.
-fn seconds(at: Instant) -> NonZeroU32 {
-    let seconds = u32::try_from(at.duration_since_epoch().as_secs()).unwrap_or(u32::MAX);
-    NonZeroU32::MIN.saturating_add(seconds)
+    /// The second of `at`, counted from 1: never zero, so that the sample needs 8 octets for a
+    /// source and not 12.
+    fn seconds(&self, at: Instant) -> NonZeroU32 {
+        let since = at.saturating_duration_since(self.start).as_secs();
+        NonZeroU32::MIN.saturating_add(u32::try_from(since).unwrap_or(u32::MAX))
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +261,20 @@ mod tests {
         for (seconds, count) in [(501, 2), (502, 1), (801, 1), (802, 0)] {
             members.time_out(at(seconds), INTERVAL, TIMEOUT);
             assert_eq!(members.count(), count, "{seconds}");
+        }
+    }
+
+    /// The caller chooses the epoch of the times.
+    #[test]
+    fn a_source_times_out_however_late_the_session_starts() {
+        let source = SsrcIdentifier::new(2);
+        for start in [0, u64::from(u32::MAX) - 1, u64::from(u32::MAX) * 2] {
+            let mut members = UntabledMembers::new(SsrcIdentifier::new(1), at(start));
+            members.hear(source, at(start));
+            for (seconds, count) in [(501, 1), (502, 0)] {
+                members.time_out(at(start + seconds), INTERVAL, TIMEOUT);
+                assert_eq!(members.count(), count, "{start} + {seconds}");
+            }
         }
     }
 }
