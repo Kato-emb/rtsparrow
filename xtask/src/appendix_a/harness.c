@@ -394,6 +394,139 @@ static void intervals(void)
     fclose(out);
 }
 
+/* A.1, A.3 and A.8, for the packets from one source. A.3 and A.8 are statements, not
+ * functions: the variables that they use without a definition are defined here. */
+
+#include "a1.h"
+
+typedef struct {
+    u_int16 seq;
+    u_int32 ts;
+    uint64_t arrival; /* In timestamp units, without a wrap. */
+} arrival_t;
+
+static void update_jitter(source *s, const rtp_hdr_t *r, u_int32 arrival)
+{
+#include "a8-difference.h"
+#include "a8-jitter.h"
+}
+
+static void receive(FILE *out, source *s, arrival_t packet)
+{
+    if (!update_seq(s, packet.seq)) {
+        fprintf(stderr, "A.1 does not count sequence number %d\n", packet.seq);
+        exit(1);
+    }
+    rtp_hdr_t header = {.ts = packet.ts};
+    update_jitter(s, &header, packet.arrival);
+    fprintf(out, "%s%u:%u:%llu", s->received == 1 ? "" : " ", packet.seq, packet.ts,
+            (unsigned long long)packet.arrival);
+}
+
+static void receive_first(FILE *out, source *s, arrival_t packet)
+{
+    *s = (source){0};
+    init_seq(s, packet.seq);
+    /* The source is valid from the first packet of the file. */
+    s->probation = 0;
+    receive(out, s, packet);
+    /* There is no packet before it, and A.8 does not say what to do then. */
+    s->jitter = 0;
+}
+
+static void report(FILE *out, source *s)
+{
+    u_int32 extended_max, expected, expected_interval, received_interval;
+    int lost, lost_interval, fraction;
+    rtcp_rr_t block;
+    rtcp_rr_t *rr = &block;
+#include "a3-expected.h"
+#include "a3-lost.h"
+#include "a3-fraction.h"
+#include "a8-report.h"
+    fprintf(out, " =%u,%d,%d,%u", extended_max, lost, fraction, rr->jitter);
+}
+
+/* One in four is so close to `modulus`, a power of 2, that it wraps around soon. */
+static uint64_t start_below(uint64_t modulus, int close)
+{
+    return between(0, 3) == 0 ? modulus - between(1, close) : next_random() % modulus;
+}
+
+static void random_reception(FILE *out)
+{
+    source s;
+    arrival_t packet;
+    packet.seq = start_below(1 << 16, 40);
+    packet.ts = start_below(1ull << 32, 2000);
+    /* A.8 gets the low 32 bits. */
+    packet.arrival = start_below(1ull << 32, 2000) + ((uint64_t)between(0, 3) << 32);
+    u_int16 highest = packet.seq;
+    int count = between(2, 32);
+    for (int i = 0; i < count; i++) {
+        if (i > 0) {
+            int choice = between(0, 15);
+            if (choice < 10) /* In order. */
+                packet.seq = ++highest;
+            else if (choice < 12) /* A short gap. */
+                packet.seq = highest += between(2, 9);
+            else if (choice == 12) /* Any gap that is not a jump. */
+                packet.seq = highest += between(2, 2999);
+            else if (choice == 13) /* A duplicate. */
+                packet.seq = highest;
+            else /* Late, or a duplicate of a late packet. */
+                packet.seq = highest - between(1, 99);
+
+            packet.arrival += between(0, 3) == 0 ? between(0, 800) : 160;
+            choice = between(0, 15);
+            if (choice == 0) /* A large difference, in either direction. */
+                packet.ts += up_to_bits(24);
+            else if (choice == 1)
+                packet.ts -= up_to_bits(24);
+            else if (choice > 3)
+                packet.ts += 160;
+            receive(out, &s, packet);
+        } else {
+            receive_first(out, &s, packet);
+        }
+        if (i == count - 1 || between(0, 7) == 0)
+            report(out, &s);
+        /* Another report, with no packet since the last one. */
+        if (between(0, 63) == 0)
+            report(out, &s);
+    }
+    fprintf(out, "\n");
+}
+
+static void receptions(void)
+{
+    FILE *out = open_fixture("appendix_a/reception.txt", "w");
+    source s;
+    /* Three packets lost of six, the last one late by 80. Then one of three. */
+    receive_first(out, &s, (arrival_t){100, 0, 1000});
+    receive(out, &s, (arrival_t){101, 160, 1160});
+    receive(out, &s, (arrival_t){105, 800, 1880});
+    report(out, &s);
+    receive(out, &s, (arrival_t){106, 960, 2040});
+    receive(out, &s, (arrival_t){108, 1280, 2360});
+    report(out, &s);
+    fprintf(out, "\n");
+    /* A wrap around, with a late packet from before it and a duplicate. */
+    receive_first(out, &s, (arrival_t){65534, 0, 1000});
+    receive(out, &s, (arrival_t){0, 320, 1320});
+    receive(out, &s, (arrival_t){65535, 160, 1400});
+    receive(out, &s, (arrival_t){0, 320, 1400});
+    receive(out, &s, (arrival_t){1, 480, 1480});
+    report(out, &s);
+    report(out, &s);
+    fprintf(out, "\n");
+
+    generator = 2;
+    for (int i = 0; i < 1000; i++)
+        random_reception(out);
+    fclose(out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -405,5 +538,6 @@ int main(int argc, char **argv)
     validity();
     sdes();
     intervals();
+    receptions();
     return 0;
 }
