@@ -51,7 +51,7 @@ fn receiver_report(ssrc: SsrcIdentifier) -> [u8; RTCP_LEN] {
     let mut octets = [0; RTCP_LEN];
     let (report, description) = octets.split_at_mut(8);
     write_receiver_report(report, ssrc);
-    write_cname(description, ssrc);
+    write_description(description, ssrc);
     octets
 }
 
@@ -71,23 +71,25 @@ fn sender_report(ssrc: SsrcIdentifier) -> [u8; RTCP_LEN] {
         extension: &[],
     };
     assert_eq!(packet.encode_into(report), Ok(28));
-    write_cname(description, ssrc);
+    write_description(description, ssrc);
     octets
 }
 
-/// An RTCP packet of a source that leaves: a receiver report without blocks, and a BYE
-/// packet whose reason for leaving fills the length.
+/// An RTCP packet of a source that leaves: a receiver report without blocks, its CNAME, and a
+/// BYE packet with a reason for leaving.
 fn goodbye(ssrc: SsrcIdentifier) -> [u8; RTCP_LEN] {
     let mut octets = [0; RTCP_LEN];
-    let (report, goodbye) = octets.split_at_mut(8);
+    let (report, rest) = octets.split_at_mut(8);
+    let (description, goodbye) = rest.split_at_mut(52);
     write_receiver_report(report, ssrc);
+    write_description(description, ssrc);
     let mut sources = rtcp::ByeSourcesBuf::new();
     sources.push(ssrc).unwrap();
     let packet = rtcp::Goodbye {
         sources: &sources,
-        reason: &[b'r'; 83],
+        reason: &[b'r'; 31],
     };
-    assert_eq!(packet.encode_into(goodbye), Ok(92));
+    assert_eq!(packet.encode_into(goodbye), Ok(40));
     octets
 }
 
@@ -100,17 +102,19 @@ fn write_receiver_report(octets: &mut [u8], ssrc: SsrcIdentifier) {
     assert_eq!(packet.encode_into(octets), Ok(8));
 }
 
-/// Fills `octets` with an SDES packet. The CNAME is `ssrc` in decimal, with zeros before it:
-/// the other fields, END and one null octet take 11 octets.
-fn write_cname(octets: &mut [u8], ssrc: SsrcIdentifier) {
+/// Fills `octets` with an SDES packet: the CNAME of the source, which is `ssrc` in 10 decimal
+/// digits, and a NOTE item for the rest. All but the text of the NOTE item takes 23 octets.
+fn write_description(octets: &mut [u8], ssrc: SsrcIdentifier) {
     let len = octets.len();
-    let cname = format!("{:0width$}", ssrc.get(), width = len.saturating_sub(11));
+    let cname = format!("{:010}", ssrc.get());
+    let note = vec![b'n'; len.checked_sub(23).unwrap()];
     let mut chunks = rtcp::SdesChunksBuf::<RTCP_LEN>::new();
-    let item = rtcp::SdesItem {
-        item_type: rtcp::SdesItemType::CANONICAL_NAME,
-        text: cname.as_bytes(),
-    };
-    chunks.push(ssrc, [item]).unwrap();
+    let items = [
+        (rtcp::SdesItemType::CANONICAL_NAME, cname.as_bytes()),
+        (rtcp::SdesItemType::NOTE, &note),
+    ];
+    let items = items.map(|(item_type, text)| rtcp::SdesItem { item_type, text });
+    chunks.push(ssrc, items).unwrap();
     let packet = rtcp::SourceDescription { chunks: &chunks };
     assert_eq!(packet.encode_into(octets), Ok(len));
 }
