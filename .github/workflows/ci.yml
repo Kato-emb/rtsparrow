@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CARGO_FUZZ_VERSION: 0.13.2
-      RUSTUP_TOOLCHAIN: nightly-2026-10-13
+      RUSTUP_TOOLCHAIN: &nightly nightly-2026-10-13
     steps:
       - uses: *checkout
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
@@ -79,6 +79,22 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
+
+  miri:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: *nightly
+      # Not all the tests: these three repeat, a hundred thousand times or more,
+      # what other tests do a few times, and take longer than all the rest.
+      SKIP: >-
+        --skip a_loss_beyond_31_bits_stays_positive
+        --skip source_description_encodes_up_to_65536_words
+        --skip source_description_to_vec_holds_the_encoding
+    steps:
+      - uses: *checkout
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - run: cargo miri test -- $SKIP
+      - run: cargo miri test --all-features -- $SKIP
 
   msrv:
     runs-on: ubuntu-24.04
@@ -104,7 +120,7 @@ jobs:
   # passed, so without it a failure above would not block the merge.
   ci-success:
     if: always()
-    needs: [fmt, clippy, test, coverage, fuzz, msrv, no_std]
+    needs: [fmt, clippy, test, coverage, fuzz, miri, msrv, no_std]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every job to have succeeded
