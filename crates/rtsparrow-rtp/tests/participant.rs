@@ -79,7 +79,8 @@ mod tests {
         }
     }
 
-    /// Passes a compound packet with only a sender report to the participant.
+    /// Passes a compound packet with a sender report and a CNAME to the participant. The CNAME
+    /// is the IP address of `from`, so that another address is another source.
     fn receive_sender_report(
         participant: &mut Participant<4, 2>,
         arrival_ms: u64,
@@ -98,8 +99,19 @@ mod tests {
             report_blocks: rtcp::ReportBlocks::EMPTY,
             extension: &[],
         };
-        let mut buf = [0; 28];
-        assert_eq!(report.encode_into(&mut buf), Ok(28));
+        let cname = from.ip().to_string();
+        let mut chunks = rtcp::SdesChunksBuf::<16>::new();
+        let item = rtcp::SdesItem {
+            item_type: rtcp::SdesItemType::CANONICAL_NAME,
+            text: cname.as_bytes(),
+        };
+        chunks.push(report.ssrc, [item]).unwrap();
+        let description = rtcp::SourceDescription { chunks: &chunks };
+
+        let mut buf = [0; 48];
+        let (first, second) = buf.split_at_mut(28);
+        assert_eq!(report.encode_into(first), Ok(28));
+        assert_eq!(description.encode_into(second), Ok(20));
         let compound = rtcp::CompoundPacket::from_bytes(&buf).unwrap();
         assert_eq!(
             participant.handle_compound_rtcp_packet(at(arrival_ms), from, compound),
