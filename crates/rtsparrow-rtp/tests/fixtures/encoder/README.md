@@ -19,12 +19,18 @@ as those of the reading. The evidence is the reading: the octets alone would onl
 show that this crate agrees with itself.
 
 `rtpdump` prints the fraction lost divided by 256: 0.25 is 64, and 0.996094 is 255.
-It does not show everything:
 
-- In `sdes-padded`, it reads the padding bit and the length, which includes the
-  padding, but not the count in the last octet of the padding.
-- In `bye-reason-null-padded`, it reads the length, which includes the null octets,
-  but not their values.
+It does not show the octets at the end of three packets. The tests have them written
+out by hand:
+
+- In `sdes-padded` and `sdes-unregistered-item`, the values of the null octets after
+  END.
+- In `sdes-padded`, the padding, with the count in its last octet. The reading has
+  the padding bit, and the length, which includes the padding.
+- In `bye-reason-null-padded`, the values of the null octets after the reason. The
+  reading has the length, which includes them.
+
+Every other bit of the five packets changes the reading if it is flipped.
 
 ## Making them again
 

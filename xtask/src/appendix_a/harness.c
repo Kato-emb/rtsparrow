@@ -295,6 +295,8 @@ static void sdes(void)
     read_sdes("appendix_a/sdes-null-octets", packet, 0);
     /* After the SR packet of 28 octets. */
     read_sdes("bark/sr-sdes", from_fixture("bark/sr-sdes"), 28);
+    /* After the RR packet of 8 octets. */
+    read_sdes("rtpsend/compound", from_fixture("rtpsend/compound"), 8);
     static const char *const names[] = {
         "rtpsend/sdes-items",    "rtpsend/sdes-chunks",   "rtpsend/sdes-no-chunks",
         "rtpsend/sdes-no-items", "rtpsend/sdes-text-255", "encoder/sdes-padded",

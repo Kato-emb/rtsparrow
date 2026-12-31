@@ -616,6 +616,9 @@ mod rtpsend {
     }
 }
 
+/// The encoder of this crate made these packets. `rtpdump` does not show the octets
+/// at the end of three of them, so the tests compare those with octets written out
+/// from the layout in RFC 3550.
 #[cfg(test)]
 mod encoder {
     use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
@@ -680,6 +683,9 @@ mod encoder {
     #[test]
     fn source_description_with_padding() {
         let octets = include_bytes!("fixtures/encoder/sdes-padded.bin");
+        // END and three null octets, then the padding, whose last octet is its
+        // count.
+        assert!(octets.ends_with(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]));
         let packet = only_packet(octets);
         assert_eq!(packet.packet_type, rtcp::PacketType::SOURCE_DESCRIPTION);
         assert_eq!(packet.count, 1);
@@ -694,8 +700,11 @@ mod encoder {
 
     #[test]
     fn source_description_with_unregistered_item_type() {
+        let octets = include_bytes!("fixtures/encoder/sdes-unregistered-item.bin");
+        // The text, then END and three null octets.
+        assert!(octets.ends_with(b"new\0\0\0\0"));
         assert_source_description(
-            include_bytes!("fixtures/encoder/sdes-unregistered-item.bin"),
+            octets,
             1,
             4 * 4,
             &[(
@@ -721,13 +730,9 @@ mod encoder {
 
     #[test]
     fn goodbye_with_null_octets_after_reason() {
-        assert_goodbye(
-            include_bytes!("fixtures/encoder/bye-reason-null-padded.bin"),
-            2,
-            4 * 4,
-            &[SSRC, OTHER_SSRC],
-            b"late",
-        );
+        let octets = include_bytes!("fixtures/encoder/bye-reason-null-padded.bin");
+        assert!(octets.ends_with(b"late\0\0\0"));
+        assert_goodbye(octets, 2, 4 * 4, &[SSRC, OTHER_SSRC], b"late");
     }
 }
 
@@ -857,11 +862,14 @@ mod appendix_a {
         );
     }
 
-    /// Reads the last packet of `octets` in the form of `sdes.txt`.
+    /// Reads the SDES packet of `octets` in the form of `sdes.txt`.
     fn read_source_description(octets: &[u8]) -> Result<String, rtcp::Error> {
-        let packets = rtcp::CompoundPacket::from_bytes(octets)?;
+        let packet = rtcp::CompoundPacket::from_bytes(octets)?
+            .iter()
+            .find(|packet| packet.packet_type == rtcp::PacketType::SOURCE_DESCRIPTION)
+            .unwrap();
         let mut reading = String::new();
-        for chunk in rtcp::SourceDescription::try_from(packets.iter().last().unwrap())?.chunks {
+        for chunk in rtcp::SourceDescription::try_from(packet)?.chunks {
             write!(reading, " {:#x}", chunk.ssrc.get()).unwrap();
             for item in chunk.items {
                 write!(reading, " {}=", item.item_type.get()).unwrap();
@@ -879,12 +887,16 @@ mod appendix_a {
     /// rule for the sender, and does not say what a receiver does if they are not.
     #[test]
     fn source_descriptions_that_a5_reads() {
-        let packets: [(_, &[u8]); 9] = [
+        let packets: [(_, &[u8]); 10] = [
             (
                 "appendix_a/sdes-null-octets",
                 include_bytes!("fixtures/appendix_a/sdes-null-octets.bin"),
             ),
             ("bark/sr-sdes", include_bytes!("fixtures/bark/sr-sdes.bin")),
+            (
+                "rtpsend/compound",
+                include_bytes!("fixtures/rtpsend/compound.bin"),
+            ),
             (
                 "rtpsend/sdes-items",
                 include_bytes!("fixtures/rtpsend/sdes-items.bin"),
@@ -919,6 +931,11 @@ mod appendix_a {
         for (name, octets) in packets {
             let reading = lines.next().unwrap().strip_prefix(name).unwrap();
             let expected = if name == "bark/sr-sdes" {
+                // The CNAME is "good_dog@columbia.edu", and the NAME "nice_dog".
+                assert_eq!(
+                    reading,
+                    " 0x59c72 1=676f6f645f646f6740636f6c756d6269612e656475 2=6e6963655f646f67"
+                );
                 Err(rtcp::Error::NonNullSdesPadding)
             } else {
                 Ok(reading.to_owned())
