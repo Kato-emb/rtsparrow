@@ -1,5 +1,6 @@
 /*
- * Runs the code of RFC 3550, Appendix A, and writes what it reads and writes.
+ * Runs the code of RFC 3550, Appendix A, and writes what it reads, writes and
+ * calculates.
  *
  * The code of the RFC is not in this repository. `cargo xtask appendix-a` takes it
  * out of the text of the RFC, into the files included below.
@@ -7,6 +8,7 @@
  * Usage: harness <fixtures directory>
  */
 #include <arpa/inet.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,6 +309,91 @@ static void sdes(void)
     fclose(sdes_out);
 }
 
+/* The inputs of the calculations. Not the generator of the C library, which could give
+ * others elsewhere: this is SplitMix64. */
+
+static uint64_t generator;
+
+static uint64_t next_random(void)
+{
+    generator += 0x9e3779b97f4a7c15;
+    uint64_t z = generator;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/* From `first` to `last`, both included. */
+static int between(int first, int last)
+{
+    return first + next_random() % (last - first + 1);
+}
+
+/* From 1 to 2^bits - 1, with every number of bits as likely as the others. */
+static int up_to_bits(int bits)
+{
+    int highest = 1 << between(0, bits - 1);
+    return highest + between(0, highest - 1);
+}
+
+/* A.7. In place of a number of the C library, it gets the random number of the input,
+ * a fraction in units of 2^-32. */
+
+static uint32_t random_fraction;
+
+#define drand48() (random_fraction / 4294967296.)
+#include "a7.h"
+#undef drand48
+
+static void print_interval(FILE *out, int members, int senders, int rtcp_bw, int we_sent,
+                           int avg_rtcp_size, int initial, uint32_t random)
+{
+    random_fraction = random;
+    fprintf(out, "%d %d %d %d %d %d %u %.12f\n", members, senders, rtcp_bw, we_sent,
+            avg_rtcp_size, initial, random,
+            rtcp_interval(members, senders, rtcp_bw, we_sent, avg_rtcp_size, initial));
+}
+
+static void intervals(void)
+{
+    FILE *out = open_fixture("appendix_a/interval.txt", "w");
+    /* The share of the senders is just below 1/4 of the members, 1/4, and just above. */
+    for (int senders = 249; senders <= 251; senders++)
+        for (int we_sent = 0; we_sent <= 1; we_sent++)
+            for (int initial = 0; initial <= 1; initial++)
+                print_interval(out, 1000, senders, 4000, we_sent, 100, initial, 1u << 31);
+    /* The minimum, and 33 seconds, with both limits of the random number. */
+    for (int initial = 0; initial <= 1; initial++) {
+        print_interval(out, 1, 0, 4000, 0, 100, initial, 0);
+        print_interval(out, 1, 0, 4000, 0, 100, initial, UINT32_MAX);
+        print_interval(out, 1000, 10, 4000, 0, 100, initial, 0);
+        print_interval(out, 1000, 10, 4000, 0, 100, initial, UINT32_MAX);
+    }
+    generator = 1;
+    for (int i = 0; i < 1000; i++) {
+        int members = up_to_bits(24);
+        int quarter = members / 4;
+        int senders;
+        switch (between(0, 3)) {
+        case 0: /* Next to the share of 1/4, where the calculation changes. */
+            senders = quarter + between(0, 1);
+            break;
+        case 1:
+            senders = between(0, members);
+            break;
+        default:
+            senders = between(0, quarter);
+        }
+        int rtcp_bw = up_to_bits(24);
+        int we_sent = between(0, 1);
+        int avg_rtcp_size = between(28, 1527);
+        int initial = between(0, 1);
+        print_interval(out, members, senders, rtcp_bw, we_sent, avg_rtcp_size, initial,
+                       next_random());
+    }
+    fclose(out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -317,5 +404,6 @@ int main(int argc, char **argv)
     structures();
     validity();
     sdes();
+    intervals();
     return 0;
 }

@@ -216,4 +216,64 @@ mod tests {
             );
         }
     }
+
+    /// Appendix A.7 of RFC 3550 calculated these. The README next to the file
+    /// describes a line.
+    const APPENDIX_A7: &str = include_str!("../../tests/fixtures/appendix_a/interval.txt");
+
+    /// The two results differ for two reasons:
+    ///
+    /// - The constant e-3/2 is 2.71828 - 1.5 in Appendix A.7 and 1.218281828 in
+    ///   this crate, which makes the intervals of this crate shorter by 1.5 parts
+    ///   in 10^6. Both are the "e-3/2=1.21828" of RFC 3550 §6.3.1, with more or
+    ///   fewer digits. The test converts the result of Appendix A.7 to the
+    ///   constant of this crate. A wider tolerance would hide other mistakes.
+    /// - This crate rounds down to a nanosecond three times: Td, its product with
+    ///   the random number, and the quotient. The first two are then divided by
+    ///   e-3/2, and the first is multiplied by up to 1.5, so the result is less by
+    ///   up to 1.23 + 0.82 + 1 = 3.05 nanoseconds. Appendix A.7 calculates in
+    ///   `double`, whose error grows with the interval. The tolerance is
+    ///   4 nanoseconds, or 10^-12 of the interval if that is more.
+    #[test]
+    fn calculated_interval_agrees_with_appendix_a7() {
+        const PICOS_PER_NANO: u128 = 1_000;
+
+        for line in APPENDIX_A7.lines() {
+            let mut fields = line.split(' ');
+            let mut next = || fields.next().unwrap();
+            let members = next().parse().unwrap();
+            let senders = next().parse().unwrap();
+            let rtcp_bw = next().parse().unwrap();
+            let we_sent = next() == "1";
+            let avg_rtcp_size = next().parse().unwrap();
+            let initial = next() == "1";
+            let random = next().parse().unwrap();
+            // Not an `f64`, whose arithmetic a lint denies. The 12 decimals without the
+            // point are picoseconds.
+            let appendix_a7: u128 = next().replace('.', "").parse().unwrap();
+
+            let deterministic = deterministic_calculated_interval(
+                members,
+                senders,
+                rtcp_bw,
+                we_sent,
+                avg_rtcp_size,
+                initial,
+            );
+            let interval = calculated_interval(deterministic, random);
+
+            // Not `COMPENSATION`: a mistake in it would then change both sides.
+            let expected = appendix_a7.saturating_mul(1_218_280_000) / 1_218_281_828;
+            let tolerance = (4 * PICOS_PER_NANO).max(expected / 1_000_000_000_000);
+            let difference = interval
+                .as_nanos()
+                .saturating_mul(PICOS_PER_NANO)
+                .abs_diff(expected);
+            assert!(
+                difference <= tolerance,
+                "{line}: {interval:?} differs by {difference} ps, more than {tolerance} ps"
+            );
+        }
+        assert_eq!(APPENDIX_A7.lines().count(), 1_020);
+    }
 }
