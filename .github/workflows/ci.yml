@@ -46,7 +46,7 @@ jobs:
           key: cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}-ubuntu-24.04
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION"
-      - run: cargo llvm-cov --all-features --no-report
+      - run: cargo llvm-cov --workspace --exclude xtask --all-features --no-report
       - name: Write the coverage report to the job summary
         run: |
           {
@@ -97,8 +97,8 @@ jobs:
     steps:
       - uses: *checkout
       - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
-      - run: cargo check --target thumbv7em-none-eabihf
-      - run: cargo check --target thumbv7em-none-eabihf --features alloc
+      - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf
+      - run: cargo check --workspace --exclude xtask --target thumbv7em-none-eabihf --features alloc
 
   # The one required status check. `always()` because a skipped job counts as
   # passed, so without it a failure above would not block the merge.
