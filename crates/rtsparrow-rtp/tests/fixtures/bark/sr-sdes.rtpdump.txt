@@ -1,0 +1,7 @@
+0.000000 RTCP len=72 from=0.0.0.0:0 
+ (SR ssrc=0x59c72 p=0 count=0 len=6
+  ntp=3167928311.3622222025 ts=3988999508 psent=1 osent=160
+ )
+ (SDES p=0 count=1 len=10
+  (src=0x59c72 CNAME="good_dog@columbia.edu" NAME="nice_dog" )
+ )
