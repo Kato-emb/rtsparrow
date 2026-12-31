@@ -91,6 +91,7 @@ fn is_report(octets: &[u8], ssrc: SsrcIdentifier, goodbye: bool) -> bool {
 ///   them is more than 2.5 seconds for one seed in five. Here there are 2,000.
 /// - It has any x. No interval is longer than 1.5 * 5 / (e - 1.5) = 6.16 seconds, so the
 ///   second range is cut short from x = 5.16 on. Here x is 1.5, 2, 2.5 and so on up to 5.
+///   The test counts the intervals in each half second from 1.5 to 6 seconds.
 #[test]
 fn intervals_of_a_receiver_alone() {
     const COUNT: u32 = 2_000;
@@ -108,7 +109,6 @@ fn intervals_of_a_receiver_alone() {
         assert_within(seed, longest, millis(5_500), millis(7_000));
         assert_within(seed, average.unwrap(), millis(4_500), millis(5_500));
 
-        // The numbers of intervals from 1.5 to 2 seconds, from 2 to 2.5, and so on up to 6.
         let counts: Vec<_> = (3..12)
             .map(|half_seconds| {
                 let within = |interval: &&Duration| interval.as_millis() / 500 == half_seconds;
