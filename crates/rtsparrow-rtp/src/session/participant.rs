@@ -2831,6 +2831,23 @@ mod tests {
     }
 
     #[test]
+    fn an_expiration_updates_pmembers_whether_or_not_it_transmits() {
+        // T for `u32::MAX` is longer than `FIRST_INTERVAL`.
+        for (random, transmits) in [(FACTOR_ONE, true), (u32::MAX, false)] {
+            let mut participant = participant::<4>();
+            schedule_first(&mut participant, random);
+            participant.handle_random(FACTOR_ONE);
+            let compound = report_with_cnames([1, 2, 3, 4]);
+            receive_rtcp(&mut participant, 1_000, RTCP_ADDRESS_A, &compound);
+            assert_eq!(joined(&participant).pmembers, 1);
+
+            participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+            assert_eq!(joined(&participant).pmembers, 5);
+            assert_eq!(joined(&participant).transmit_pending, transmits);
+        }
+    }
+
+    #[test]
     fn a_member_times_out_after_five_intervals() {
         let mut participant = participant::<4>();
         receive_rtcp(
@@ -3785,6 +3802,44 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_from_before_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
+        let mut participant = reporting(51);
+        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        receive_all(&mut participant, 3_000, 60, [10, 11]);
+        assert_eq!(participant.context.sender_count(), 1);
+        participant.leave(LEAVE);
+        assert_eq!(leaving(&participant).avg_rtcp_size, 84 * 16);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(LEAVE);
+        assert_eq!(participant.context.sender_count(), 1);
+        // Td is 84 / (10 * 3 / 4) = 11.2 seconds. With a sender, it would be 84 / 10 = 8.4
+        // seconds.
+        assert_eq!(
+            participant.poll_timeout(),
+            Some(after_leave(Duration::from_nanos(9_193_275_104)))
+        );
+    }
+
+    #[test]
+    fn a_sender_from_after_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
+        let mut participant = backing_off();
+        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        assert_eq!(participant.context.sender_count(), 0);
+        receive_all(&mut participant, 4_000, 60, [10, 11]);
+        assert_eq!(participant.context.sender_count(), 1);
+        assert_eq!(leaving(&participant).avg_rtcp_size, 60 * 16);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(LEAVE);
+        assert_eq!(participant.context.sender_count(), 1);
+        // Td is 60 / (10 * 3 / 4) = 8 seconds. With a sender, it would be 60 / 10 = 6
+        // seconds.
+        assert_eq!(
+            participant.poll_timeout(),
+            Some(after_leave(Duration::from_nanos(6_566_625_074)))
+        );
+    }
+
+    #[test]
     fn a_participant_that_is_leaving_keeps_track_of_the_members() {
         let mut participant = backing_off();
         receive_all(&mut participant, 4_100, 60, [10, 11]);
@@ -4420,6 +4475,28 @@ mod tests {
     }
 
     #[test]
+    fn a_participant_that_keeps_sending_stays_a_sender() {
+        /// Whether the participant is a sender after the timer expires at `nanos`.
+        fn is_sender_at(participant: &mut Participant<4, 1>, nanos: u64) -> bool {
+            participant.handle_random(FACTOR_ONE);
+            participant.handle_random(FACTOR_ONE);
+            participant.handle_timeout(at_nanos(nanos));
+            joined(participant).we_sent
+        }
+
+        let mut participant = participant::<4>();
+        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        assert!(send(&mut participant, 0, 1000).is_some());
+        assert!(is_sender_at(&mut participant, 0));
+        assert!(is_sender_at(&mut participant, 4_268_306_298));
+        assert!(send(&mut participant, 8_000, 1000).is_some());
+        assert!(is_sender_at(&mut participant, 8_536_612_596));
+        // More than two intervals after the first packet, but not after the second.
+        assert!(is_sender_at(&mut participant, 12_804_918_894));
+        assert!(!is_sender_at(&mut participant, 17_073_225_192));
+    }
+
+    #[test]
     fn no_rtp_packet_is_sent_without_an_identifier_or_after_leaving() {
         let mut left = participant();
         left.leave(LEAVE);
@@ -4676,6 +4753,23 @@ mod tests {
             participant.handle_timeout(at(timeout_ms.saturating_add(1)));
             assert_eq!(participant.context.member_count(), 1);
         }
+    }
+
+    #[test]
+    fn a_sender_among_many_receivers_times_out_members_after_five_intervals_of_a_receiver() {
+        let mut participant = participant::<4>();
+        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        assert!(send(&mut participant, 0, 1000).is_some());
+        let compound = report_with_cnames([1, 2, 3, 4]);
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+        assert_eq!(joined(&participant).avg_rtcp_size, 852);
+
+        // Td is 53 * 4 / (10 * 3 / 4) = 28.27 seconds for a receiver. For a sender, it is
+        // 53 / (10 / 4) = 21.2 seconds.
+        participant.handle_timeout(at(141_333));
+        assert_eq!(participant.context.member_count(), 5);
+        participant.handle_timeout(at(141_334));
+        assert_eq!(participant.context.member_count(), 1);
     }
 
     #[cfg(target_pointer_width = "64")]
