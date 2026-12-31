@@ -1,5 +1,5 @@
 //! What the examples share: their arguments, and a `Participant` on two UDP sockets, one for RTP
-//! and one for RTCP, with the clock and the random numbers of the standard library.
+//! and one for RTCP, with the clocks and the random numbers of the standard library.
 
 use std::error::Error;
 use std::fmt;
@@ -8,14 +8,14 @@ use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rtsparrow_rtp::rtp::{self, ClockRate, PayloadType};
 use rtsparrow_rtp::session::{Instant, Participant};
-use rtsparrow_rtp::{SsrcIdentifier, rtcp};
+use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp};
 
-const PCMU: PayloadType = PayloadType::new(0).unwrap();
-const CLOCK_RATE: ClockRate = ClockRate::new(8_000);
+pub(crate) const PCMU: PayloadType = PayloadType::new(0).unwrap();
+pub(crate) const CLOCK_RATE: ClockRate = ClockRate::new(8_000);
 
 /// 5% of a session bandwidth of 80 kbit/s, which is one PCMU stream in packets of 20 ms with
 /// the headers of RTP, UDP and IPv4, in octets per second.
@@ -25,14 +25,17 @@ const RTCP_BANDWIDTH: NonZeroU32 = NonZeroU32::new(500).unwrap();
 const LOWER_LAYER_HEADERS: u16 = 28;
 
 /// The largest packet that Ethernet takes, without the headers of UDP and IPv4.
-const MAX_PACKET_LEN: usize = 1_472;
+pub(crate) const MAX_PACKET_LEN: usize = 1_472;
+
+/// The NTP timestamp of the UNIX epoch.
+const UNIX_EPOCH_IN_NTP: ntp::Timestamp = ntp::Timestamp::new(2_208_988_800, 0);
 
 /// What the arguments of the program say.
 pub(crate) struct Arguments {
     /// The local address for RTP. RTCP uses the next higher port.
     local: SocketAddr,
     /// The address for RTP of the other side. RTCP uses the next higher port.
-    remote: SocketAddr,
+    pub(crate) remote: SocketAddr,
     /// When to leave.
     pub(crate) end: Instant,
 }
@@ -58,8 +61,8 @@ enum Protocol {
 }
 
 pub(crate) struct Endpoint {
-    participant: Participant<64, 1>,
-    rtp: UdpSocket,
+    pub(crate) participant: Participant<64, 1>,
+    pub(crate) rtp: UdpSocket,
     rtcp: UdpSocket,
     remote_rtcp: SocketAddr,
     /// What the times of the participant count from.
@@ -186,6 +189,9 @@ impl Endpoint {
     }
 
     fn transmit_rtcp(&mut self) -> Result<(), Box<dyn Error>> {
+        let wallclock = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        self.participant
+            .handle_wallclock(self.now(), UNIX_EPOCH_IN_NTP.wrapping_add(wallclock));
         let mut buf = [0; MAX_PACKET_LEN];
         loop {
             self.supply();
@@ -223,7 +229,7 @@ impl Endpoint {
         self.print(format_args!("in {protocol} rejected: {error}"))
     }
 
-    fn print_rtp(&self, direction: &str, packet: &rtp::Packet<'_>) -> io::Result<()> {
+    pub(crate) fn print_rtp(&self, direction: &str, packet: &rtp::Packet<'_>) -> io::Result<()> {
         self.print(format_args!(
             "{direction} RTP m={} pt={} seq={} ts={} ssrc={:#x} payload={}",
             u8::from(packet.marker),
@@ -249,7 +255,7 @@ impl Endpoint {
 
 /// A random number, from the keys that the standard library gives to each hash map. Not for
 /// cryptography.
-fn random() -> u32 {
+pub(crate) fn random() -> u32 {
     u32::try_from(RandomState::new().hash_one(()) >> 32).unwrap_or_default()
 }
 
