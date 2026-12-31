@@ -60,7 +60,8 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// A participant in one RTP session (RFC 3550 §6.3).
 ///
 /// `N` is the capacity of the member table: how many SSRC and CSRC identifiers
-/// other than its own the participant keeps track of. `P` is the number of
+/// other than its own the participant keeps track of. If it was ever too small, the BYE
+/// packet waits when the participant [leaves](Self::leave). `P` is the number of
 /// payload types it understands.
 #[derive(Debug)]
 pub struct Participant<const N: usize, const P: usize> {
@@ -74,6 +75,10 @@ struct Context<const N: usize, const P: usize> {
     /// The payload types the participant understands, with their clock rates.
     payload_types: [(PayloadType, ClockRate); P],
     members: MemberTable<N>,
+    /// Whether a source was ever left out of the member table because it was full. The
+    /// session may then have more members than [`member_count`](Self::member_count) says,
+    /// also once the table has room again.
+    source_left_out: bool,
     /// The target RTCP bandwidth, in octets per second.
     rtcp_bw: NonZeroU32,
     /// The octets of the lower-layer headers of a packet.
@@ -273,6 +278,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
             context: Context {
                 payload_types,
                 members: MemberTable::new(),
+                source_left_out: false,
                 rtcp_bw,
                 lower_layer_header_size,
                 random: [None; 2],
@@ -609,17 +615,25 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// [`poll_transmit`](Self::poll_transmit) writes the BYE packet:
     ///
     /// - Right after this call, if the session has at most 50 members, including the
-    ///   participant.
+    ///   participant, and the member table has had room for every source so far.
     /// - After an interval, if it has more, "to avoid a flood of BYE packets when many
-    ///   participants leave the system" (RFC 3550 §6.3.7). The BYE packets that arrive
-    ///   from other participants make the interval longer. Until then, keep passing the
-    ///   inputs as before.
+    ///   participants leave the system" (RFC 3550 §6.3.7), or if the member table was once
+    ///   too small for a source: the participant does not know then how many members there
+    ///   are, even if that source is long gone. Until then, keep passing the inputs as
+    ///   before.
     /// - Never, if the participant has sent neither an RTP data packet nor an RTCP packet
     ///   yet, or if it waits for a new SSRC identifier and has sent the BYE packet for the
     ///   old one. It has then left right after this call.
     ///
     /// The participant has left once [`poll_transmit`](Self::poll_transmit) returns
     /// `Ok(None)` and [`poll_timeout`](Self::poll_timeout) returns `None`.
+    ///
+    /// The interval is about 1 to 3 seconds. Many BYE packets from other participants make it
+    /// longer, and so does a very low RTCP bandwidth.
+    ///
+    /// An application that does not want to wait can drop the participant instead: it "MAY
+    /// leave the group without sending a BYE at all" (RFC 3550 §6.3.7). It stays a member for
+    /// the others until it times out there.
     ///
     /// Does nothing if the participant is already leaving or has left.
     pub fn leave(&mut self, now: Instant) {
@@ -952,9 +966,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
             rtcp_address: Some(from),
             member,
         };
-        // Not an error when the table is full: the compound packet is still good, only
-        // this source is not kept track of.
-        let _ = self.members.insert(identifier, entry);
+        self.insert(identifier, entry);
     }
 
     /// Removes the members that have timed out at `now` (RFC 3550 §6.3.5).
@@ -1019,9 +1031,16 @@ impl<const N: usize, const P: usize> Context<N, P> {
             rtcp_address,
             member,
         };
-        // Not an error when the table is full: the packet is still good, only its
-        // source is not kept track of.
-        let _ = self.members.insert(identifier, entry);
+        self.insert(identifier, entry);
+    }
+
+    /// Inserts `entry` into the member table, if it has room.
+    fn insert(&mut self, identifier: SsrcIdentifier, entry: Entry) {
+        // Not an error when the table is full: the packet is still good, only this source
+        // is not kept track of.
+        if self.members.insert(identifier, entry).is_err() {
+            self.source_left_out = true;
+        }
     }
 
     /// The number of members, including this participant.
@@ -1473,7 +1492,12 @@ impl Joined {
             pmembers: 1,
             members: 1,
             avg_rtcp_size,
-            transmit_pending: context.member_count() <= MAX_MEMBERS_WITHOUT_BYE_BACKOFF,
+            // Not from the count alone: without the sources left out of the member table, it
+            // can be 50 or less in a larger session. The backoff is allowed in a smaller one
+            // too: "the participant MAY choose to execute the above BYE backoff algorithm"
+            // (RFC 3550 §6.3.7).
+            transmit_pending: !context.source_left_out
+                && context.member_count() <= MAX_MEMBERS_WITHOUT_BYE_BACKOFF,
             collided: false,
             last_data: self.last_data,
             packet_count: self.packet_count,
@@ -3638,11 +3662,68 @@ mod tests {
     }
 
     #[test]
-    fn only_more_than_50_members_delay_the_bye_packet() {
+    fn when_all_members_fit_only_more_than_50_delay_the_bye_packet() {
         for (members, immediate) in [(50, true), (51, false)] {
             let mut participant = reporting(members);
             participant.leave(LEAVE);
             assert_eq!(leaving(&participant).transmit_pending, immediate);
+        }
+    }
+
+    /// Whether the BYE packet waits, after `input` in a session with the source 1, for which
+    /// alone the member table has room.
+    fn delays_the_bye_packet(input: impl FnOnce(&mut Participant<1, 1>)) -> bool {
+        let mut participant = participant::<1>();
+        let clock_rate = ClockRate::new(90_000);
+        participant.send_rtp_packet(at(0), Timestamp::new(0), at(0), clock_rate, 2);
+        assert!(receive(&mut participant, 0, ADDRESS_A, &packet(1, 10)));
+        input(&mut participant);
+        participant.leave(at(100));
+        !leaving(&participant).transmit_pending
+    }
+
+    #[test]
+    fn an_rtp_packet_of_a_source_without_a_place_delays_the_bye_packet() {
+        for (packet, delayed) in [
+            (packet(1, 11), false),
+            (with_csrc(packet(1, 11), &[0, 0, 0, 2]), true),
+            (packet(2, 10), true),
+        ] {
+            assert_eq!(
+                delays_the_bye_packet(|participant| {
+                    assert!(receive(participant, 20, ADDRESS_A, &packet));
+                }),
+                delayed,
+                "{packet:?}"
+            );
+        }
+    }
+
+    /// Each compound packet has the identifier of the source without a place in one packet
+    /// only. A BYE packet of an unknown source makes no member, so it needs no place.
+    #[test]
+    fn an_rtcp_packet_of_a_source_without_a_place_delays_the_bye_packet() {
+        let known = || CompoundBuf::new().with(&receiver_report(1));
+        let app = ApplicationDefined {
+            subtype: 0,
+            ssrc: SsrcIdentifier::new(2),
+            name: *b"test",
+            data: &[],
+        };
+        for (name, compound, delayed) in [
+            ("SR", sender_report(2), true),
+            ("RR", CompoundBuf::new().with(&receiver_report(2)), true),
+            ("SDES", report_with_cnames([2]), true),
+            ("APP", known().with(&app), true),
+            ("BYE", known().with(&goodbye(&[0, 0, 0, 2])), false),
+        ] {
+            assert_eq!(
+                delays_the_bye_packet(|participant| {
+                    receive_rtcp(participant, 20, RTCP_ADDRESS_A, &compound);
+                }),
+                delayed,
+                "{name}"
+            );
         }
     }
 

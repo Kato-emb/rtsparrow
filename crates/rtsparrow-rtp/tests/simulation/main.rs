@@ -1,15 +1,17 @@
 //! `Participant` over minutes and hours of virtual time, through the public interface only.
 //!
-//! The random numbers come from fixed seeds, so every run gives the same result. A test
-//! runs with several seeds, and all of them must pass.
+//! The random numbers come from fixed seeds, so every run gives the same result. A test whose
+//! result depends on them runs with several seeds, and all of them must pass.
 
 #![cfg(test)]
 
+mod leaving;
 mod rfc3158;
 mod scenarios;
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroU32;
+use core::ops::RangeInclusive;
 use core::time::Duration;
 
 use rtsparrow_rtp::rtp::{ClockRate, CsrcList, PayloadType, SequenceNumber, Timestamp};
@@ -136,8 +138,8 @@ fn rtp_packet(ssrc: SsrcIdentifier, sequence_number: u16) -> rtp::Packet<'static
 }
 
 /// The test instrument of RFC 3158 §2.4, and the participant that it drives.
-struct Instrument {
-    participant: Participant<128, 1>,
+struct Instrument<const N: usize = 128> {
+    participant: Participant<N, 1>,
     random: Random,
     now: Instant,
     /// When the participant sends its next RTP packet, if it sends any.
@@ -145,8 +147,24 @@ struct Instrument {
 }
 
 impl Instrument {
-    /// The participant joins at 0. `rtcp_bw` is in octets per second.
     fn new(seed: u64, rtcp_bw: u32) -> Self {
+        Self::with_capacity(seed, rtcp_bw)
+    }
+
+    /// The same, with a participant that sends an RTP packet every second.
+    fn with_sender(seed: u64, rtcp_bw: u32) -> Self {
+        let instrument = Self::new(seed, rtcp_bw);
+        Self {
+            next_rtp: Some(instrument.now),
+            ..instrument
+        }
+    }
+}
+
+impl<const N: usize> Instrument<N> {
+    /// The participant joins at 0. `rtcp_bw` is in octets per second. `N` is the capacity of
+    /// its member table.
+    fn with_capacity(seed: u64, rtcp_bw: u32) -> Self {
         let now = Instant::new(Duration::ZERO);
         let participant = Participant::new(
             now,
@@ -161,15 +179,6 @@ impl Instrument {
             random: Random(seed),
             now,
             next_rtp: None,
-        }
-    }
-
-    /// The same, with a participant that sends an RTP packet every second.
-    fn with_sender(seed: u64, rtcp_bw: u32) -> Self {
-        let instrument = Self::new(seed, rtcp_bw);
-        Self {
-            next_rtp: Some(instrument.now),
-            ..instrument
         }
     }
 
@@ -217,7 +226,16 @@ impl Instrument {
 
     /// Sends the RTCP packet that `packet` makes for each of the 100 sources.
     fn send_rtcp(&mut self, packet: impl Fn(SsrcIdentifier) -> [u8; RTCP_LEN]) {
-        for ssrc in 1..=100 {
+        self.send_rtcp_of(1..=100, packet);
+    }
+
+    /// Sends the RTCP packet that `packet` makes for each of the sources `ssrcs`.
+    fn send_rtcp_of(
+        &mut self,
+        ssrcs: RangeInclusive<u8>,
+        packet: impl Fn(SsrcIdentifier) -> [u8; RTCP_LEN],
+    ) {
+        for ssrc in ssrcs {
             self.send_rtcp_from(address(ssrc), &packet(SsrcIdentifier::new(ssrc.into())));
         }
     }
