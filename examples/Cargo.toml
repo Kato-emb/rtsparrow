@@ -18,3 +18,7 @@ rtsparrow-rtp = { path = "../crates/rtsparrow-rtp" }
 [[example]]
 name = "rtp_receiver"
 path = "rtp_receiver.rs"
+
+[[example]]
+name = "rtp_sender"
+path = "rtp_sender.rs"
