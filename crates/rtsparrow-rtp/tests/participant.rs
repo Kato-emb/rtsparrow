@@ -62,6 +62,23 @@ mod tests {
         participant.handle_rtp_packet(at(arrival_ms), from, &packet)
     }
 
+    /// Passes PCMU packets of the source `ssrc` from `ADDRESS_A` to the participant, which
+    /// accepts them. Each packet is its arrival time in milliseconds, sequence number and
+    /// RTP timestamp.
+    fn receive_all<const N: usize>(
+        participant: &mut Participant<4, 2>,
+        ssrc: u32,
+        packets: [(u64, u16, u32); N],
+    ) {
+        for (arrival_ms, sequence_number, timestamp) in packets {
+            let packet = (ssrc, PCMU, sequence_number, timestamp);
+            assert_eq!(
+                receive_rtp(participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+    }
+
     /// Passes a compound packet with only a sender report to the participant.
     fn receive_sender_report(
         participant: &mut Participant<4, 2>,
@@ -149,6 +166,8 @@ mod tests {
         assert_eq!(only_report_block(&report), block_without_loss(1, 14));
     }
 
+    /// The report is at 2,052.07 milliseconds, so its RTP timestamp is
+    /// 640 + (2,052.07 - 80) * 8 = 16,416.
     #[test]
     fn the_timestamp_of_a_packet_that_is_sent_can_go_back() {
         let mut participant = participant();
@@ -165,69 +184,56 @@ mod tests {
         let octets = next_report(&mut participant, 120);
         let compound = rtcp::CompoundPacket::from_bytes(&octets).unwrap();
         let report = rtcp::SenderReport::try_from(compound.iter().next().unwrap()).unwrap();
-        // The report is at 2,052.07 milliseconds: 640 + (2,052.07 - 80) * 8 = 16,416.
         assert_eq!(report.sender_info.rtp_timestamp, Timestamp::new(16_416));
         assert_eq!(report.sender_info.packet_count, 2);
     }
 
+    /// The third packet of the first identifier is 30 milliseconds late, which is 240
+    /// timestamp units: the jitter is 240 / 16 = 15. Three packets before it are lost.
     #[test]
     fn a_source_with_a_new_identifier_starts_with_new_statistics() {
         let mut participant = participant();
-        for (arrival_ms, sequence_number, timestamp) in [(0, 10, 0), (20, 11, 160), (130, 15, 800)]
-        {
-            let packet = (1, PCMU, sequence_number, timestamp);
-            assert_eq!(
-                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
-                Ok(())
-            );
-        }
+        receive_all(
+            &mut participant,
+            1,
+            [(0, 10, 0), (20, 11, 160), (130, 15, 800)],
+        );
         let ntp_timestamp = ntp::Timestamp::new(1, 0);
         receive_sender_report(&mut participant, 130, ADDRESS_A, 1, ntp_timestamp);
-        // The third packet is 30 milliseconds late, which is 240 units: 240 / 16 = 15.
         let before = only_report_block(&next_report(&mut participant, 130));
         assert_eq!(before.cumulative_lost, rtcp::CumulativeLost::saturating(3));
         assert_eq!(before.interarrival_jitter, 15);
         assert_eq!(before.last_sr, ntp_timestamp.compact());
 
-        for (arrival_ms, sequence_number, timestamp) in [(3_020, 16, 960), (3_040, 17, 1_120)] {
-            let packet = (2, PCMU, sequence_number, timestamp);
-            assert_eq!(
-                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
-                Ok(())
-            );
-        }
+        receive_all(&mut participant, 2, [(3_020, 16, 960), (3_040, 17, 1_120)]);
         let after = only_report_block(&next_report(&mut participant, 3_040));
         assert_eq!(after, block_without_loss(2, 17));
     }
 
+    /// The third packet is 10 milliseconds late, which is 80 timestamp units: J is
+    /// 80 / 16 = 5. The fourth packet is as late as the third, so D is 0: J is
+    /// 5 - 5 / 16 = 4.69.
     #[test]
     fn each_report_has_the_jitter_at_its_time() {
         let mut participant = participant();
-        // The third packet is 10 milliseconds late, which is 80 units: J is 80 / 16 = 5.
-        for (arrival_ms, sequence_number, timestamp) in [(0, 10, 0), (20, 11, 160), (50, 12, 320)] {
-            let packet = (1, PCMU, sequence_number, timestamp);
-            assert_eq!(
-                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
-                Ok(())
-            );
-        }
+        receive_all(
+            &mut participant,
+            1,
+            [(0, 10, 0), (20, 11, 160), (50, 12, 320)],
+        );
         let first = only_report_block(&next_report(&mut participant, 50));
         assert_eq!(first.interarrival_jitter, 5);
 
-        // As late as the one before, so D is 0: J is 5 - 5 / 16 = 4.69.
-        let packet = (1, PCMU, 13, 23_920);
-        assert_eq!(
-            receive_rtp(&mut participant, 3_000, ADDRESS_A, packet),
-            Ok(())
-        );
+        receive_all(&mut participant, 1, [(3_000, 13, 23_920)]);
         let second = only_report_block(&next_report(&mut participant, 3_000));
         assert_eq!(second.interarrival_jitter, 4);
     }
 
+    /// The timeout is five times Td, which is 5 seconds. The last packet of the first source
+    /// is at 20 milliseconds, so the source times out after 25,020 milliseconds.
     #[test]
     fn another_source_takes_over_an_identifier_that_has_timed_out() {
         let mut participant = participant();
-        // The timeout is five times Td, which is 5 seconds, after the packet at 20.
         receive_sender_report(&mut participant, 0, ADDRESS_A, 1, ntp::Timestamp::new(1, 0));
         for (arrival_ms, from, sequence_number, received) in [
             (0, ADDRESS_A, 10, Ok(())),
