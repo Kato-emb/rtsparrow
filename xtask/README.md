@@ -54,3 +54,16 @@ That the two agree is not enough. The values that this crate decodes must agree
 too, because on a little-endian host both programs have the same error in two
 fields: the CSRC identifiers, which are in host byte order, and the first octet of
 the cumulative number of packets lost.
+
+## The encoder of `rtsparrow-rtp`
+
+For what `rtpsend` cannot make, the encoder of this repository makes the packet:
+
+```sh
+# Write the packets of tests/fixtures/encoder to <output directory>/<fixture>.bin.
+cargo xtask encode <output directory>
+```
+
+The values are in `xtask/src/encoder.rs`. Such a packet is evidence only together
+with what `rtpdump` reads in it. If the reading is not the values, do not commit the
+packet.

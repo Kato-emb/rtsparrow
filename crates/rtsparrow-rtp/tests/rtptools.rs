@@ -33,6 +33,132 @@ fn assert_rtp_packet<const N: usize>(octets: &[u8; N], reading: &str, expected: 
 }
 
 #[cfg(test)]
+mod rtcp_helpers {
+    use rtsparrow_rtp::{SsrcIdentifier, rtcp};
+
+    /// The packet that `octets` are, with nothing after it.
+    #[track_caller]
+    pub(super) fn only_packet(octets: &[u8]) -> rtcp::Packet<'_> {
+        let mut packets = rtcp::CompoundPacket::from_bytes(octets).unwrap().iter();
+        let packet = packets.next().unwrap();
+        assert_eq!(packets.next(), None);
+        packet
+    }
+
+    /// Decodes `octets`, which are one packet with the `count` and the `len` of
+    /// the reading, and without padding.
+    #[track_caller]
+    pub(super) fn single_packet(
+        octets: &[u8],
+        packet_type: rtcp::PacketType,
+        count: u8,
+        body_len: usize,
+    ) -> rtcp::Packet<'_> {
+        let packet = only_packet(octets);
+        assert_header(packet, packet_type, count, body_len);
+        packet
+    }
+
+    #[track_caller]
+    pub(super) fn assert_header(
+        packet: rtcp::Packet<'_>,
+        packet_type: rtcp::PacketType,
+        count: u8,
+        body_len: usize,
+    ) {
+        assert_eq!(packet.packet_type, packet_type);
+        assert_eq!(packet.count, count);
+        assert_eq!(packet.body.len(), body_len);
+        assert_eq!(packet.padding, 0);
+    }
+
+    #[track_caller]
+    pub(super) fn assert_encodes_to<const N: usize>(
+        octets: &[u8; N],
+        encode_into: impl FnOnce(&mut [u8]) -> Result<usize, rtcp::Error>,
+    ) {
+        let mut buf = [0xff; N];
+        assert_eq!(encode_into(&mut buf), Ok(N));
+        assert_eq!(&buf, octets);
+    }
+
+    /// The SSRC of a chunk, and the type and the text of its items.
+    pub(super) type Chunk<'a> = (SsrcIdentifier, &'a [(rtcp::SdesItemType, &'a [u8])]);
+
+    #[track_caller]
+    pub(super) fn assert_chunks(decoded: rtcp::SourceDescription<'_>, chunks: &[Chunk<'_>]) {
+        let decoded: Vec<(_, Vec<_>)> = decoded
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let items = chunk.items.iter().map(|item| (item.item_type, item.text));
+                (chunk.ssrc, items.collect())
+            })
+            .collect();
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|(ssrc, items)| (*ssrc, items.to_vec()))
+            .collect();
+        assert_eq!(decoded, chunks);
+    }
+
+    /// Checks that `octets` are an SDES packet of `chunks`, and that these encode
+    /// to `octets`.
+    #[track_caller]
+    pub(super) fn assert_source_description<const N: usize>(
+        octets: &[u8; N],
+        count: u8,
+        body_len: usize,
+        chunks: &[Chunk<'_>],
+    ) {
+        let mut expected = rtcp::SdesChunksBuf::<N>::new();
+        for (ssrc, items) in chunks {
+            let items = items
+                .iter()
+                .map(|&(item_type, text)| rtcp::SdesItem { item_type, text });
+            expected.push(*ssrc, items).unwrap();
+        }
+
+        let packet = single_packet(
+            octets,
+            rtcp::PacketType::SOURCE_DESCRIPTION,
+            count,
+            body_len,
+        );
+        assert_chunks(rtcp::SourceDescription::try_from(packet).unwrap(), chunks);
+
+        let expected = rtcp::SourceDescription { chunks: &expected };
+        assert_encodes_to(octets, |buf| expected.encode_into(buf));
+    }
+
+    /// Checks that `octets` are a BYE packet of `ssrcs` with `reason`, and that
+    /// these encode to `octets`.
+    #[track_caller]
+    pub(super) fn assert_goodbye<const N: usize>(
+        octets: &[u8; N],
+        count: u8,
+        body_len: usize,
+        ssrcs: &[SsrcIdentifier],
+        reason: &[u8],
+    ) {
+        let mut sources = rtcp::ByeSourcesBuf::new();
+        for &ssrc in ssrcs {
+            sources.push(ssrc).unwrap();
+        }
+        let expected = rtcp::Goodbye {
+            sources: &sources,
+            reason,
+        };
+
+        let packet = single_packet(octets, rtcp::PacketType::GOODBYE, count, body_len);
+        let decoded = rtcp::Goodbye::try_from(packet).unwrap();
+        assert_eq!(decoded.sources.iter().collect::<Vec<_>>(), ssrcs);
+        assert_eq!(decoded, expected);
+        assert_encodes_to(octets, |buf| expected.encode_into(buf));
+    }
+}
+
+#[cfg(test)]
 mod bark {
     use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
 
@@ -132,7 +258,13 @@ mod bark {
 mod rtpsend {
     use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
 
-    use super::assert_rtp_packet;
+    use super::{
+        assert_rtp_packet,
+        rtcp_helpers::{
+            assert_chunks, assert_encodes_to, assert_goodbye, assert_header,
+            assert_source_description, single_packet,
+        },
+    };
 
     /// What the readings of the RTP data packets have in common.
     fn rtp_packet(payload: &[u8]) -> rtp::Packet<'_> {
@@ -259,45 +391,6 @@ mod rtpsend {
     /// The SSRC of the second one.
     const OTHER_SSRC: SsrcIdentifier = SsrcIdentifier::new(0x0506_0708);
 
-    /// Decodes `octets`, which are one packet with the `count` and the `len` of
-    /// the reading, and without padding.
-    #[track_caller]
-    fn single_packet(
-        octets: &[u8],
-        packet_type: rtcp::PacketType,
-        count: u8,
-        body_len: usize,
-    ) -> rtcp::Packet<'_> {
-        let mut packets = rtcp::CompoundPacket::from_bytes(octets).unwrap().iter();
-        let packet = packets.next().unwrap();
-        assert_eq!(packets.next(), None);
-        assert_header(packet, packet_type, count, body_len);
-        packet
-    }
-
-    #[track_caller]
-    fn assert_header(
-        packet: rtcp::Packet<'_>,
-        packet_type: rtcp::PacketType,
-        count: u8,
-        body_len: usize,
-    ) {
-        assert_eq!(packet.packet_type, packet_type);
-        assert_eq!(packet.count, count);
-        assert_eq!(packet.body.len(), body_len);
-        assert_eq!(packet.padding, 0);
-    }
-
-    #[track_caller]
-    fn assert_encodes_to<const N: usize>(
-        octets: &[u8; N],
-        encode_into: impl FnOnce(&mut [u8]) -> Result<usize, rtcp::Error>,
-    ) {
-        let mut buf = [0xff; N];
-        assert_eq!(encode_into(&mut buf), Ok(N));
-        assert_eq!(&buf, octets);
-    }
-
     #[test]
     fn receiver_report() {
         let blocks = [
@@ -366,55 +459,6 @@ mod rtpsend {
         let decoded = rtcp::ReceiverReport::try_from(packet).unwrap();
         assert_eq!(decoded.report_blocks.iter().collect::<Vec<_>>(), blocks);
         assert_eq!(decoded, expected);
-        assert_encodes_to(octets, |buf| expected.encode_into(buf));
-    }
-
-    /// The SSRC of a chunk, and the type and the text of its items.
-    type Chunk<'a> = (SsrcIdentifier, &'a [(rtcp::SdesItemType, &'a [u8])]);
-
-    #[track_caller]
-    fn assert_chunks(decoded: rtcp::SourceDescription<'_>, chunks: &[Chunk<'_>]) {
-        let decoded: Vec<(_, Vec<_>)> = decoded
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let items = chunk.items.iter().map(|item| (item.item_type, item.text));
-                (chunk.ssrc, items.collect())
-            })
-            .collect();
-        let chunks: Vec<_> = chunks
-            .iter()
-            .map(|(ssrc, items)| (*ssrc, items.to_vec()))
-            .collect();
-        assert_eq!(decoded, chunks);
-    }
-
-    /// Checks that `octets` are an SDES packet of `chunks`, and that these encode
-    /// to `octets`.
-    #[track_caller]
-    fn assert_source_description<const N: usize>(
-        octets: &[u8; N],
-        count: u8,
-        body_len: usize,
-        chunks: &[Chunk<'_>],
-    ) {
-        let mut expected = rtcp::SdesChunksBuf::<N>::new();
-        for (ssrc, items) in chunks {
-            let items = items
-                .iter()
-                .map(|&(item_type, text)| rtcp::SdesItem { item_type, text });
-            expected.push(*ssrc, items).unwrap();
-        }
-
-        let packet = single_packet(
-            octets,
-            rtcp::PacketType::SOURCE_DESCRIPTION,
-            count,
-            body_len,
-        );
-        assert_chunks(rtcp::SourceDescription::try_from(packet).unwrap(), chunks);
-
-        let expected = rtcp::SourceDescription { chunks: &expected };
         assert_encodes_to(octets, |buf| expected.encode_into(buf));
     }
 
@@ -496,36 +540,24 @@ mod rtpsend {
 
     #[test]
     fn goodbye_with_two_sources() {
-        let mut sources = rtcp::ByeSourcesBuf::new();
-        sources.push(SSRC).unwrap();
-        sources.push(OTHER_SSRC).unwrap();
-        let expected = rtcp::Goodbye {
-            sources: &sources,
-            reason: &[],
-        };
-
-        let octets = include_bytes!("fixtures/rtpsend/bye-sources.bin");
-        let packet = single_packet(octets, rtcp::PacketType::GOODBYE, 2, 2 * 4);
-        let decoded = rtcp::Goodbye::try_from(packet).unwrap();
-        assert_eq!(
-            decoded.sources.iter().collect::<Vec<_>>(),
-            [SSRC, OTHER_SSRC]
+        assert_goodbye(
+            include_bytes!("fixtures/rtpsend/bye-sources.bin"),
+            2,
+            2 * 4,
+            &[SSRC, OTHER_SSRC],
+            b"",
         );
-        assert_eq!(decoded, expected);
-        assert_encodes_to(octets, |buf| expected.encode_into(buf));
     }
 
     #[test]
     fn goodbye_without_sources() {
-        let expected = rtcp::Goodbye {
-            sources: &rtcp::ByeSourcesBuf::new(),
-            reason: &[],
-        };
-
-        let octets = include_bytes!("fixtures/rtpsend/bye-no-sources.bin");
-        let packet = single_packet(octets, rtcp::PacketType::GOODBYE, 0, 0);
-        assert_eq!(rtcp::Goodbye::try_from(packet), Ok(expected));
-        assert_encodes_to(octets, |buf| expected.encode_into(buf));
+        assert_goodbye(
+            include_bytes!("fixtures/rtpsend/bye-no-sources.bin"),
+            0,
+            0,
+            &[],
+            b"",
+        );
     }
 
     #[test]
@@ -580,5 +612,120 @@ mod rtpsend {
                 + source_description.encode_into(second)?
                 + goodbye.encode_into(third)?)
         });
+    }
+}
+
+#[cfg(test)]
+mod encoder {
+    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+
+    use super::rtcp_helpers::{
+        assert_chunks, assert_encodes_to, assert_goodbye, assert_source_description, only_packet,
+        single_packet,
+    };
+
+    const SSRC: SsrcIdentifier = SsrcIdentifier::new(0x0102_0304);
+    /// The SSRC of the second source.
+    const OTHER_SSRC: SsrcIdentifier = SsrcIdentifier::new(0x0506_0708);
+
+    #[test]
+    fn sender_report_with_fraction_lost() {
+        let blocks = [
+            rtcp::ReportBlock {
+                ssrc: SsrcIdentifier::new(0x2122_2324),
+                fraction_lost: 64,
+                cumulative_lost: rtcp::CumulativeLost::saturating(4660),
+                extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(67_438_087),
+                interarrival_jitter: 134_810_123,
+                last_sr: ntp::CompactTimestamp::new(202_182_159),
+                delay_since_last_sr: ntp::CompactDuration::new(269_554_195),
+            },
+            rtcp::ReportBlock {
+                ssrc: SsrcIdentifier::new(0x3132_3334),
+                fraction_lost: 255,
+                cumulative_lost: rtcp::CumulativeLost::saturating(22136),
+                extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(336_926_231),
+                interarrival_jitter: 404_298_267,
+                last_sr: ntp::CompactTimestamp::new(471_670_303),
+                delay_since_last_sr: ntp::CompactDuration::new(539_042_339),
+            },
+        ];
+        let mut report_blocks = rtcp::ReportBlocksBuf::<2>::new();
+        for block in blocks {
+            report_blocks.push(block).unwrap();
+        }
+        let expected = rtcp::SenderReport {
+            ssrc: SSRC,
+            sender_info: rtcp::SenderInformation {
+                ntp_timestamp: ntp::Timestamp::new(84_281_096, 151_653_132),
+                rtp_timestamp: rtp::Timestamp::new(219_025_168),
+                packet_count: 286_397_204,
+                octet_count: 353_769_240,
+            },
+            report_blocks: &report_blocks,
+            extension: &[],
+        };
+
+        let octets = include_bytes!("fixtures/encoder/sr-blocks.bin");
+        let packet = single_packet(octets, rtcp::PacketType::SENDER_REPORT, 2, 18 * 4);
+        let decoded = rtcp::SenderReport::try_from(packet).unwrap();
+        assert_eq!(decoded.report_blocks.iter().collect::<Vec<_>>(), blocks);
+        assert_eq!(decoded, expected);
+        assert_encodes_to(octets, |buf| expected.encode_into(buf));
+    }
+
+    /// `rtpdump` reads the padding bit and the length of 6, but not how many of
+    /// these 32-bit words are padding.
+    #[test]
+    fn source_description_with_padding() {
+        let octets = include_bytes!("fixtures/encoder/sdes-padded.bin");
+        let packet = only_packet(octets);
+        assert_eq!(packet.packet_type, rtcp::PacketType::SOURCE_DESCRIPTION);
+        assert_eq!(packet.count, 1);
+        assert_eq!(packet.padding, 8);
+        assert_eq!(packet.body.len() + 8, 6 * 4);
+        assert_chunks(
+            rtcp::SourceDescription::try_from(packet).unwrap(),
+            &[(SSRC, &[(rtcp::SdesItemType::CANONICAL_NAME, b"padded")])],
+        );
+        assert_encodes_to(octets, |buf| packet.encode_into(buf));
+    }
+
+    #[test]
+    fn source_description_with_unregistered_item_type() {
+        assert_source_description(
+            include_bytes!("fixtures/encoder/sdes-unregistered-item.bin"),
+            1,
+            4 * 4,
+            &[(
+                SSRC,
+                &[
+                    (rtcp::SdesItemType::CANONICAL_NAME, b"a"),
+                    (rtcp::SdesItemType::new(9).unwrap(), b"new"),
+                ],
+            )],
+        );
+    }
+
+    #[test]
+    fn goodbye_with_reason() {
+        assert_goodbye(
+            include_bytes!("fixtures/encoder/bye-reason.bin"),
+            2,
+            3 * 4,
+            &[SSRC, OTHER_SSRC],
+            b"bye",
+        );
+    }
+
+    #[test]
+    fn goodbye_with_null_octets_after_reason() {
+        assert_goodbye(
+            include_bytes!("fixtures/encoder/bye-reason-null-padded.bin"),
+            2,
+            4 * 4,
+            &[SSRC, OTHER_SSRC],
+            b"late",
+        );
     }
 }
