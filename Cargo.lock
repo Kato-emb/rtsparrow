@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "examples"
+version = "0.0.0"
+dependencies = [
+ "rtsparrow-rtp",
+]
+
+[[package]]
 name = "rtsparrow-rtp"
 version = "0.0.0"
 
