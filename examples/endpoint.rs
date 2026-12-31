@@ -4,7 +4,7 @@
 use std::error::Error;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
 use std::thread;
@@ -51,6 +51,12 @@ impl Arguments {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Rtp,
+    Rtcp,
+}
+
 pub(crate) struct Endpoint {
     participant: Participant<64, 1>,
     rtp: UdpSocket,
@@ -63,8 +69,13 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     /// Joins the session at the time zero.
     pub(crate) fn join(arguments: &Arguments) -> Result<Self, Box<dyn Error>> {
+        if arguments.local.is_ipv4() != arguments.remote.is_ipv4() {
+            return Err("local and remote addresses must use the same IP version".into());
+        }
+        let local_rtcp = rtcp_address(arguments.local)?;
+        let remote_rtcp = rtcp_address(arguments.remote)?;
         let rtp = UdpSocket::bind(arguments.local)?;
-        let rtcp = UdpSocket::bind(rtcp_address(arguments.local)?)?;
+        let rtcp = UdpSocket::bind(local_rtcp)?;
         rtp.set_nonblocking(true)?;
         rtcp.set_nonblocking(true)?;
         let participant = Participant::new(
@@ -79,7 +90,7 @@ impl Endpoint {
             participant,
             rtp,
             rtcp,
-            remote_rtcp: rtcp_address(arguments.remote)?,
+            remote_rtcp,
             start: std::time::Instant::now(),
         })
     }
@@ -92,9 +103,9 @@ impl Endpoint {
     /// millisecond if no packet has arrived.
     pub(crate) fn poll(&mut self) -> Result<(), Box<dyn Error>> {
         // Not until no packet is left: packets that arrive faster than they are printed would
-        // keep the program from leaving.
-        let received_rtp = self.receive_rtp()?;
-        let received_rtcp = self.receive_rtcp()?;
+        // keep the program from leaving for as long as they arrive.
+        let received_rtp = self.receive(Protocol::Rtp)?;
+        let received_rtcp = self.receive(Protocol::Rtcp)?;
         let now = self.now();
         if self
             .participant
@@ -123,53 +134,55 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Receives an RTP packet. Returns whether a datagram had arrived.
-    fn receive_rtp(&mut self) -> Result<bool, Box<dyn Error>> {
-        let mut buf = [0; 65_536];
-        let Some((datagram, from)) = receive(&self.rtp, &mut buf)? else {
-            return Ok(false);
+    /// Receives a datagram. Returns whether one had arrived.
+    fn receive(&mut self, protocol: Protocol) -> io::Result<bool> {
+        let socket = match protocol {
+            Protocol::Rtp => &self.rtp,
+            Protocol::Rtcp => &self.rtcp,
         };
-        if let Err(error) = self.handle_rtp(from, datagram) {
-            self.print(format_args!("in RTP rejected: {error}"));
+        let mut buf = [0; 65_536];
+        let (len, from) = match socket.recv_from(&mut buf) {
+            Ok(received) => received,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let datagram = buf.get(..len).unwrap_or(&[]);
+        match protocol {
+            Protocol::Rtp => self.handle_rtp(from, datagram)?,
+            Protocol::Rtcp => self.handle_rtcp(from, datagram)?,
         }
         Ok(true)
     }
 
-    fn handle_rtp(
-        &mut self,
-        from: SocketAddr,
-        datagram: &[u8],
-    ) -> Result<(), rtsparrow_rtp::Error> {
+    /// Prints an RTP packet, and passes it to the participant.
+    fn handle_rtp(&mut self, from: SocketAddr, datagram: &[u8]) -> io::Result<()> {
         let now = self.now();
-        let packet = rtp::Packet::from_bytes(datagram)?;
-        self.print_rtp("in", &packet);
-        self.participant.handle_rtp_packet(now, from, &packet)?;
-        Ok(())
-    }
-
-    /// Receives a compound RTCP packet. Returns whether a datagram had arrived.
-    fn receive_rtcp(&mut self) -> Result<bool, Box<dyn Error>> {
-        let mut buf = [0; 65_536];
-        let Some((datagram, from)) = receive(&self.rtcp, &mut buf)? else {
-            return Ok(false);
+        let packet = match rtp::Packet::from_bytes(datagram) {
+            Ok(packet) => packet,
+            Err(error) => return self.print_rejected("RTP", &error),
         };
-        if let Err(error) = self.handle_rtcp(from, datagram) {
-            self.print(format_args!("in RTCP rejected: {error}"));
+        self.print_rtp("in", &packet)?;
+        match self.participant.handle_rtp_packet(now, from, &packet) {
+            Ok(()) => Ok(()),
+            Err(error) => self.print_rejected("RTP", &error),
         }
-        Ok(true)
     }
 
-    fn handle_rtcp(
-        &mut self,
-        from: SocketAddr,
-        datagram: &[u8],
-    ) -> Result<(), rtsparrow_rtp::Error> {
+    /// Prints a compound RTCP packet, and passes it to the participant.
+    fn handle_rtcp(&mut self, from: SocketAddr, datagram: &[u8]) -> io::Result<()> {
         let now = self.now();
-        let compound = rtcp::CompoundPacket::from_bytes(datagram)?;
-        self.print_rtcp("in", compound);
-        self.participant
-            .handle_compound_rtcp_packet(now, from, compound)?;
-        Ok(())
+        let compound = match rtcp::CompoundPacket::from_bytes(datagram) {
+            Ok(compound) => compound,
+            Err(error) => return self.print_rejected("RTCP", &error),
+        };
+        self.print_rtcp("in", compound)?;
+        match self
+            .participant
+            .handle_compound_rtcp_packet(now, from, compound)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => self.print_rejected("RTCP", &error),
+        }
     }
 
     fn transmit_rtcp(&mut self) -> Result<(), Box<dyn Error>> {
@@ -181,7 +194,7 @@ impl Endpoint {
             };
             let datagram = buf.get(..len).unwrap_or(&[]);
             self.rtcp.send_to(datagram, self.remote_rtcp)?;
-            self.print_rtcp("out", rtcp::CompoundPacket::from_bytes(datagram)?);
+            self.print_rtcp("out", rtcp::CompoundPacket::from_bytes(datagram)?)?;
         }
     }
 
@@ -195,11 +208,22 @@ impl Endpoint {
         }
     }
 
-    fn print(&self, line: fmt::Arguments<'_>) {
-        println!("{:.6} {line}", self.start.elapsed().as_secs_f64());
+    /// Prints a line. Waits while the reader of the output does not keep up: nothing is received
+    /// or sent then, and the program does not leave.
+    fn print(&self, line: fmt::Arguments<'_>) -> io::Result<()> {
+        // Not `println!`, which panics if the output is closed, as by `head`.
+        writeln!(
+            io::stdout(),
+            "{:.6} {line}",
+            self.start.elapsed().as_secs_f64()
+        )
     }
 
-    fn print_rtp(&self, direction: &str, packet: &rtp::Packet<'_>) {
+    fn print_rejected(&self, protocol: &str, error: &dyn Error) -> io::Result<()> {
+        self.print(format_args!("in {protocol} rejected: {error}"))
+    }
+
+    fn print_rtp(&self, direction: &str, packet: &rtp::Packet<'_>) -> io::Result<()> {
         self.print(format_args!(
             "{direction} RTP m={} pt={} seq={} ts={} ssrc={:#x} payload={}",
             u8::from(packet.marker),
@@ -208,17 +232,18 @@ impl Endpoint {
             packet.timestamp.get(),
             packet.ssrc.get(),
             packet.payload.len(),
-        ));
+        ))
     }
 
-    fn print_rtcp(&self, direction: &str, compound: &rtcp::CompoundPacket) {
+    fn print_rtcp(&self, direction: &str, compound: &rtcp::CompoundPacket) -> io::Result<()> {
         for packet in compound {
             let text = match describe(packet) {
                 Ok(text) => text,
                 Err(error) => format!("{:?} rejected: {error}", packet.packet_type),
             };
-            self.print(format_args!("{direction} RTCP {text}"));
+            self.print(format_args!("{direction} RTCP {text}"))?;
         }
+        Ok(())
     }
 }
 
@@ -230,19 +255,12 @@ fn random() -> u32 {
 
 /// The address for RTCP that belongs to the address `rtp` for RTP (RFC 3550 §11).
 fn rtcp_address(mut rtp: SocketAddr) -> Result<SocketAddr, Box<dyn Error>> {
-    rtp.set_port(rtp.port().checked_add(1).ok_or("the port is too high")?);
-    Ok(rtp)
-}
-
-/// The next datagram that has arrived, or `None` if there is none.
-fn receive<'a>(
-    socket: &UdpSocket,
-    buf: &'a mut [u8],
-) -> Result<Option<(&'a [u8], SocketAddr)>, std::io::Error> {
-    match socket.recv_from(buf) {
-        Ok((len, from)) => Ok(Some((buf.get(..len).unwrap_or(&[]), from))),
-        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error),
+    match rtp.port() {
+        0 | u16::MAX => Err("the port must be from 1 to 65534".into()),
+        port => {
+            rtp.set_port(port.saturating_add(1));
+            Ok(rtp)
+        }
     }
 }
 

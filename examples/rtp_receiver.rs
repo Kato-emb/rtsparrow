@@ -8,6 +8,14 @@
 //! The program takes part in the session for the seconds given, then leaves. It sends a BYE
 //! packet then, unless it has sent no RTCP packet before.
 //!
+//! It ends on time only if the reader of its output keeps up: it waits for the output, a pipe
+//! for example, before it does anything else. In a session of more than 50 members, it also
+//! waits before it sends the BYE packet (RFC 3550 §6.3.7).
+//!
+//! An error of a socket ends it early. If the system refuses to send to the remote address, that
+//! is at the first RTCP packet, about 1 to 3 seconds after the start. An error of the output ends
+//! it early too, such as at the next line after `head` has closed it.
+//!
 //! It prints a line for each RTP packet and for each packet of a compound RTCP packet: the
 //! seconds since the start, `in` or `out`, and the main fields. A packet that it cannot accept
 //! is printed as `rejected`, with the reason, and the program goes on.
