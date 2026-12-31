@@ -1,0 +1,261 @@
+//! What a `Participant` accepts and transmits, through the public interface only.
+
+#[cfg(test)]
+mod tests {
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::num::NonZeroU32;
+    use core::time::Duration;
+
+    use rtsparrow_rtp::rtp::{CsrcList, PayloadType, SequenceNumber, Timestamp};
+    use rtsparrow_rtp::session::{self, Instant, Participant};
+    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+
+    const ADDRESS_A: SocketAddr = address(1);
+    const ADDRESS_B: SocketAddr = address(2);
+
+    /// The payload types PCMU and PCMA, both of 8,000 Hz: 8 timestamp units are a
+    /// millisecond.
+    const PCMU: u8 = 0;
+    const PCMA: u8 = 8;
+    const CLOCK_RATE: rtp::ClockRate = rtp::ClockRate::new(8_000);
+
+    const fn address(host: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)), 5004)
+    }
+
+    const fn at(ms: u64) -> Instant {
+        Instant::new(Duration::from_millis(ms))
+    }
+
+    /// A participant that joins at 0.
+    fn participant() -> Participant<4, 2> {
+        Participant::new(
+            at(0),
+            SsrcIdentifier::new(100),
+            b"a@b",
+            [PCMU, PCMA].map(|value| (PayloadType::new(value).unwrap(), CLOCK_RATE)),
+            NonZeroU32::new(4_000).unwrap(),
+            28,
+        )
+        .unwrap()
+    }
+
+    /// Passes an RTP packet to the participant. `packet` is its SSRC identifier, payload
+    /// type, sequence number and RTP timestamp.
+    fn receive_rtp(
+        participant: &mut Participant<4, 2>,
+        arrival_ms: u64,
+        from: SocketAddr,
+        (ssrc, payload_type, sequence_number, timestamp): (u32, u8, u16, u32),
+    ) -> Result<(), session::Error> {
+        let packet = rtp::Packet {
+            marker: false,
+            payload_type: PayloadType::new(payload_type).unwrap(),
+            sequence_number: SequenceNumber::new(sequence_number),
+            timestamp: Timestamp::new(timestamp),
+            ssrc: SsrcIdentifier::new(ssrc),
+            csrc_list: CsrcList::EMPTY,
+            extension: None,
+            payload: &[0; 160],
+            padding: 0,
+        };
+        participant.handle_rtp_packet(at(arrival_ms), from, &packet)
+    }
+
+    /// Passes a compound packet with only a sender report to the participant.
+    fn receive_sender_report(
+        participant: &mut Participant<4, 2>,
+        arrival_ms: u64,
+        from: SocketAddr,
+        ssrc: u32,
+        ntp_timestamp: ntp::Timestamp,
+    ) {
+        let report = rtcp::SenderReport {
+            ssrc: SsrcIdentifier::new(ssrc),
+            sender_info: rtcp::SenderInformation {
+                ntp_timestamp,
+                rtp_timestamp: Timestamp::new(0),
+                packet_count: 0,
+                octet_count: 0,
+            },
+            report_blocks: rtcp::ReportBlocks::EMPTY,
+            extension: &[],
+        };
+        let mut buf = [0; 28];
+        assert_eq!(report.encode_into(&mut buf), Ok(28));
+        let compound = rtcp::CompoundPacket::from_bytes(&buf).unwrap();
+        assert_eq!(
+            participant.handle_compound_rtcp_packet(at(arrival_ms), from, compound),
+            Ok(())
+        );
+    }
+
+    /// The octets of the next compound RTCP packet that is transmitted, at `now_ms` or
+    /// later. The random numbers are all 1/2.
+    fn next_report(participant: &mut Participant<4, 2>, now_ms: u64) -> Vec<u8> {
+        let mut buf = [0; 1_500];
+        loop {
+            while participant.poll_random() {
+                participant.handle_random(1 << 31);
+            }
+            let now = participant.poll_timeout().unwrap().max(at(now_ms));
+            participant.handle_timeout(now);
+            if let Some(len) = participant.poll_transmit(&mut buf).unwrap() {
+                return buf.get(..len).unwrap().to_vec();
+            }
+        }
+    }
+
+    /// The only reception report block in the receiver report that `octets` start with.
+    fn only_report_block(octets: &[u8]) -> rtcp::ReportBlock {
+        let compound = rtcp::CompoundPacket::from_bytes(octets).unwrap();
+        let report = rtcp::ReceiverReport::try_from(compound.iter().next().unwrap()).unwrap();
+        let mut blocks = report.report_blocks.iter();
+        let block = blocks.next().unwrap();
+        assert_eq!(blocks.next(), None);
+        block
+    }
+
+    /// A block without loss, jitter or a sender report.
+    fn block_without_loss(ssrc: u32, highest: u16) -> rtcp::ReportBlock {
+        rtcp::ReportBlock {
+            ssrc: SsrcIdentifier::new(ssrc),
+            fraction_lost: 0,
+            cumulative_lost: rtcp::CumulativeLost::saturating(0),
+            extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(highest.into()),
+            interarrival_jitter: 0,
+            last_sr: ntp::CompactTimestamp::new(0),
+            delay_since_last_sr: ntp::CompactDuration::new(0),
+        }
+    }
+
+    #[test]
+    fn a_source_can_change_its_payload_type() {
+        let mut participant = participant();
+        for (arrival_ms, payload_type, sequence_number, timestamp) in [
+            (0, PCMU, 10, 0),
+            (20, PCMU, 11, 160),
+            (40, PCMA, 12, 320),
+            (60, PCMU, 13, 480),
+            (80, PCMA, 14, 640),
+        ] {
+            let packet = (1, payload_type, sequence_number, timestamp);
+            assert_eq!(
+                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+        let report = next_report(&mut participant, 80);
+        assert_eq!(only_report_block(&report), block_without_loss(1, 14));
+    }
+
+    #[test]
+    fn the_timestamp_of_a_packet_that_is_sent_can_go_back() {
+        let mut participant = participant();
+        for (now_ms, timestamp, sampling_ms) in [(100, 800, 100), (120, 640, 80)] {
+            let ssrc = participant.send_rtp_packet(
+                at(now_ms),
+                Timestamp::new(timestamp),
+                at(sampling_ms),
+                CLOCK_RATE,
+                160,
+            );
+            assert_eq!(ssrc, Some(SsrcIdentifier::new(100)));
+        }
+        let octets = next_report(&mut participant, 120);
+        let compound = rtcp::CompoundPacket::from_bytes(&octets).unwrap();
+        let report = rtcp::SenderReport::try_from(compound.iter().next().unwrap()).unwrap();
+        // The report is at 2,052.07 milliseconds: 640 + (2,052.07 - 80) * 8 = 16,416.
+        assert_eq!(report.sender_info.rtp_timestamp, Timestamp::new(16_416));
+        assert_eq!(report.sender_info.packet_count, 2);
+    }
+
+    #[test]
+    fn a_source_with_a_new_identifier_starts_with_new_statistics() {
+        let mut participant = participant();
+        for (arrival_ms, sequence_number, timestamp) in [(0, 10, 0), (20, 11, 160), (130, 15, 800)]
+        {
+            let packet = (1, PCMU, sequence_number, timestamp);
+            assert_eq!(
+                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+        let ntp_timestamp = ntp::Timestamp::new(1, 0);
+        receive_sender_report(&mut participant, 130, ADDRESS_A, 1, ntp_timestamp);
+        // The third packet is 30 milliseconds late, which is 240 units: 240 / 16 = 15.
+        let before = only_report_block(&next_report(&mut participant, 130));
+        assert_eq!(before.cumulative_lost, rtcp::CumulativeLost::saturating(3));
+        assert_eq!(before.interarrival_jitter, 15);
+        assert_eq!(before.last_sr, ntp_timestamp.compact());
+
+        for (arrival_ms, sequence_number, timestamp) in [(3_020, 16, 960), (3_040, 17, 1_120)] {
+            let packet = (2, PCMU, sequence_number, timestamp);
+            assert_eq!(
+                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+        let after = only_report_block(&next_report(&mut participant, 3_040));
+        assert_eq!(after, block_without_loss(2, 17));
+    }
+
+    #[test]
+    fn each_report_has_the_jitter_at_its_time() {
+        let mut participant = participant();
+        // The third packet is 10 milliseconds late, which is 80 units: J is 80 / 16 = 5.
+        for (arrival_ms, sequence_number, timestamp) in [(0, 10, 0), (20, 11, 160), (50, 12, 320)] {
+            let packet = (1, PCMU, sequence_number, timestamp);
+            assert_eq!(
+                receive_rtp(&mut participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+        let first = only_report_block(&next_report(&mut participant, 50));
+        assert_eq!(first.interarrival_jitter, 5);
+
+        // As late as the one before, so D is 0: J is 5 - 5 / 16 = 4.69.
+        let packet = (1, PCMU, 13, 23_920);
+        assert_eq!(
+            receive_rtp(&mut participant, 3_000, ADDRESS_A, packet),
+            Ok(())
+        );
+        let second = only_report_block(&next_report(&mut participant, 3_000));
+        assert_eq!(second.interarrival_jitter, 4);
+    }
+
+    #[test]
+    fn another_source_takes_over_an_identifier_that_has_timed_out() {
+        let mut participant = participant();
+        // The timeout is five times Td, which is 5 seconds, after the packet at 20.
+        receive_sender_report(&mut participant, 0, ADDRESS_A, 1, ntp::Timestamp::new(1, 0));
+        for (arrival_ms, from, sequence_number, received) in [
+            (0, ADDRESS_A, 10, Ok(())),
+            (20, ADDRESS_A, 11, Ok(())),
+            (25_020, ADDRESS_B, 50, Err(session::Error::CollisionOrLoop)),
+            (25_021, ADDRESS_B, 50, Ok(())),
+            (25_040, ADDRESS_B, 51, Ok(())),
+        ] {
+            participant.handle_timeout(at(arrival_ms));
+            let packet = (1, PCMU, sequence_number, 0);
+            assert_eq!(
+                receive_rtp(&mut participant, arrival_ms, from, packet),
+                received
+            );
+        }
+        receive_sender_report(
+            &mut participant,
+            25_040,
+            ADDRESS_B,
+            1,
+            ntp::Timestamp::new(2, 0),
+        );
+
+        let block = only_report_block(&next_report(&mut participant, 25_040));
+        assert_eq!(
+            block.extended_highest_sequence_number,
+            rtcp::ExtendedSequenceNumber::new(51)
+        );
+        assert_eq!(block.last_sr, ntp::Timestamp::new(2, 0).compact());
+    }
+}

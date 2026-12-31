@@ -4163,6 +4163,24 @@ mod tests {
         assert_eq!(joined(&participant).ssrc, SsrcIdentifier::new(300));
     }
 
+    #[test]
+    fn a_new_identifier_in_a_packet_of_an_unknown_type_is_taken() {
+        let mut participant = collided();
+        participant.handle_ssrc(SsrcIdentifier::new(200));
+        let compound = CompoundBuf::new()
+            .with(&receiver_report(1))
+            .with(&rtcp::Packet {
+                packet_type: PacketType::new(205),
+                count: 1,
+                body: &[0, 0, 0, 200],
+                padding: 0,
+            });
+        receive_rtcp(&mut participant, 3_600, ADDRESS_A, &compound);
+        assert_eq!(participant.poll_transmit(&mut [0; 56]), Ok(Some(56)));
+        assert!(!participant.poll_ssrc());
+        assert_eq!(joined(&participant).ssrc, SsrcIdentifier::new(200));
+    }
+
     /// A participant whose member table is full, with the BYE packet for `OWN` to be
     /// transmitted and 200 as the new SSRC identifier.
     fn collided_with_a_full_table() -> Participant<64, 1> {
