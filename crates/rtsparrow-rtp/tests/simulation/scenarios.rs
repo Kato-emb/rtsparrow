@@ -29,20 +29,47 @@ struct Transmission {
     octets: Vec<u8>,
 }
 
-impl Transmission {
-    fn has_goodbye(&self) -> bool {
-        rtcp::CompoundPacket::from_bytes(&self.octets)
-            .unwrap()
-            .iter()
-            .any(|packet| packet.packet_type == rtcp::PacketType::GOODBYE)
+/// The SSRC identifiers in an RTCP packet that a participant has transmitted.
+#[derive(Debug, PartialEq)]
+struct Identifiers {
+    /// That of the report and of the SDES packet, which every packet starts with.
+    report: SsrcIdentifier,
+    /// Those in each BYE packet. There is nothing else after the SDES packet.
+    goodbyes: Vec<Vec<SsrcIdentifier>>,
+}
+
+impl Identifiers {
+    fn of(octets: &[u8]) -> Self {
+        let compound = rtcp::CompoundPacket::from_bytes(octets).unwrap();
+        let mut packets = compound.iter();
+        let report = rtcp::ReceiverReport::try_from(packets.next().unwrap()).unwrap();
+        let description = rtcp::SourceDescription::try_from(packets.next().unwrap()).unwrap();
+        let described = description.chunks.iter().map(|chunk| chunk.ssrc);
+        assert!(described.eq([report.ssrc]));
+        let goodbyes = packets.map(|packet| {
+            let goodbye = rtcp::Goodbye::try_from(packet).unwrap();
+            goodbye.sources.iter().collect()
+        });
+        Self {
+            report: report.ssrc,
+            goodbyes: goodbyes.collect(),
+        }
     }
 
-    /// The SSRC identifier in the receiver report that the packet starts with.
-    fn ssrc(&self) -> SsrcIdentifier {
-        let compound = rtcp::CompoundPacket::from_bytes(&self.octets).unwrap();
-        rtcp::ReceiverReport::try_from(compound.iter().next().unwrap())
-            .unwrap()
-            .ssrc
+    /// Those of a report with `ssrc` and no BYE packet.
+    const fn report(ssrc: SsrcIdentifier) -> Self {
+        Self {
+            report: ssrc,
+            goodbyes: Vec::new(),
+        }
+    }
+
+    /// Those of a report with `ssrc` and one BYE packet, for `ssrc` only.
+    fn goodbye(ssrc: SsrcIdentifier) -> Self {
+        Self {
+            report: ssrc,
+            goodbyes: vec![vec![ssrc]],
+        }
     }
 }
 
@@ -194,15 +221,13 @@ impl Network {
             .sum()
     }
 
-    /// How many BYE packets each participant has transmitted.
-    fn goodbyes(&self) -> Vec<usize> {
-        let goodbyes = |from| {
-            let transmissions = self.transmissions.iter();
-            transmissions
-                .filter(|transmission| transmission.from == from && transmission.has_goodbye())
-                .count()
-        };
-        (0..self.participants.len()).map(goodbyes).collect()
+    /// The identifiers in each RTCP packet that the receiver `from` has transmitted, in order.
+    fn history(&self, from: usize) -> Vec<Identifiers> {
+        let transmissions = self.transmissions.iter();
+        transmissions
+            .filter(|transmission| transmission.from == from)
+            .map(|transmission| Identifiers::of(&transmission.octets))
+            .collect()
     }
 }
 
@@ -266,7 +291,8 @@ fn steady_session_of_50() {
 /// Each schedules its first packet as if it were alone, within 3.08 seconds: all of them would
 /// be 50 * 60 = 3,000 octets, 2.4 times B in the first 5 seconds. Timer reconsideration is
 /// there to prevent that. The limits are twice B in the first 5 seconds, and 1.25 times B in
-/// the 45 seconds after them, so that the packets are not only put off for a moment.
+/// the 45 seconds after them, so that the packets are not only put off for a moment. Each
+/// receiver transmits in these 50 seconds: silence would keep to the limits too.
 #[test]
 fn step_join() {
     for seed in 0..SEEDS_FOR_STATISTICS {
@@ -276,16 +302,20 @@ fn step_join() {
         assert!(first <= 2 * 250 * 5, "seed {seed}: {first}");
         let later = network.octets(at(5)..at(50), 0..50);
         assert!(later <= 250 * 45 * 5 / 4, "seed {seed}: {later}");
+        for from in 0..50 {
+            assert!(!network.history(from).is_empty(), "seed {seed}: {from}");
+        }
     }
 }
 
 /// 60 receivers leave at the same time, after 120 seconds with B = 300. In a session of more
 /// than 50 members, a BYE packet has to wait (RFC 3550 §6.3.7).
 ///
-/// Each transmits one BYE packet in the end, and nothing else. All at once would be
-/// 60 * 68 = 4,080 octets. The limit is twice B in any 5 seconds, 3,000 octets. It is not
-/// closer to B, because each participant counts the members from 1 again when it leaves, so
-/// more BYE packets come in the first seconds than later.
+/// Each transmits one BYE packet in the end, for its own SSRC identifier only, and nothing
+/// else but the report and the SDES packet before it. All at once would be 60 * 68 = 4,080
+/// octets. The limit is twice B in any 5 seconds, 3,000 octets. It is not closer to B, because
+/// each participant counts the members from 1 again when it leaves, so more BYE packets come
+/// in the first seconds than later.
 #[test]
 fn step_leave() {
     for seed in 0..SEEDS_FOR_STATISTICS {
@@ -297,8 +327,10 @@ fn step_leave() {
         }
         network.run_until(at(1_000));
 
-        assert_eq!(network.transmissions.len(), 60, "seed {seed}");
-        assert_eq!(network.goodbyes(), [1; 60], "seed {seed}");
+        for (from, ssrc) in (1..=60).map(SsrcIdentifier::new).enumerate() {
+            let goodbye = Identifiers::goodbye(ssrc);
+            assert_eq!(network.history(from), [goodbye], "seed {seed}");
+        }
         for transmission in &network.transmissions {
             let start = transmission.time;
             let end = start.checked_add(Duration::from_secs(5)).unwrap();
@@ -311,13 +343,34 @@ fn step_leave() {
     }
 }
 
+/// Checks that `history` is at least one report with `ssrc`, and no BYE packet.
+#[track_caller]
+fn assert_reports(seed: u64, history: &[Identifiers], ssrc: SsrcIdentifier) {
+    let report = Identifiers::report(ssrc);
+    let reports = !history.is_empty() && history.iter().all(|sent| *sent == report);
+    assert!(reports, "seed {seed}, {ssrc:?}: {history:?}");
+}
+
+/// Checks that `history` is reports with `old`, one BYE packet for `old` only, and reports
+/// with another SSRC identifier, which is returned.
+#[track_caller]
+fn assert_replaced(seed: u64, history: &[Identifiers], old: SsrcIdentifier) -> SsrcIdentifier {
+    let new = history.last().unwrap().report;
+    assert_ne!(new, old, "seed {seed}");
+    let mut parts = history.split(|sent| *sent == Identifiers::goodbye(old));
+    assert_reports(seed, parts.next().unwrap_or_default(), old);
+    assert_reports(seed, parts.next().unwrap_or_default(), new);
+    assert_eq!(parts.next(), None, "seed {seed}");
+    new
+}
+
 /// Two receivers join with the same SSRC identifier, but do not hear each other for the first
 /// 30 seconds, so both have used it when they do.
 ///
-/// Each then transmits one BYE packet with that identifier and takes another
-/// (RFC 3550 §8.2). For the 60 seconds after, about 12 intervals, they keep two different
-/// identifiers. If they heard each other from the start, the second would change its
-/// identifier before it has transmitted anything, and there would be no BYE packet.
+/// Each then transmits one BYE packet for that identifier and takes another
+/// (RFC 3550 §8.2). For the rest of the 60 seconds after, about 12 intervals, they report with
+/// two different identifiers. If they heard each other from the start, the second would change
+/// its identifier before it has transmitted anything, and there would be no BYE packet.
 #[test]
 fn collision_after_a_partition() {
     let shared = SsrcIdentifier::new(1);
@@ -325,30 +378,14 @@ fn collision_after_a_partition() {
         let mut network = Network::new(seed, [1, 1], 6_250);
         network.connected = false;
         network.run_until(at(30));
-        let both = [0, 1].map(|from| network.transmissions.iter().any(|sent| sent.from == from));
-        assert_eq!(both, [true, true], "seed {seed}");
-        assert_eq!(network.goodbyes(), [0, 0], "seed {seed}");
-        network.transmissions.clear();
+        for from in 0..2 {
+            assert_reports(seed, &network.history(from), shared);
+        }
 
         network.connected = true;
         network.run_until(at(90));
-        assert_eq!(network.goodbyes(), [1, 1], "seed {seed}");
-        let identifiers = [0, 1].map(|from| {
-            let transmissions = network.transmissions.iter();
-            let mut used: Vec<_> = transmissions
-                .filter(|transmission| transmission.from == from)
-                .map(Transmission::ssrc)
-                .collect();
-            used.dedup();
-            used
-        });
-        let [first, second] = identifiers;
-        assert_eq!((first.len(), second.len()), (2, 2), "seed {seed}");
-        assert_eq!(
-            (first.first(), second.first()),
-            (Some(&shared), Some(&shared)),
-            "seed {seed}"
-        );
-        assert_ne!(first.last(), second.last(), "seed {seed}");
+        let [first, second] =
+            [0, 1].map(|from| assert_replaced(seed, &network.history(from), shared));
+        assert_ne!(first, second, "seed {seed}");
     }
 }
