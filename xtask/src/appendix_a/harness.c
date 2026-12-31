@@ -1,0 +1,321 @@
+/*
+ * Runs the code of RFC 3550, Appendix A, and writes what it reads and writes.
+ *
+ * The code of the RFC is not in this repository. `cargo xtask appendix-a` takes it
+ * out of the text of the RFC, into the files included below.
+ *
+ * Usage: harness <fixtures directory>
+ */
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+/* The definitions are "only valid for 32-bit big-endian" architectures. This has
+ * GCC read and write the members of the structures as such an architecture does. */
+#pragma scalar_storage_order big-endian
+#include "definitions.h"
+#pragma scalar_storage_order default
+
+#define MAX_PACKET 2048
+
+typedef struct {
+    size_t len;
+    union {
+        unsigned char octets[MAX_PACKET];
+        u_int32 words[MAX_PACKET / 4];
+    };
+} packet_t;
+
+static const char *fixtures;
+
+static FILE *open_fixture(const char *name, const char *mode)
+{
+    char path[4096];
+    snprintf(path, sizeof path, "%s/%s", fixtures, name);
+    FILE *file = fopen(path, mode);
+    if (file == NULL) {
+        perror(path);
+        exit(1);
+    }
+    return file;
+}
+
+static packet_t from_fixture(const char *name)
+{
+    char file_name[256];
+    snprintf(file_name, sizeof file_name, "%s.bin", name);
+    packet_t packet = {0};
+    FILE *file = open_fixture(file_name, "rb");
+    packet.len = fread(packet.octets, 1, MAX_PACKET, file);
+    fclose(file);
+    return packet;
+}
+
+static packet_t from_hex(const char *hex)
+{
+    packet_t packet = {0};
+    int read;
+    while (sscanf(hex, " %2hhx%n", &packet.octets[packet.len], &read) == 1) {
+        packet.len++;
+        hex += read;
+    }
+    return packet;
+}
+
+static void write_fixture(const char *name, const packet_t *packet)
+{
+    FILE *file = open_fixture(name, "wb");
+    fwrite(packet->octets, 1, packet->len, file);
+    fclose(file);
+}
+
+static void print_hex(FILE *out, const void *octets, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        fprintf(out, "%02x", ((const unsigned char *)octets)[i]);
+}
+
+/* The structures. */
+
+static void read_rtp(FILE *out, const char *name, packet_t packet)
+{
+    rtp_hdr_t *h = (rtp_hdr_t *)packet.octets;
+    fprintf(out, "%s\n v=%d p=%d x=%d cc=%d m=%d pt=%d seq=%d ts=%u ssrc=0x%x", name,
+            h->version, h->p, h->x, h->cc, h->m, h->pt, h->seq, h->ts, h->ssrc);
+    for (int i = 0; i < h->cc; i++)
+        fprintf(out, " csrc[%d]=0x%x", i, h->csrc[i]);
+    fprintf(out, "\n");
+}
+
+/* Reads the first packet, an SR or an RR. */
+static void read_report(FILE *out, const char *name, packet_t packet)
+{
+    rtcp_t *r = (rtcp_t *)packet.octets;
+    rtcp_rr_t *rr;
+    fprintf(out, "%s\n v=%d p=%d count=%d pt=%d len=%d", name, r->common.version, r->common.p,
+            r->common.count, r->common.pt, r->common.length);
+    if (r->common.pt == RTCP_SR) {
+        fprintf(out, " ssrc=0x%x ntp=%u.%u ts=%u psent=%u osent=%u", r->r.sr.ssrc,
+                r->r.sr.ntp_sec, r->r.sr.ntp_frac, r->r.sr.rtp_ts, r->r.sr.psent,
+                r->r.sr.osent);
+        rr = r->r.sr.rr;
+    } else {
+        fprintf(out, " ssrc=0x%x", r->r.rr.ssrc);
+        rr = r->r.rr.rr;
+    }
+    fprintf(out, "\n");
+    for (int i = 0; i < r->common.count; i++)
+        fprintf(out, " ssrc=0x%x fraction=%d lost=%d last_seq=%u jit=%u lsr=%u dlsr=%u\n",
+                rr[i].ssrc, rr[i].fraction, rr[i].lost, rr[i].last_seq, rr[i].jitter,
+                rr[i].lsr, rr[i].dlsr);
+}
+
+static void structures(void)
+{
+    /* CSRC identifiers that differ in the other byte order. */
+    packet_t csrc = from_hex("82e01234 12345678 89abcdef 01020304 05060708 aabb");
+    write_fixture("appendix_a/csrc.bin", &csrc);
+
+    /* Cumulative numbers of packets lost: -1, -5, 65536, 66051, and both limits. */
+    packet_t lost = from_hex("86c90025 01020304"
+                             "00000001 01ffffff 00000011 00000012 00000013 00000014"
+                             "00000002 02fffffb 00000021 00000022 00000023 00000024"
+                             "00000003 03010000 00000031 00000032 00000033 00000034"
+                             "00000004 04010203 00000041 00000042 00000043 00000044"
+                             "00000005 057fffff 00000051 00000052 00000053 00000054"
+                             "00000006 06800000 00000061 00000062 00000063 00000064");
+    write_fixture("appendix_a/cumulative-lost.bin", &lost);
+
+    FILE *out = open_fixture("appendix_a/structures.txt", "w");
+    read_rtp(out, "bark/rtp-marker", from_fixture("bark/rtp-marker"));
+    read_rtp(out, "rtpsend/rtp-fields", from_fixture("rtpsend/rtp-fields"));
+    read_report(out, "bark/sr-sdes", from_fixture("bark/sr-sdes"));
+    read_report(out, "rtpsend/rr-blocks", from_fixture("rtpsend/rr-blocks"));
+    read_report(out, "encoder/sr-blocks", from_fixture("encoder/sr-blocks"));
+    read_rtp(out, "appendix_a/csrc", csrc);
+    read_report(out, "appendix_a/cumulative-lost", lost);
+    fclose(out);
+}
+
+/* A.2, which reads a compound packet of `len` words at `r`. */
+
+static int is_valid(rtcp_t *r, u_int32 len)
+{
+    rtcp_t *end;
+#include "a2.h"
+    return 1;
+}
+
+static int packet_is_valid(packet_t packet)
+{
+    /* A.2 reads the first two octets as one integer, not through a structure, so
+     * they have to be in the byte order of this host. It does not read them again. */
+    u_int16 *first = (u_int16 *)packet.octets;
+    *first = ntohs(*first);
+    return is_valid((rtcp_t *)packet.octets, packet.len / 4);
+}
+
+static void print_validity(FILE *out, const char *name, packet_t packet)
+{
+    fprintf(out, "%s %s ", name, packet_is_valid(packet) ? "valid" : "invalid");
+    print_hex(out, packet.octets, packet.len);
+    fprintf(out, "\n");
+}
+
+static void validity(void)
+{
+    static const char *const names[] = {
+        "bark/sr-sdes",         "rtpsend/rr-blocks",
+        "rtpsend/rr-31-blocks", "rtpsend/sdes-items",
+        "rtpsend/sdes-chunks",  "rtpsend/sdes-no-chunks",
+        "rtpsend/sdes-no-items", "rtpsend/sdes-text-255",
+        "rtpsend/bye-sources",  "rtpsend/bye-no-sources",
+        "rtpsend/compound",     "encoder/sr-blocks",
+        "encoder/sdes-padded",  "encoder/sdes-unregistered-item",
+        "encoder/bye-reason",   "encoder/bye-reason-null-padded",
+    };
+    /* An RR packet with no blocks and a BYE packet, with one mistake each. */
+    static const struct {
+        const char *name;
+        const char *hex;
+    } broken[] = {
+        {"no-mistake", "80c90001 01020304 81cb0001 01020304"},
+        {"version-1-in-first", "40c90001 01020304 81cb0001 01020304"},
+        {"version-1-in-second", "80c90001 01020304 41cb0001 01020304"},
+        {"length-past-the-end", "80c90001 01020304 81cb0002 01020304"},
+        {"length-too-short", "80c90001 01020304 81cb0000 01020304"},
+        {"first-is-app", "80cc0002 01020304 61626364 81cb0001 01020304"},
+        {"second-is-unknown", "80c90001 01020304 81cd0001 01020304"},
+        {"padding-in-first", "a0c90002 01020304 00000004 81cb0001 01020304"},
+        {"padding-in-only", "a0c90002 01020304 00000004"},
+        {"padding-in-second-of-three",
+         "80c90001 01020304 a1cb0002 01020304 00000004 81cb0001 01020304"},
+        {"padding-in-last", "80c90001 01020304 a1cb0002 01020304 00000004"},
+        {"padding-count-0", "80c90001 01020304 a1cb0002 01020304 00000000"},
+        {"padding-count-3", "80c90001 01020304 a1cb0002 01020304 00000003"},
+        {"padding-count-12", "80c90001 01020304 a1cb0002 01020304 0000000c"},
+    };
+
+    FILE *out = open_fixture("appendix_a/compound-packets.txt", "w");
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        print_validity(out, names[i], from_fixture(names[i]));
+    for (size_t i = 0; i < sizeof broken / sizeof *broken; i++)
+        print_validity(out, broken[i].name, from_hex(broken[i].hex));
+    fclose(out);
+
+    /* The second octets that A.2 takes for an SR or an RR. In an RTP data packet,
+     * this octet has the marker bit and the payload type. */
+    out = open_fixture("appendix_a/reserved-payload-types.txt", "w");
+    for (int octet = 0; octet < 256; octet++) {
+        packet_t packet = from_hex("80000001 01020304");
+        packet.octets[1] = octet;
+        if (packet_is_valid(packet))
+            fprintf(out, "%d\n", octet);
+    }
+    fclose(out);
+}
+
+/* A.4 and A.5. A line has the SSRC of each chunk, and `<type>=<text>` for each item. */
+
+static FILE *sdes_out;
+
+static source *find_member(u_int32 src)
+{
+    fprintf(sdes_out, " 0x%x", src);
+    return NULL;
+}
+
+static void member_sdes(source *s, int type, char *data, int length)
+{
+    (void)s;
+    fprintf(sdes_out, " %d=", type);
+    print_hex(sdes_out, data, length);
+}
+
+static void invalid_packet_format(void)
+{
+    fprintf(sdes_out, " invalid");
+}
+
+#include "a4.h"
+#include "a5.h"
+
+/* Reads the packet at octet `start`, an SDES packet. */
+static void read_sdes(const char *name, packet_t packet, size_t start)
+{
+    fprintf(sdes_out, "%s", name);
+    rtp_read_sdes((rtcp_t *)(packet.octets + start));
+    fprintf(sdes_out, "\n");
+}
+
+static void sdes(void)
+{
+    /* Between them, the chunks need every number of null octets, from 1 to 4. */
+    static struct {
+        u_int32 src;
+        int argc;
+        rtcp_sdes_type_t type[2];
+        char *value[2];
+        int length[2];
+    } chunks[] = {
+        {0x01020304, 1, {RTCP_SDES_CNAME}, {"a"}, {1}},
+        {0x05060708, 1, {RTCP_SDES_CNAME}, {"bc"}, {2}},
+        {0x090a0b0c, 1, {RTCP_SDES_CNAME}, {"def"}, {3}},
+        {0x0d0e0f10, 2, {RTCP_SDES_CNAME, RTCP_SDES_NAME}, {"gh", "ij"}, {2, 2}},
+        {0x11121314, 2, {RTCP_SDES_CNAME, RTCP_SDES_TOOL}, {"klmn", "opqrs"}, {4, 5}},
+        {0x15161718, 2, {RTCP_SDES_CNAME, RTCP_SDES_NOTE}, {"t", "uvw"}, {1, 3}},
+    };
+    int count = sizeof chunks / sizeof *chunks;
+
+    sdes_out = open_fixture("appendix_a/sdes.txt", "w");
+    /* Not zeros, so that the null octets can only come from A.4. */
+    packet_t packet;
+    memset(&packet, 0xff, sizeof packet);
+    rtcp_t *r = (rtcp_t *)packet.octets;
+    char *b = (char *)&r->r.sdes;
+    fprintf(sdes_out, "input-of-a4");
+    for (int i = 0; i < count; i++) {
+        find_member(chunks[i].src);
+        for (int j = 0; j < chunks[i].argc; j++)
+            member_sdes(NULL, chunks[i].type[j], chunks[i].value[j], chunks[i].length[j]);
+        b = rtp_write_sdes(b, chunks[i].src, chunks[i].argc, chunks[i].type, chunks[i].value,
+                           chunks[i].length);
+    }
+    fprintf(sdes_out, "\n");
+    packet.len = b - (char *)packet.octets;
+    r->common.version = RTP_VERSION;
+    r->common.p = 0;
+    r->common.count = count;
+    r->common.pt = RTCP_SDES;
+    r->common.length = packet.len / 4 - 1;
+    write_fixture("appendix_a/sdes-null-octets.bin", &packet);
+
+    read_sdes("appendix_a/sdes-null-octets", packet, 0);
+    /* After the SR packet of 28 octets. */
+    read_sdes("bark/sr-sdes", from_fixture("bark/sr-sdes"), 28);
+    /* After the RR packet of 8 octets. */
+    read_sdes("rtpsend/compound", from_fixture("rtpsend/compound"), 8);
+    static const char *const names[] = {
+        "rtpsend/sdes-items",    "rtpsend/sdes-chunks",   "rtpsend/sdes-no-chunks",
+        "rtpsend/sdes-no-items", "rtpsend/sdes-text-255", "encoder/sdes-padded",
+        "encoder/sdes-unregistered-item",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        read_sdes(names[i], from_fixture(names[i]), 0);
+    fclose(sdes_out);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: harness <fixtures directory>\n");
+        return 1;
+    }
+    fixtures = argv[1];
+    structures();
+    validity();
+    sdes();
+    return 0;
+}
