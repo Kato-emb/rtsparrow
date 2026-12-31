@@ -1,8 +1,8 @@
 //! When a participant that leaves transmits its BYE packet (RFC 3550 §6.3.7), with a member
 //! table that has room for the session and with one that does not.
 //!
-//! In a session of more than 50 members it has to wait. It may not see that many: a source for
-//! which the table has no room is not among its members.
+//! In a session of more than 50 members it has to wait. It may count fewer: the number of
+//! sources for which the table has no room can be an estimate.
 
 use super::rfc3158::{assert_within, is_report, shortest, times};
 use super::*;
