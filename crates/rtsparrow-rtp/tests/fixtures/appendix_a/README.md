@@ -16,6 +16,8 @@ depends on an extension of GCC. It was GCC 15.2.0, on x86-64.
 | `reserved-payload-types.txt` | The second octets, of all 256, that A.2 accepts in the first packet |
 | `interval.txt` | The RTCP transmission intervals that `rtcp_interval` of A.7 calculates |
 | `reception.txt` | What A.1, A.3 and A.8 calculate for a reception report block, from the packets of one source |
+| `average.txt` | The average sizes of the compound RTCP packets that `OnExpire` and `OnReceive` of A.7 calculate |
+| `reverse.txt` | The times that `OnReceive` of A.7 calculates for a BYE packet: "reverse reconsideration" |
 
 The octets of `csrc.bin`, of `cumulative-lost.bin` and of the packets with a mistake
 are written by hand in `xtask/src/appendix_a/harness.c`.
@@ -78,6 +80,51 @@ The harness adds this to the code:
   are, and `lost`, `lost_interval` and `fraction` are `int`. In A.8, `arrival` is
   `u_int32`.
 - A.8 has two forms. This is the one that keeps the jitter as an integer.
+
+In `average.txt`, a line has the average before, in units of 1/16 octet as this crate
+keeps it, and then one item for each packet:
+
+```text
+<average> <event>:<size of the packet>=<average after it, in octets>
+```
+
+- The event is `sent` for a report that `OnExpire` sends, and `received` for a report
+  or `bye` for a BYE packet that `OnReceive` gets.
+- The first line is chosen by hand. The others come from the generator: 1,000 with one
+  packet, and 50 with 40 packets, where each average is calculated from the last one.
+
+In `reverse.txt`, a line has the variables when a BYE packet arrives, and those that
+the code changes:
+
+```text
+<members> <pmembers> <tc> <tn> <tp> <new tn> <new tp> <new pmembers>
+```
+
+- `members` is without the source of the BYE packet. The harness gives A.7 one more,
+  because A.7 removes the source first.
+- `tc`, `tn` and `tp` are in nanoseconds, which this crate takes without rounding, and
+  the results are in seconds.
+- The first two lines are chosen by hand. The other 1,000 come from the generator. In
+  114 lines, `members` is not less than `pmembers`, and nothing changes. In 61 others,
+  `tn` is before `tc`. This crate differs from A.7 there, and a test says how.
+
+The harness adds this to the code. The text before the code of A.7 says what these
+are, apart from `time_tp` and `FALSE`, and none of them calculates:
+
+- The types `event`, `packet` and `time_tp`, which is `double`, as `OnReceive` has the
+  same variable. The constants `EVENT_REPORT`, `EVENT_BYE`, `PACKET_RTCP_REPORT`,
+  `PACKET_RTP`, `PACKET_BYE` and `FALSE`, which is 0.
+- `TypeOfEvent`, `PacketType`, `SentPacketSize` and `ReceivedPacketSize` return what the
+  harness has set.
+- `NewMember` returns 0 and `NewSender` returns 1: each packet is from a member that is
+  not a sender.
+- `Reschedule` keeps the time. It is the new `tn`, or the old one is without a call,
+  because `OnReceive` does not return it.
+- `Schedule`, `SendRTCPReport`, `SendBYEPacket`, `AddMember`, `RemoveMember`,
+  `AddSender` and `RemoveSender` do nothing.
+
+`OnExpire` never gets `EVENT_BYE`, for which it calls `exit(1)` once the BYE packet is
+sent. That call is as it is in the RFC.
 
 ## Making them again
 

@@ -527,6 +527,149 @@ static void receptions(void)
     fclose(out);
 }
 
+/* A.7, for what a packet that is sent or received changes. The types, the constants
+ * and the functions that it uses without a definition are defined here, as the text
+ * before the code of A.7 says. None of them calculates. That text does not have
+ * `time_tp` and `FALSE`. */
+
+typedef double time_tp;
+typedef enum { EVENT_REPORT, EVENT_BYE } event;
+typedef struct {
+    enum { PACKET_RTCP_REPORT, PACKET_RTP, PACKET_BYE } type;
+    int size;
+} packet;
+#define FALSE 0
+
+static int sent_size;
+static double scheduled;
+
+static event TypeOfEvent(event e) { return e; }
+static int SentPacketSize(event e) { return sent_size; }
+static void SendRTCPReport(event e) {}
+static void SendBYEPacket(event e) {}
+static void Schedule(double t, event e) {}
+static void Reschedule(double t, event e) { scheduled = t; }
+static int PacketType(packet p) { return p.type; }
+static int ReceivedPacketSize(packet p) { return p.size; }
+/* Every packet is from a member that is not a sender. */
+static int NewMember(packet p) { return 0; }
+static int NewSender(packet p) { return 1; }
+static void AddMember(packet p) {}
+static void RemoveMember(packet p) {}
+static void AddSender(packet p) {}
+static void RemoveSender(packet p) {}
+
+#include "a7-expire.h"
+#include "a7-receive.h"
+
+static void send_report(FILE *out, double *avg_rtcp_size, int size)
+{
+    /* The interval is the shortest one, of 2 seconds, and is over after 10. Not for
+     * EVENT_BYE, for which A.7 ends the program. */
+    int pmembers = 1, initial = 0;
+    double tp = 0;
+    random_fraction = 0;
+    sent_size = size;
+    OnExpire(EVENT_REPORT, 1, 0, 4000, 0, avg_rtcp_size, &initial, 10, &tp, &pmembers);
+    fprintf(out, " sent:%d=%.12f", size, *avg_rtcp_size);
+}
+
+static void receive_packet(FILE *out, double *avg_rtcp_size, packet p)
+{
+    int members = 2, pmembers = 2, senders = 0;
+    double tp = 0;
+    OnReceive(p, EVENT_REPORT, &members, &pmembers, &senders, avg_rtcp_size, &tp, 1, 2);
+    fprintf(out, " %s:%d=%.12f", p.type == PACKET_BYE ? "bye" : "received", p.size,
+            *avg_rtcp_size);
+}
+
+static void random_average(FILE *out, int count)
+{
+    /* In sixteenths of an octet, as this crate has it. */
+    int sixteenths = between(28 * 16, 1527 * 16);
+    double avg_rtcp_size = sixteenths / 16.;
+    fprintf(out, "%d", sixteenths);
+    for (int i = 0; i < count; i++) {
+        int size = between(28, 1527);
+        switch (between(0, 2)) {
+        case 0:
+            send_report(out, &avg_rtcp_size, size);
+            break;
+        case 1:
+            receive_packet(out, &avg_rtcp_size, (packet){PACKET_RTCP_REPORT, size});
+            break;
+        default:
+            receive_packet(out, &avg_rtcp_size, (packet){PACKET_BYE, size});
+        }
+    }
+    fprintf(out, "\n");
+}
+
+static void averages(void)
+{
+    FILE *out = open_fixture("appendix_a/average.txt", "w");
+    /* 52 octets, then three packets of 48. */
+    double avg_rtcp_size = 52;
+    fprintf(out, "832");
+    receive_packet(out, &avg_rtcp_size, (packet){PACKET_RTCP_REPORT, 48});
+    send_report(out, &avg_rtcp_size, 48);
+    receive_packet(out, &avg_rtcp_size, (packet){PACKET_BYE, 48});
+    fprintf(out, "\n");
+
+    generator = 3;
+    for (int i = 0; i < 1000; i++)
+        random_average(out, 1);
+    for (int i = 0; i < 50; i++)
+        random_average(out, 40);
+    fclose(out);
+}
+
+/* The times are in nanoseconds. `members` is without the source of the BYE packet. */
+static void print_reverse(FILE *out, int members, int pmembers, uint64_t tc, uint64_t tn,
+                          uint64_t tp)
+{
+    fprintf(out, "%d %d %llu %llu %llu", members, pmembers, (unsigned long long)tc,
+            (unsigned long long)tn, (unsigned long long)tp);
+    int senders = 0;
+    double avg_rtcp_size = 100, new_tp = tp / 1e9;
+    members++;
+    scheduled = tn / 1e9;
+    OnReceive((packet){PACKET_BYE, 100}, EVENT_REPORT, &members, &pmembers, &senders,
+              &avg_rtcp_size, &new_tp, tc / 1e9, tn / 1e9);
+    fprintf(out, " %.12f %.12f %d\n", scheduled, new_tp, pmembers);
+}
+
+static void reverse_reconsiderations(void)
+{
+    const uint64_t second = 1000000000;
+    FILE *out = open_fixture("appendix_a/reverse.txt", "w");
+    print_reverse(out, 3, 5, second, 2052070335, 0);
+    /* The BYE packet comes after tn. */
+    print_reverse(out, 3, 5, 3 * second, 2 * second, 0);
+
+    generator = 4;
+    for (int i = 0; i < 1000; i++) {
+        int pmembers = 1 + up_to_bits(24);
+        int members;
+        switch (between(0, 7)) {
+        case 0: /* Not below pmembers: nothing changes. */
+            members = pmembers + between(0, 9);
+            break;
+        case 1:
+            members = pmembers - 1;
+            break;
+        default:
+            members = between(1, pmembers - 1);
+        }
+        uint64_t tp = between(0, 999999) * second + between(0, 999999999);
+        uint64_t interval = up_to_bits(10) * second + between(0, 999999999);
+        uint64_t tn = tp + interval;
+        uint64_t tc = (between(0, 15) == 0 ? tn : tp) + next_random() % interval;
+        print_reverse(out, members, pmembers, tc, tn, tp);
+    }
+    fclose(out);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -539,5 +682,7 @@ int main(int argc, char **argv)
     sdes();
     intervals();
     receptions();
+    averages();
+    reverse_reconsiderations();
     return 0;
 }

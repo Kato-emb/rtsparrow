@@ -2901,6 +2901,127 @@ mod tests {
         assert_eq!(after.tp, at_nanos(20_000_000_001));
     }
 
+    const APPENDIX_A7_AVERAGE: &str = include_str!("../../tests/fixtures/appendix_a/average.txt");
+    const APPENDIX_A7_REVERSE: &str = include_str!("../../tests/fixtures/appendix_a/reverse.txt");
+
+    /// A number of Appendix A.7 with 12 decimals, in units of 10^-12.
+    fn trillionths(number: &str) -> u128 {
+        // Not an `f64`, whose arithmetic a lint denies.
+        number.replace('.', "").parse().unwrap()
+    }
+
+    /// Appendix A.7 calculates in `double`. This crate keeps sixteenths of an octet, and
+    /// rounds down the sixteenth of the average that an update takes away, so its
+    /// average is never below that of Appendix A.7:
+    ///
+    /// - One update leaves the remainder of the average divided by 16, which is in units
+    ///   of 1/256 octet.
+    /// - The next update keeps 15/16 of the difference and adds up to 15/256 octet, so
+    ///   the difference stays below 15/16 octet however many updates there are.
+    #[test]
+    fn average_size_agrees_with_appendix_a7() {
+        const SIXTEENTH: u128 = 1_000_000_000_000 / 16;
+
+        for line in APPENDIX_A7_AVERAGE.lines() {
+            let mut items = line.split(' ');
+            let first: u32 = items.next().unwrap().parse().unwrap();
+            let mut average = first;
+            for (index, item) in items.enumerate() {
+                // Not looking at what happened to the packet: this crate has one function
+                // for a packet that is sent, one that is received and a BYE packet.
+                let (_, update) = item.split_once(':').unwrap();
+                let (size, appendix_a7) = update.split_once('=').unwrap();
+                average = updated_avg_rtcp_size(average, size.parse().unwrap());
+                let difference = u128::from(average)
+                    .saturating_mul(SIXTEENTH)
+                    .checked_sub(trillionths(appendix_a7))
+                    .unwrap();
+                if index == 0 {
+                    let remainder = u128::from(first % 16);
+                    assert_eq!(
+                        difference,
+                        remainder.saturating_mul(SIXTEENTH / 16),
+                        "{line}"
+                    );
+                }
+                assert!(difference <= 15 * SIXTEENTH, "{item}: {line}");
+            }
+        }
+        assert_eq!(APPENDIX_A7_AVERAGE.lines().count(), 1_051);
+    }
+
+    /// The variables after `reverse_reconsideration` for the first five fields of a line
+    /// of `APPENDIX_A7_REVERSE`, and the time tc.
+    fn reversed(line: &str) -> (Joined, Instant) {
+        let mut fields = line.split(' ');
+        let mut next = || fields.next().unwrap().parse().unwrap();
+        let members = u32::try_from(next()).unwrap();
+        let pmembers = u32::try_from(next()).unwrap();
+        let tc = at_nanos(next());
+        let before = Joined {
+            pmembers,
+            tn: Some(at_nanos(next())),
+            tp: at_nanos(next()),
+            ..joined(&participant::<4>())
+        };
+        (before.reverse_reconsideration(members, tc), tc)
+    }
+
+    /// The tolerance is 2 nanoseconds: this crate rounds down to a nanosecond once, and
+    /// the `double` of Appendix A.7 has an error of about 0.1 nanoseconds at 10^6 seconds.
+    ///
+    /// The next test has the one difference, in tn if it is before tc.
+    #[test]
+    fn reverse_reconsideration_agrees_with_appendix_a7() {
+        const TOLERANCE: u128 = 2_000;
+
+        fn picos(instant: Instant) -> u128 {
+            instant
+                .duration_since_epoch()
+                .as_nanos()
+                .saturating_mul(1_000)
+        }
+
+        let mut late = 0_u32;
+        for line in APPENDIX_A7_REVERSE.lines() {
+            let (after, tc) = reversed(line);
+            let mut fields = line.split(' ').skip(5);
+            let mut next = || fields.next().unwrap();
+            let tn = trillionths(next());
+            let tp = trillionths(next());
+            let pmembers: u32 = next().parse().unwrap();
+
+            assert_eq!(after.pmembers, pmembers, "{line}");
+            assert!(picos(after.tp).abs_diff(tp) <= TOLERANCE, "{line}");
+            if after.tn == Some(tc) {
+                assert!(tn < picos(tc), "{line}");
+                late = late.saturating_add(1);
+            } else {
+                assert!(picos(after.tn.unwrap()).abs_diff(tn) <= TOLERANCE, "{line}");
+            }
+        }
+        assert_eq!(late, 61);
+        assert_eq!(APPENDIX_A7_REVERSE.lines().count(), 1_002);
+    }
+
+    /// If a BYE packet arrives after tn, tn - tc is negative. The formula of
+    /// RFC 3550 §6.3.4 then has a tn before tc, as Appendix A.7 does, and this crate has
+    /// tc. Both have passed already, so the timer expires at once either way. Only the
+    /// time after which a sender times out, which is 2 (tn - tp) in this crate, differs.
+    #[test]
+    fn a_bye_packet_after_tn_differs_from_appendix_a7() {
+        let line = APPENDIX_A7_REVERSE.lines().nth(1).unwrap();
+        assert_eq!(
+            line,
+            "3 5 3000000000 2000000000 0 2.400000000000 1.200000000000 3"
+        );
+        let (after, tc) = reversed(line);
+        assert_eq!(tc, at(3_000));
+        assert_eq!(after.tn, Some(at(3_000)));
+        assert_eq!(after.tp, at(1_200));
+        assert_eq!(after.pmembers, 3);
+    }
+
     #[test]
     fn a_member_is_a_sender_for_two_intervals_after_its_last_rtp_packet() {
         let mut participant = participant::<4>();
@@ -3643,6 +3764,24 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_interval_before_the_bye_packet_is_for_whole_octets() {
+        let mut participant = backing_off();
+        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        let compound = CompoundBuf::new()
+            .with(&extended_report(&[0; 16]))
+            .with(&goodbye(&[]));
+        receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+        assert_eq!(leaving(&participant).avg_rtcp_size, 956);
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(LEAVE);
+        // 956 / 16 is 59.75. Td is 59 * 2 / (10 * 3 / 4) = 15.73 seconds.
+        assert_eq!(
+            participant.poll_timeout(),
+            Some(after_leave(Duration::from_nanos(12_914_362_646)))
+        );
     }
 
     #[test]
