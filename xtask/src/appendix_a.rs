@@ -19,7 +19,7 @@ struct Fragment {
     hook: Option<(&'static str, usize, &'static str)>,
 }
 
-const FRAGMENTS: [Fragment; 4] = [
+const FRAGMENTS: [Fragment; 5] = [
     Fragment {
         file: "definitions.h",
         lines: (4175, 4341),
@@ -47,6 +47,13 @@ const FRAGMENTS: [Fragment; 4] = [
         first: "rtp_read_sdes(",
         last: "}",
         hook: Some(("/* invalid packet format */", 1, "invalid_packet_format();")),
+    },
+    Fragment {
+        file: "a7.h",
+        lines: (4941, 5031),
+        first: "double rtcp_interval(",
+        last: "}",
+        hook: None,
     },
 ];
 
