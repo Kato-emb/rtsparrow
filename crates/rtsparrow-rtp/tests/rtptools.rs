@@ -1,15 +1,28 @@
 //! Decoding and encoding against packets that rtptools made or read.
 //!
-//! Each fixture has the reading of `rtpdump` next to it, and the expected values
-//! are copied from there. `README.md` in the directory of the fixtures says where
-//! they come from.
+//! Each fixture has the reading of `rtpdump` next to it. The expected values are
+//! copied from there, except the payload of an RTP data packet: the tests compare
+//! it with the `data` of the reading. `README.md` in the directory of the fixtures
+//! says where they come from.
 
 use rtsparrow_rtp::rtp;
 
-/// Checks that `octets` decode to `expected`, and that it encodes to `octets`.
+/// Checks that `octets` decode to `expected`, that its payload is the `data` of
+/// `reading`, and that it encodes to `octets`.
 #[track_caller]
-fn assert_rtp_packet<const N: usize>(octets: &[u8; N], expected: rtp::Packet<'_>) {
+fn assert_rtp_packet<const N: usize>(octets: &[u8; N], reading: &str, expected: rtp::Packet<'_>) {
     assert_eq!(rtp::Packet::from_bytes(octets), Ok(expected));
+
+    let payload: String = expected
+        .payload
+        .iter()
+        .map(|octet| format!("{octet:02x}"))
+        .collect();
+    let data = reading
+        .trim_end()
+        .split_once(" data=")
+        .map(|(_, data)| data);
+    assert_eq!(Some(payload.as_str()), data);
 
     let mut buf = [0xff; N];
     assert_eq!(expected.encode_into(&mut buf), Ok(N));
@@ -32,6 +45,7 @@ mod bark {
     fn rtp_packet_with_marker() {
         assert_rtp_packet(
             RTP_MARKER,
+            include_str!("fixtures/bark/rtp-marker.rtpdump.txt"),
             rtp::Packet {
                 marker: true,
                 payload_type: rtp::PayloadType::new(0).unwrap(),
@@ -50,6 +64,7 @@ mod bark {
     fn rtp_packet_without_marker() {
         assert_rtp_packet(
             RTP_NO_MARKER,
+            include_str!("fixtures/bark/rtp-no-marker.rtpdump.txt"),
             rtp::Packet {
                 marker: false,
                 payload_type: rtp::PayloadType::new(0).unwrap(),
