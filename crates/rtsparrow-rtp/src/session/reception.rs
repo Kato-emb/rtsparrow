@@ -182,7 +182,10 @@ const fn transit(timestamp: Timestamp, arrival: Instant, clock_rate: ClockRate) 
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use core::time::Duration;
+    use std::format;
 
     use super::*;
 
@@ -415,5 +418,53 @@ mod tests {
         assert!(receive_at(&mut statistics, 5001, 237, 9020));
         assert_eq!(statistics.interarrival_jitter(), 0);
         assert_eq!(cumulative_lost(&statistics), 0);
+    }
+
+    /// The code in Appendix A.1, A.3 and A.8 of RFC 3550 calculated the reports
+    /// in these. The README next to the file describes a line.
+    const APPENDIX_A: &str = include_str!("../../tests/fixtures/appendix_a/reception.txt");
+
+    /// The sequence number, the RTP timestamp and the arrival time of a packet in
+    /// [`APPENDIX_A`].
+    fn appendix_a_packet(item: &str) -> (SequenceNumber, Timestamp, Instant) {
+        const NANOS_PER_TICK: u64 = 125_000;
+
+        let mut fields = item.split(':');
+        let mut next = || fields.next().unwrap();
+        let sequence_number = SequenceNumber::new(next().parse().unwrap());
+        let timestamp = Timestamp::new(next().parse().unwrap());
+        let ticks: u64 = next().parse().unwrap();
+        let arrival = Duration::from_nanos(ticks.saturating_mul(NANOS_PER_TICK));
+        (sequence_number, timestamp, Instant::new(arrival))
+    }
+
+    #[test]
+    fn reception_statistics_agree_with_appendix_a() {
+        for line in APPENDIX_A.lines() {
+            let mut items = line.split(' ');
+            let (sequence_number, timestamp, arrival) = appendix_a_packet(items.next().unwrap());
+            let mut statistics =
+                ReceptionStatistics::new(sequence_number, timestamp, arrival, CLOCK_RATE);
+            for item in items {
+                if item.starts_with('=') {
+                    let report = format!(
+                        "={},{},{},{}",
+                        extended(&statistics),
+                        cumulative_lost(&statistics),
+                        statistics.fraction_lost(),
+                        statistics.interarrival_jitter()
+                    );
+                    assert_eq!(report, item, "{line}");
+                    statistics.start_reporting_interval();
+                } else {
+                    let (sequence_number, timestamp, arrival) = appendix_a_packet(item);
+                    assert!(
+                        statistics.update(sequence_number, timestamp, arrival, CLOCK_RATE),
+                        "{item}: {line}"
+                    );
+                }
+            }
+        }
+        assert_eq!(APPENDIX_A.lines().count(), 1_002);
     }
 }
