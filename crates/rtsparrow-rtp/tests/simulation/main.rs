@@ -6,6 +6,7 @@
 #![cfg(test)]
 
 mod rfc3158;
+mod scenarios;
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroU32;
@@ -119,6 +120,21 @@ fn write_description(octets: &mut [u8], ssrc: SsrcIdentifier) {
     assert_eq!(packet.encode_into(octets), Ok(len));
 }
 
+/// An RTP packet with 160 octets of payload.
+fn rtp_packet(ssrc: SsrcIdentifier, sequence_number: u16) -> rtp::Packet<'static> {
+    rtp::Packet {
+        marker: false,
+        payload_type: PCMU,
+        sequence_number: SequenceNumber::new(sequence_number),
+        timestamp: Timestamp::new(0),
+        ssrc,
+        csrc_list: CsrcList::EMPTY,
+        extension: None,
+        payload: &[0; 160],
+        padding: 0,
+    }
+}
+
 /// The test instrument of RFC 3158 §2.4, and the participant that it drives.
 struct Instrument {
     participant: Participant<128, 1>,
@@ -207,17 +223,7 @@ impl Instrument {
     /// Sends an RTP packet from each of the first `sources` sources.
     fn send_rtp(&mut self, sources: u8, sequence_number: u16) {
         for ssrc in 1..=sources {
-            let packet = rtp::Packet {
-                marker: false,
-                payload_type: PCMU,
-                sequence_number: SequenceNumber::new(sequence_number),
-                timestamp: Timestamp::new(0),
-                ssrc: SsrcIdentifier::new(ssrc.into()),
-                csrc_list: CsrcList::EMPTY,
-                extension: None,
-                payload: &[0; 160],
-                padding: 0,
-            };
+            let packet = rtp_packet(SsrcIdentifier::new(ssrc.into()), sequence_number);
             self.participant
                 .handle_rtp_packet(self.now, address(ssrc), &packet)
                 .unwrap();
