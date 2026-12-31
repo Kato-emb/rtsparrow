@@ -8,6 +8,7 @@ use super::conflicting_addresses::ConflictingAddresses;
 use super::interval::{calculated_interval, deterministic_calculated_interval};
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
+use super::untabled::UntabledMembers;
 use crate::rtcp::{
     ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, PacketType, ReceiverReport,
     ReportBlock, ReportBlocks, ReportBlocksBuf, SdesChunksBuf, SdesItem, SdesItemType,
@@ -60,9 +61,30 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// A participant in one RTP session (RFC 3550 §6.3).
 ///
 /// `N` is the capacity of the member table: how many SSRC and CSRC identifiers
-/// other than its own the participant keeps track of. If it was ever too small, the BYE
-/// packet waits when the participant [leaves](Self::leave). `P` is the number of
+/// other than its own the participant keeps track of. `P` is the number of
 /// payload types it understands.
+///
+/// # When the member table is too small
+///
+/// The participant accepts the packets of a source without a place in the table, but does not
+/// report on it, and does not count it among the senders. So `N` should be at least the number
+/// of senders.
+///
+/// It does count such a source among the members: "any algorithm considered SHOULD NOT
+/// substantially underestimate the group size" (RFC 3550 §6.2.1). It counts up to 192 of them
+/// one by one. If there are more, it estimates their number from a sample. While members
+/// neither join nor leave, the estimate is usually within a quarter of the right number.
+///
+/// It can be less than half of the right number when many participants vanish without a BYE
+/// packet: for a short time, or for longer if many RTCP packets are lost.
+///
+/// About two hundred packets with chosen SSRC identifiers can make the estimate so high that
+/// the participant practically stops transmitting RTCP packets.
+///
+/// Once a source was without a place, the BYE packet waits when the participant
+/// [leaves](Self::leave).
+///
+/// The sample takes about 1.6 kilobytes, whatever `N` is.
 #[derive(Debug)]
 pub struct Participant<const N: usize, const P: usize> {
     context: Context<N, P>,
@@ -77,8 +99,10 @@ struct Context<const N: usize, const P: usize> {
     members: MemberTable<N>,
     /// Whether a source was ever left out of the member table because it was full. The
     /// session may then have more members than [`member_count`](Self::member_count) says,
-    /// also once the table has room again.
+    /// also once the table has room again: an estimate can be too low.
     source_left_out: bool,
+    /// The members that do not fit in `members`. Only their number is known.
+    untabled: UntabledMembers,
     /// The target RTCP bandwidth, in octets per second.
     rtcp_bw: NonZeroU32,
     /// The octets of the lower-layer headers of a packet.
@@ -279,6 +303,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 payload_types,
                 members: MemberTable::new(),
                 source_left_out: false,
+                untabled: UntabledMembers::new(ssrc, now),
                 rtcp_bw,
                 lower_layer_header_size,
                 random: [None; 2],
@@ -618,9 +643,9 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///   participant, and the member table has had room for every source so far.
     /// - After an interval, if it has more, "to avoid a flood of BYE packets when many
     ///   participants leave the system" (RFC 3550 §6.3.7), or if the member table was once
-    ///   too small for a source: the participant does not know then how many members there
-    ///   are, even if that source is long gone. Until then, keep passing the inputs as
-    ///   before.
+    ///   too small for a source: the participant may then have only an estimate of how many
+    ///   members there are, even if that source is long gone. Until then, keep passing the
+    ///   inputs as before.
     /// - Never, if the participant has sent neither an RTP data packet nor an RTCP packet
     ///   yet, or if it waits for a new SSRC identifier and has sent the BYE packet for the
     ///   old one. It has then left right after this call.
@@ -823,7 +848,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
             packet.timestamp,
             clock_rate,
         );
-        self.store(packet.ssrc, from, member);
+        self.store(arrival, packet.ssrc, from, member);
 
         // Not for every packet: only "each CSRC in a validated RTP packet" is
         // processed (RFC 3550 §6.3.3).
@@ -842,7 +867,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
                     }
                     None => Member::new(arrival),
                 };
-                self.store(csrc, from, member);
+                self.store(arrival, csrc, from, member);
             }
         }
         (Ok(()), collided)
@@ -906,6 +931,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
                             if own != Some(identifier)
                                 && self.members.get_mut(&identifier).is_none()
                             {
+                                self.untabled.remove(identifier, arrival);
                                 continue;
                             }
                             self.receive_element(&mut own, arrival, from, identifier, |member| {
@@ -966,7 +992,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
             rtcp_address: Some(from),
             member,
         };
-        self.insert(identifier, entry);
+        self.insert(arrival, identifier, entry);
     }
 
     /// Removes the members that have timed out at `now` (RFC 3550 §6.3.5).
@@ -997,17 +1023,18 @@ impl<const N: usize, const P: usize> Context<N, P> {
         // Not `we_sent` for the interval of a sender: it is "Td for a receiver, that is,
         // with we_sent false" (RFC 3550 §6.3.5). The participant still counts as one of
         // the senders.
-        let timeout = deterministic_calculated_interval(
+        let interval = deterministic_calculated_interval(
             self.member_count(),
             self.sender_count().saturating_add(u32::from(we_sent)),
             self.rtcp_bw,
             false,
             avg_rtcp_size / AVG_RTCP_SIZE_SCALE,
             false,
-        )
-        .saturating_mul(TIMEOUT_MULTIPLIER);
+        );
+        let timeout = interval.saturating_mul(TIMEOUT_MULTIPLIER);
         self.members
             .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
+        self.untabled.time_out(now, interval, timeout);
     }
 
     /// The clock rate of `payload_type`, or `None` if the participant does not
@@ -1021,7 +1048,13 @@ impl<const N: usize, const P: usize> Context<N, P> {
 
     /// Stores `member` in the member table, with `from` as the source transport
     /// address of its RTP packets.
-    fn store(&mut self, identifier: SsrcIdentifier, from: SocketAddr, member: Member) {
+    fn store(
+        &mut self,
+        arrival: Instant,
+        identifier: SsrcIdentifier,
+        from: SocketAddr,
+        member: Member,
+    ) {
         let rtcp_address = self
             .members
             .get_mut(&identifier)
@@ -1031,21 +1064,29 @@ impl<const N: usize, const P: usize> Context<N, P> {
             rtcp_address,
             member,
         };
-        self.insert(identifier, entry);
+        self.insert(arrival, identifier, entry);
     }
 
-    /// Inserts `entry` into the member table, if it has room.
-    fn insert(&mut self, identifier: SsrcIdentifier, entry: Entry) {
-        // Not an error when the table is full: the packet is still good, only this source
-        // is not kept track of.
-        if self.members.insert(identifier, entry).is_err() {
-            self.source_left_out = true;
+    /// Inserts `entry` into the member table, or only counts its source if there is no room.
+    fn insert(&mut self, arrival: Instant, identifier: SsrcIdentifier, entry: Entry) {
+        match self.members.insert(identifier, entry) {
+            Ok(None) => self.untabled.remove(identifier, arrival),
+            Ok(Some(_)) => {}
+            // Not only a valid source: an RTP packet cannot be validated without an entry for
+            // its source, and the group size MAY be overestimated (RFC 3550 §6.2.1).
+            Err(_) => {
+                self.source_left_out = true;
+                self.untabled.hear(identifier, arrival);
+            }
         }
     }
 
-    /// The number of members, including this participant.
+    /// The number of members, including this participant. It is an estimate if the member table
+    /// has been full.
     fn member_count(&self) -> u32 {
-        self.count(Member::is_valid).saturating_add(1)
+        self.count(Member::is_valid)
+            .saturating_add(self.untabled.count())
+            .saturating_add(1)
     }
 
     /// The number of senders, not including this participant.
@@ -1492,8 +1533,8 @@ impl Joined {
             pmembers: 1,
             members: 1,
             avg_rtcp_size,
-            // Not from the count alone: without the sources left out of the member table, it
-            // can be 50 or less in a larger session. The backoff is allowed in a smaller one
+            // Not from the count alone: once sources were left out of the member table, it is an
+            // estimate, which can be 50 or less in a larger session. The backoff is allowed in a smaller one
             // too: "the participant MAY choose to execute the above BYE backoff algorithm"
             // (RFC 3550 §6.3.7).
             transmit_pending: !context.source_left_out
@@ -3699,10 +3740,9 @@ mod tests {
         }
     }
 
-    /// Each compound packet has the identifier of the source without a place in one packet
-    /// only. A BYE packet of an unknown source makes no member, so it needs no place.
-    #[test]
-    fn an_rtcp_packet_of_a_source_without_a_place_delays_the_bye_packet() {
+    /// Compound packets that have the identifier 2 in one packet only, and whether source 2 is a
+    /// member after them. A BYE packet of an unknown source makes no member.
+    fn compounds_of_source_2() -> [(&'static str, CompoundBuf, bool); 5] {
         let known = || CompoundBuf::new().with(&receiver_report(1));
         let app = ApplicationDefined {
             subtype: 0,
@@ -3710,20 +3750,93 @@ mod tests {
             name: *b"test",
             data: &[],
         };
-        for (name, compound, delayed) in [
+        [
             ("SR", sender_report(2), true),
             ("RR", CompoundBuf::new().with(&receiver_report(2)), true),
             ("SDES", report_with_cnames([2]), true),
             ("APP", known().with(&app), true),
             ("BYE", known().with(&goodbye(&[0, 0, 0, 2])), false),
-        ] {
+        ]
+    }
+
+    #[test]
+    fn an_rtcp_packet_of_a_source_without_a_place_delays_the_bye_packet() {
+        for (name, compound, is_member) in compounds_of_source_2() {
             assert_eq!(
                 delays_the_bye_packet(|participant| {
                     receive_rtcp(participant, 20, RTCP_ADDRESS_A, &compound);
                 }),
-                delayed,
+                is_member,
                 "{name}"
             );
+        }
+    }
+
+    /// The number of members after `input`, once and twice, in a session with the source 1, for
+    /// which alone the member table has room.
+    fn counted_after(input: impl Fn(&mut Participant<1, 1>)) -> [u32; 2] {
+        let mut participant = participant::<1>();
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        assert_eq!(participant.context.member_count(), 2);
+        [(); 2].map(|()| {
+            input(&mut participant);
+            participant.context.member_count()
+        })
+    }
+
+    /// One RTP packet does not make its source valid (RFC 3550 §6.2.1). Without an entry it
+    /// cannot become valid, so it counts.
+    #[test]
+    fn a_source_of_rtp_packets_without_a_place_counts_once() {
+        for packet in [
+            packet(2, 10),
+            with_csrc(packet(1, 12), &[0, 0, 0, 2]),
+            with_csrc(packet(1, 12), &[0, 0, 0, 1, 0, 0, 0, 2]),
+        ] {
+            let counted = counted_after(|participant| {
+                assert!(receive(participant, 20, ADDRESS_A, &packet));
+            });
+            assert_eq!(counted, [3, 3], "{packet:?}");
+        }
+    }
+
+    #[test]
+    fn a_source_of_rtcp_packets_without_a_place_counts_once() {
+        for (name, compound, is_member) in compounds_of_source_2() {
+            let counted = counted_after(|participant| {
+                receive_rtcp(participant, 20, RTCP_ADDRESS_A, &compound);
+            });
+            assert_eq!(counted, [if is_member { 3 } else { 2 }; 2], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_source_without_a_place_does_not_count_after_its_bye_packet() {
+        let counted = counted_after(|participant| {
+            assert!(receive(participant, 20, ADDRESS_A, &packet(2, 10)));
+            assert_eq!(participant.context.member_count(), 3);
+            let compound = CompoundBuf::new()
+                .with(&receiver_report(1))
+                .with(&goodbye(&[0, 0, 0, 2]));
+            receive_rtcp(participant, 20, RTCP_ADDRESS_A, &compound);
+        });
+        assert_eq!(counted, [2, 2]);
+    }
+
+    /// Td is 50 * 11 / (100 * 3 / 4) = 7.33 seconds. With only the 2 members that the table
+    /// tells of, it would be the minimum of 5 seconds.
+    #[test]
+    fn sources_without_a_place_make_the_timeout_longer() {
+        let mut participant = participant::<1>();
+        participant.context.rtcp_bw = NonZeroU32::new(100).unwrap();
+        for ssrc in 1..=10 {
+            let compound = report_with_cnames([ssrc]);
+            receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+        }
+        assert_eq!(joined(&participant).avg_rtcp_size, 805);
+        for (now_ms, times_out) in [(36_666, false), (36_667, true)] {
+            participant.handle_timeout(at(now_ms));
+            assert_eq!(entry(&mut participant, 1).is_none(), times_out);
         }
     }
 

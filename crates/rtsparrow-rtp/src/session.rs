@@ -9,6 +9,7 @@ mod member;
 mod member_table;
 mod participant;
 mod reception;
+mod untabled;
 
 pub use error::Error;
 pub use instant::Instant;

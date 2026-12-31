@@ -24,7 +24,7 @@ const SEEDS: u64 = 20;
 const SEEDS_FOR_STATISTICS: u64 = 4;
 
 /// `numerator` / `denominator` seconds.
-fn seconds(numerator: u64, denominator: u32) -> Duration {
+pub(super) fn seconds(numerator: u64, denominator: u32) -> Duration {
     Duration::from_secs(numerator)
         .checked_div(denominator)
         .unwrap()

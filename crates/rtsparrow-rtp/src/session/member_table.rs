@@ -10,8 +10,8 @@ use crate::SsrcIdentifier;
 /// The SSRC identifier of this participant is not in the table; the caller must
 /// not insert it.
 ///
-/// A full table takes no new member. This is provisional: members beyond the
-/// capacity are missing from the count of members.
+/// A full table takes no new member. `UntabledMembers` counts the members beyond
+/// the capacity.
 pub(crate) type MemberTable<const N: usize> = LinearMap<SsrcIdentifier, Entry, N>;
 
 /// A table entry: the source transport addresses for an SSRC or CSRC

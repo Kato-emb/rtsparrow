@@ -5,6 +5,7 @@
 
 #![cfg(test)]
 
+mod group_size;
 mod leaving;
 mod rfc3158;
 mod scenarios;
