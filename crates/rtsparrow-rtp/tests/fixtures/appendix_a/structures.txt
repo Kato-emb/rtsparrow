@@ -1,0 +1,24 @@
+bark/rtp-marker
+ v=2 p=0 x=0 cc=0 m=1 pt=0 seq=54553 ts=3988999488 ssrc=0x59c72
+rtpsend/rtp-fields
+ v=2 p=0 x=0 cc=0 m=1 pt=96 seq=4660 ts=305419896 ssrc=0x89abcdef
+bark/sr-sdes
+ v=2 p=0 count=0 pt=200 len=6 ssrc=0x59c72 ntp=3167928311.3622222025 ts=3988999508 psent=1 osent=160
+rtpsend/rr-blocks
+ v=2 p=0 count=2 pt=201 len=13 ssrc=0x1020304
+ ssrc=0x5060708 fraction=0 lost=2314 last_seq=185339150 jit=252711186 lsr=320083222 dlsr=387455258
+ ssrc=0x15161718 fraction=0 lost=6426 last_seq=454827294 jit=522199330 lsr=589571366 dlsr=656943402
+encoder/sr-blocks
+ v=2 p=0 count=2 pt=200 len=18 ssrc=0x1020304 ntp=84281096.151653132 ts=219025168 psent=286397204 osent=353769240
+ ssrc=0x21222324 fraction=64 lost=4660 last_seq=67438087 jit=134810123 lsr=202182159 dlsr=269554195
+ ssrc=0x31323334 fraction=255 lost=22136 last_seq=336926231 jit=404298267 lsr=471670303 dlsr=539042339
+appendix_a/csrc
+ v=2 p=0 x=0 cc=2 m=1 pt=96 seq=4660 ts=305419896 ssrc=0x89abcdef csrc[0]=0x1020304 csrc[1]=0x5060708
+appendix_a/cumulative-lost
+ v=2 p=0 count=6 pt=201 len=37 ssrc=0x1020304
+ ssrc=0x1 fraction=1 lost=-1 last_seq=17 jit=18 lsr=19 dlsr=20
+ ssrc=0x2 fraction=2 lost=-5 last_seq=33 jit=34 lsr=35 dlsr=36
+ ssrc=0x3 fraction=3 lost=65536 last_seq=49 jit=50 lsr=51 dlsr=52
+ ssrc=0x4 fraction=4 lost=66051 last_seq=65 jit=66 lsr=67 dlsr=68
+ ssrc=0x5 fraction=5 lost=8388607 last_seq=81 jit=82 lsr=83 dlsr=84
+ ssrc=0x6 fraction=6 lost=-8388608 last_seq=97 jit=98 lsr=99 dlsr=100

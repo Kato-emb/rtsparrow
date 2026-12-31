@@ -1,6 +1,7 @@
-//! Decoding and encoding against packets that rtptools made or read.
+//! Decoding and encoding against packets that rtptools, or the code of RFC 3550,
+//! Appendix A, made or read.
 //!
-//! Each fixture has the reading of `rtpdump` next to it. The expected values are
+//! Each fixture has the reading of `rtpdump`, or of Appendix A, next to it. The expected values are
 //! copied from there, except the payload of an RTP data packet: the tests compare
 //! it with the `data` of the reading. `README.md` in the directory of the fixtures
 //! says where they come from.
@@ -727,5 +728,274 @@ mod encoder {
             &[SSRC, OTHER_SSRC],
             b"late",
         );
+    }
+}
+
+#[cfg(test)]
+mod appendix_a {
+    use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+    use std::fmt::Write;
+
+    use rtsparrow_rtp::{
+        SsrcIdentifier, ntp, rtcp, rtp,
+        session::{Instant, Participant},
+    };
+
+    use super::rtcp_helpers::{assert_encodes_to, assert_source_description, single_packet};
+
+    /// The octets that `hex` writes with two digits each.
+    fn octets(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|digits| u8::from_str_radix(core::str::from_utf8(digits).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// `rtp_hdr_t` reads the identifiers.
+    #[test]
+    fn rtp_csrc_list_in_network_byte_order() {
+        let csrcs = [0x0102_0304, 0x0506_0708].map(SsrcIdentifier::new);
+        let mut csrc_list = rtp::CsrcListBuf::new();
+        for csrc in csrcs {
+            csrc_list.push(csrc).unwrap();
+        }
+
+        let expected = rtp::Packet {
+            marker: true,
+            payload_type: rtp::PayloadType::new(96).unwrap(),
+            sequence_number: rtp::SequenceNumber::new(4660),
+            timestamp: rtp::Timestamp::new(305_419_896),
+            ssrc: SsrcIdentifier::new(0x89ab_cdef),
+            csrc_list: &csrc_list,
+            extension: None,
+            payload: &[0xaa, 0xbb],
+            padding: 0,
+        };
+
+        let octets = include_bytes!("fixtures/appendix_a/csrc.bin");
+        let decoded = rtp::Packet::from_bytes(octets).unwrap();
+        assert_eq!(decoded.csrc_list.iter().collect::<Vec<_>>(), csrcs);
+        assert_eq!(decoded, expected);
+        let mut buf = [0xff; 22];
+        assert_eq!(expected.encode_into(&mut buf), Ok(22));
+        assert_eq!(&buf, octets);
+    }
+
+    /// `rtcp_rr_t` reads the blocks.
+    #[test]
+    fn receiver_report_with_cumulative_lost() {
+        let blocks = [
+            (1, -1, 17),
+            (2, -5, 33),
+            (3, 65536, 49),
+            (4, 66051, 65),
+            (5, 8_388_607, 81),
+            (6, -8_388_608, 97),
+        ]
+        .map(|(number, lost, last_seq)| rtcp::ReportBlock {
+            ssrc: SsrcIdentifier::new(u32::from(number)),
+            fraction_lost: number,
+            cumulative_lost: rtcp::CumulativeLost::saturating(lost),
+            extended_highest_sequence_number: rtcp::ExtendedSequenceNumber::new(last_seq),
+            interarrival_jitter: last_seq + 1,
+            last_sr: ntp::CompactTimestamp::new(last_seq + 2),
+            delay_since_last_sr: ntp::CompactDuration::new(last_seq + 3),
+        });
+        let mut report_blocks = rtcp::ReportBlocksBuf::<6>::new();
+        for block in blocks {
+            report_blocks.push(block).unwrap();
+        }
+        let expected = rtcp::ReceiverReport {
+            ssrc: SsrcIdentifier::new(0x0102_0304),
+            report_blocks: &report_blocks,
+            extension: &[],
+        };
+
+        let octets = include_bytes!("fixtures/appendix_a/cumulative-lost.bin");
+        let packet = single_packet(octets, rtcp::PacketType::RECEIVER_REPORT, 6, 37 * 4);
+        let decoded = rtcp::ReceiverReport::try_from(packet).unwrap();
+        assert_eq!(decoded.report_blocks.iter().collect::<Vec<_>>(), blocks);
+        assert_eq!(decoded, expected);
+        assert_encodes_to(octets, |buf| expected.encode_into(buf));
+    }
+
+    /// A.4 wrote the chunks into octets of 0xff, so the null octets are its own.
+    #[test]
+    fn source_description_with_null_octets() {
+        use rtcp::SdesItemType as Type;
+
+        assert_source_description(
+            include_bytes!("fixtures/appendix_a/sdes-null-octets.bin"),
+            6,
+            21 * 4,
+            &[
+                (
+                    SsrcIdentifier::new(0x0102_0304),
+                    &[(Type::CANONICAL_NAME, b"a")],
+                ),
+                (
+                    SsrcIdentifier::new(0x0506_0708),
+                    &[(Type::CANONICAL_NAME, b"bc")],
+                ),
+                (
+                    SsrcIdentifier::new(0x090a_0b0c),
+                    &[(Type::CANONICAL_NAME, b"def")],
+                ),
+                (
+                    SsrcIdentifier::new(0x0d0e_0f10),
+                    &[(Type::CANONICAL_NAME, b"gh"), (Type::USER_NAME, b"ij")],
+                ),
+                (
+                    SsrcIdentifier::new(0x1112_1314),
+                    &[(Type::CANONICAL_NAME, b"klmn"), (Type::TOOL, b"opqrs")],
+                ),
+                (
+                    SsrcIdentifier::new(0x1516_1718),
+                    &[(Type::CANONICAL_NAME, b"t"), (Type::NOTE, b"uvw")],
+                ),
+            ],
+        );
+    }
+
+    /// Reads the last packet of `octets` in the form of `sdes.txt`.
+    fn read_source_description(octets: &[u8]) -> Result<String, rtcp::Error> {
+        let packets = rtcp::CompoundPacket::from_bytes(octets)?;
+        let mut reading = String::new();
+        for chunk in rtcp::SourceDescription::try_from(packets.iter().last().unwrap())?.chunks {
+            write!(reading, " {:#x}", chunk.ssrc.get()).unwrap();
+            for item in chunk.items {
+                write!(reading, " {}=", item.item_type.get()).unwrap();
+                for octet in item.text {
+                    write!(reading, "{octet:02x}").unwrap();
+                }
+            }
+        }
+        Ok(reading)
+    }
+
+    /// A.5 and this crate read the same in every SDES packet but that of
+    /// `bark.rtp`, where the last octet that pads the chunk is 0xc8. A.5 does not
+    /// look at these octets. RFC 3550 §6.5 says that they MUST be null, which is a
+    /// rule for the sender, and does not say what a receiver does if they are not.
+    #[test]
+    fn source_descriptions_that_a5_reads() {
+        let packets: [(_, &[u8]); 9] = [
+            (
+                "appendix_a/sdes-null-octets",
+                include_bytes!("fixtures/appendix_a/sdes-null-octets.bin"),
+            ),
+            ("bark/sr-sdes", include_bytes!("fixtures/bark/sr-sdes.bin")),
+            (
+                "rtpsend/sdes-items",
+                include_bytes!("fixtures/rtpsend/sdes-items.bin"),
+            ),
+            (
+                "rtpsend/sdes-chunks",
+                include_bytes!("fixtures/rtpsend/sdes-chunks.bin"),
+            ),
+            (
+                "rtpsend/sdes-no-chunks",
+                include_bytes!("fixtures/rtpsend/sdes-no-chunks.bin"),
+            ),
+            (
+                "rtpsend/sdes-no-items",
+                include_bytes!("fixtures/rtpsend/sdes-no-items.bin"),
+            ),
+            (
+                "rtpsend/sdes-text-255",
+                include_bytes!("fixtures/rtpsend/sdes-text-255.bin"),
+            ),
+            (
+                "encoder/sdes-padded",
+                include_bytes!("fixtures/encoder/sdes-padded.bin"),
+            ),
+            (
+                "encoder/sdes-unregistered-item",
+                include_bytes!("fixtures/encoder/sdes-unregistered-item.bin"),
+            ),
+        ];
+        // The first line is the input of A.4.
+        let mut lines = include_str!("fixtures/appendix_a/sdes.txt").lines().skip(1);
+        for (name, octets) in packets {
+            let reading = lines.next().unwrap().strip_prefix(name).unwrap();
+            let expected = if name == "bark/sr-sdes" {
+                Err(rtcp::Error::NonNullSdesPadding)
+            } else {
+                Ok(reading.to_owned())
+            };
+            assert_eq!(read_source_description(octets), expected, "{name}");
+        }
+        assert_eq!(lines.next(), None);
+    }
+
+    /// Whether this crate accepts a compound packet: `CompoundPacket` checks the
+    /// lengths, and `Participant` the packet type of the first packet.
+    fn accepts(octets: &[u8]) -> bool {
+        let now = Instant::new(Duration::ZERO);
+        let mut participant = Participant::<8, 1>::new(
+            now,
+            SsrcIdentifier::new(0xffff_ffff),
+            b"cname",
+            [(rtp::PayloadType::new(0).unwrap(), rtp::ClockRate::new(8000))],
+            NonZeroU32::new(1000).unwrap(),
+            28,
+        )
+        .unwrap();
+        let address = SocketAddr::from(([192, 0, 2, 1], 5005));
+        rtcp::CompoundPacket::from_bytes(octets).is_ok_and(|packet| {
+            participant
+                .handle_compound_rtcp_packet(now, address, packet)
+                .is_ok()
+        })
+    }
+
+    /// A.2 and this crate accept the same compound packets, but for padding:
+    ///
+    /// - A.2 rejects padding in the first packet. This crate accepts it. RFC 3550
+    ///   §6.4.1 says that padding MUST only be added to the last individual packet,
+    ///   which is a rule for the sender, and the first packet can be the last.
+    /// - A.2 does not look at the count of padding octets. This crate rejects a
+    ///   count that cannot be: "it will be a multiple of four", "including itself"
+    ///   (RFC 3550 §6.4.1), and the padding is part of the packet.
+    #[test]
+    fn compound_packets_that_a2_accepts() {
+        for line in include_str!("fixtures/appendix_a/compound-packets.txt").lines() {
+            let mut fields = line.split(' ');
+            let name = fields.next().unwrap();
+            let valid = fields.next().unwrap() == "valid";
+            let octets = octets(fields.next().unwrap());
+            let expected = match name {
+                "padding-in-first" | "padding-in-only" => {
+                    assert!(!valid, "{name}");
+                    true
+                }
+                "padding-count-0" | "padding-count-3" | "padding-count-12" => {
+                    assert!(valid, "{name}");
+                    false
+                }
+                _ => valid,
+            };
+            assert_eq!(accepts(&octets), expected, "{name}");
+        }
+    }
+
+    /// The payload types 72 and 73, with the marker bit, are the octets that A.2
+    /// takes for the packet type of an SR or an RR packet. This crate rejects them
+    /// without the marker bit too: RFC 3550 §12 reserves the payload types.
+    #[test]
+    fn reserved_payload_types() {
+        let reserved: Vec<u8> = include_str!("fixtures/appendix_a/reserved-payload-types.txt")
+            .lines()
+            .map(|octet| octet.parse().unwrap())
+            .collect();
+        for octet in 0..=u8::MAX {
+            let packet = [0x80, octet, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let is_reserved = reserved.contains(&(octet | 0x80));
+            assert_eq!(
+                rtp::Packet::from_bytes(&packet).err(),
+                is_reserved.then_some(rtp::Error::ReservedPayloadType),
+                "{octet}"
+            );
+        }
     }
 }

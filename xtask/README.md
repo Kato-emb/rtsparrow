@@ -67,3 +67,20 @@ cargo xtask encode <output directory>
 The values are in `xtask/src/encoder.rs`. Such a packet is evidence only together
 with what `rtpdump` reads in it. If the reading is not the values, do not commit the
 packet.
+
+## The code of RFC 3550, Appendix A
+
+The RFC has C code that reads and writes packets. It is not in this repository: the
+command takes it out of the text of the RFC, which is at
+<https://www.rfc-editor.org/rfc/rfc3550.txt>, compiles it in a temporary directory
+with `xtask/src/appendix_a/harness.c`, and runs it. It needs GCC.
+
+```sh
+# Write the files of <fixtures directory>/appendix_a, from the other fixtures too.
+cargo xtask appendix-a <text of RFC 3550> <fixtures directory>
+```
+
+The structures of the RFC are only valid on a big-endian host. The harness has GCC
+give them that byte order with `#pragma scalar_storage_order`, and does not change
+them. In the code, it puts a statement in place of the comments that stand for what
+to do about a mistake.

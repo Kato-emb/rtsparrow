@@ -1,5 +1,6 @@
 //! Makes and reads the octets of the test fixtures. See `xtask/README.md`.
 
+mod appendix_a;
 mod encoder;
 mod rtptools;
 
@@ -17,7 +18,8 @@ const USAGE: &str = "\
 usage: cargo xtask extract <dump file> <output directory>
        cargo xtask send --rtptools <directory> <description> <output file>
        cargo xtask read --rtptools <directory> <rtp|rtcp> <file>
-       cargo xtask encode <output directory>";
+       cargo xtask encode <output directory>
+       cargo xtask appendix-a <text of RFC 3550> <fixtures directory>";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -45,6 +47,7 @@ fn run() -> Result<()> {
             rtptools::read(directory.as_ref(), Protocol::Rtcp, file.as_ref())
         }
         ["encode", output] => encoder::encode(output.as_ref()),
+        ["appendix-a", rfc, fixtures] => appendix_a::run(rfc.as_ref(), fixtures.as_ref()),
         _ => Err(USAGE.into()),
     }
 }
