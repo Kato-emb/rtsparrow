@@ -234,6 +234,9 @@ mod tests {
     ///   up to 1.23 + 0.82 + 1 = 3.05 nanoseconds. Appendix A.7 calculates in
     ///   `double`, whose error grows with the interval. The tolerance is
     ///   4 nanoseconds, or 10^-12 of the interval if that is more.
+    ///
+    /// The intervals of Appendix A.7 have 12 decimals, so without the point they are in
+    /// picoseconds.
     #[test]
     fn calculated_interval_agrees_with_appendix_a7() {
         const PICOS_PER_NANO: u128 = 1_000;
@@ -248,8 +251,7 @@ mod tests {
             let avg_rtcp_size = next().parse().unwrap();
             let initial = next() == "1";
             let random = next().parse().unwrap();
-            // Not an `f64`, whose arithmetic a lint denies. The 12 decimals without the
-            // point are picoseconds.
+            // Not an `f64`, whose arithmetic a lint denies.
             let appendix_a7: u128 = next().replace('.', "").parse().unwrap();
 
             let deterministic = deterministic_calculated_interval(

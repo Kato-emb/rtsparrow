@@ -680,11 +680,12 @@ mod encoder {
 
     /// `rtpdump` reads the padding bit and the length of 6, but not how many of
     /// these 32-bit words are padding.
+    ///
+    /// The packet ends with END and three null octets, then the padding, whose last
+    /// octet is its count.
     #[test]
     fn source_description_with_padding() {
         let octets = include_bytes!("fixtures/encoder/sdes-padded.bin");
-        // END and three null octets, then the padding, whose last octet is its
-        // count.
         assert!(octets.ends_with(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]));
         let packet = only_packet(octets);
         assert_eq!(packet.packet_type, rtcp::PacketType::SOURCE_DESCRIPTION);
@@ -698,10 +699,10 @@ mod encoder {
         assert_encodes_to(octets, |buf| packet.encode_into(buf));
     }
 
+    /// The packet ends with the text of the item, then END and three null octets.
     #[test]
     fn source_description_with_unregistered_item_type() {
         let octets = include_bytes!("fixtures/encoder/sdes-unregistered-item.bin");
-        // The text, then END and three null octets.
         assert!(octets.ends_with(b"new\0\0\0\0"));
         assert_source_description(
             octets,
@@ -885,6 +886,9 @@ mod appendix_a {
     /// `bark.rtp`, where the last octet that pads the chunk is 0xc8. A.5 does not
     /// look at these octets. RFC 3550 §6.5 says that they MUST be null, which is a
     /// rule for the sender, and does not say what a receiver does if they are not.
+    ///
+    /// The first line of `sdes.txt` is the input of A.4. In the reading of `bark.rtp`, the
+    /// CNAME is `good_dog@columbia.edu`, and the NAME `nice_dog`.
     #[test]
     fn source_descriptions_that_a5_reads() {
         let packets: [(_, &[u8]); 10] = [
@@ -926,12 +930,10 @@ mod appendix_a {
                 include_bytes!("fixtures/encoder/sdes-unregistered-item.bin"),
             ),
         ];
-        // The first line is the input of A.4.
         let mut lines = include_str!("fixtures/appendix_a/sdes.txt").lines().skip(1);
         for (name, octets) in packets {
             let reading = lines.next().unwrap().strip_prefix(name).unwrap();
             let expected = if name == "bark/sr-sdes" {
-                // The CNAME is "good_dog@columbia.edu", and the NAME "nice_dog".
                 assert_eq!(
                     reading,
                     " 0x59c72 1=676f6f645f646f6740636f6c756d6269612e656475 2=6e6963655f646f67"

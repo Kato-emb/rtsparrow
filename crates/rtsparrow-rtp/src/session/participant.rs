@@ -2830,9 +2830,9 @@ mod tests {
         assert_eq!(participant.context.random, [Some(0), None]);
     }
 
+    /// T for `u32::MAX` is longer than `FIRST_INTERVAL`, so nothing is transmitted then.
     #[test]
     fn an_expiration_updates_pmembers_whether_or_not_it_transmits() {
-        // T for `u32::MAX` is longer than `FIRST_INTERVAL`.
         for (random, transmits) in [(FACTOR_ONE, true), (u32::MAX, false)] {
             let mut participant = participant::<4>();
             schedule_first(&mut participant, random);
@@ -3783,6 +3783,8 @@ mod tests {
         }
     }
 
+    /// The average size is 956 / 16 = 59.75 octets. Td is 59 * 2 / (10 * 3 / 4) = 15.73
+    /// seconds.
     #[test]
     fn the_interval_before_the_bye_packet_is_for_whole_octets() {
         let mut participant = backing_off();
@@ -3794,13 +3796,14 @@ mod tests {
         assert_eq!(leaving(&participant).avg_rtcp_size, 956);
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(LEAVE);
-        // 956 / 16 is 59.75. Td is 59 * 2 / (10 * 3 / 4) = 15.73 seconds.
         assert_eq!(
             participant.poll_timeout(),
             Some(after_leave(Duration::from_nanos(12_914_362_646)))
         );
     }
 
+    /// Td is 84 / (10 * 3 / 4) = 11.2 seconds. With a sender, it would be 84 / 10 = 8.4
+    /// seconds.
     #[test]
     fn a_sender_from_before_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
         let mut participant = reporting(51);
@@ -3812,14 +3815,13 @@ mod tests {
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(LEAVE);
         assert_eq!(participant.context.sender_count(), 1);
-        // Td is 84 / (10 * 3 / 4) = 11.2 seconds. With a sender, it would be 84 / 10 = 8.4
-        // seconds.
         assert_eq!(
             participant.poll_timeout(),
             Some(after_leave(Duration::from_nanos(9_193_275_104)))
         );
     }
 
+    /// Td is 60 / (10 * 3 / 4) = 8 seconds. With a sender, it would be 60 / 10 = 6 seconds.
     #[test]
     fn a_sender_from_after_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
         let mut participant = backing_off();
@@ -3831,8 +3833,6 @@ mod tests {
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(LEAVE);
         assert_eq!(participant.context.sender_count(), 1);
-        // Td is 60 / (10 * 3 / 4) = 8 seconds. With a sender, it would be 60 / 10 = 6
-        // seconds.
         assert_eq!(
             participant.poll_timeout(),
             Some(after_leave(Duration::from_nanos(6_566_625_074)))
@@ -4492,6 +4492,8 @@ mod tests {
         assert_eq!(joined(&participant).packet_count, 2);
     }
 
+    /// An interval is 4.27 seconds. The expiration at 12.80 seconds is more than two
+    /// intervals after the first packet, at 0, but not after the second, at 8 seconds.
     #[test]
     fn a_participant_that_keeps_sending_stays_a_sender() {
         /// Whether the participant is a sender after the timer expires at `nanos`.
@@ -4509,7 +4511,6 @@ mod tests {
         assert!(is_sender_at(&mut participant, 4_268_306_298));
         assert!(send(&mut participant, 8_000, 1000).is_some());
         assert!(is_sender_at(&mut participant, 8_536_612_596));
-        // More than two intervals after the first packet, but not after the second.
         assert!(is_sender_at(&mut participant, 12_804_918_894));
         assert!(!is_sender_at(&mut participant, 17_073_225_192));
     }
@@ -4773,6 +4774,8 @@ mod tests {
         }
     }
 
+    /// Td is 53 * 4 / (10 * 3 / 4) = 28.27 seconds for a receiver. For a sender, it is
+    /// 53 / (10 / 4) = 21.2 seconds.
     #[test]
     fn a_sender_among_many_receivers_times_out_members_after_five_intervals_of_a_receiver() {
         let mut participant = participant::<4>();
@@ -4782,8 +4785,6 @@ mod tests {
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
         assert_eq!(joined(&participant).avg_rtcp_size, 852);
 
-        // Td is 53 * 4 / (10 * 3 / 4) = 28.27 seconds for a receiver. For a sender, it is
-        // 53 / (10 / 4) = 21.2 seconds.
         participant.handle_timeout(at(141_333));
         assert_eq!(participant.context.member_count(), 5);
         participant.handle_timeout(at(141_334));
