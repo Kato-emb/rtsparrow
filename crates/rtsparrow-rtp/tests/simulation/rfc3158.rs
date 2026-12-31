@@ -30,13 +30,13 @@ fn seconds(numerator: u64, denominator: u32) -> Duration {
         .unwrap()
 }
 
-fn times(duration: Duration, factor: u32) -> Duration {
+pub(super) fn times(duration: Duration, factor: u32) -> Duration {
     duration.checked_mul(factor).unwrap()
 }
 
 /// `deterministic` / (2 (e - 1.5)): the shortest interval with that deterministic interval.
 /// The longest is 3 times as long.
-fn shortest(deterministic: Duration) -> Duration {
+pub(super) fn shortest(deterministic: Duration) -> Duration {
     // Not 1.21828, the constant of RFC 3550 §6.3.1: with fewer digits than the participant
     // uses, the limit would be about 80 microseconds too high for an interval of 51 seconds.
     let nanos = deterministic.as_nanos().saturating_mul(1_000_000_000) / (2 * 1_218_281_828);
@@ -44,7 +44,7 @@ fn shortest(deterministic: Duration) -> Duration {
 }
 
 #[track_caller]
-fn assert_within(seed: u64, value: Duration, least: Duration, most: Duration) {
+pub(super) fn assert_within(seed: u64, value: Duration, least: Duration, most: Duration) {
     assert!(
         (least..=most).contains(&value),
         "seed {seed}: {value:?} is not from {least:?} to {most:?}"
@@ -53,7 +53,7 @@ fn assert_within(seed: u64, value: Duration, least: Duration, most: Duration) {
 
 /// Whether `octets` are a receiver report without blocks and the CNAME of the participant,
 /// both with `ssrc`, and then, if `goodbye`, a BYE packet with `ssrc`.
-fn is_report(octets: &[u8], ssrc: SsrcIdentifier, goodbye: bool) -> bool {
+pub(super) fn is_report(octets: &[u8], ssrc: SsrcIdentifier, goodbye: bool) -> bool {
     let compound = rtcp::CompoundPacket::from_bytes(octets).unwrap();
     let mut packets = compound.iter();
     let report = rtcp::ReceiverReport::try_from(packets.next().unwrap()).unwrap();

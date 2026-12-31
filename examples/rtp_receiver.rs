@@ -9,8 +9,9 @@
 //! packet then, unless it has sent no RTCP packet before.
 //!
 //! It ends on time only if the reader of its output keeps up: it waits for the output, a pipe
-//! for example, before it does anything else. In a session of more than 50 members, it also
-//! waits before it sends the BYE packet (RFC 3550 §6.3.7).
+//! for example, before it does anything else. In a session of more than 50 members, or once
+//! there were more than 64 other sources at a time, it also waits before it sends the BYE packet
+//! (RFC 3550 §6.3.7).
 //!
 //! An error of a socket ends it early. If the system refuses to send to the remote address, that
 //! is at the first RTCP packet, about 1 to 3 seconds after the start. An error of the output ends

@@ -33,8 +33,8 @@
 //! which ends with a BYE packet, and that the participant then has no output any more,
 //! whatever the records after that are.
 //!
-//! The backoff before a BYE packet is not reached: it needs more than 50 members, and
-//! the member table is smaller. The unit tests cover it.
+//! The backoff before a BYE packet is reached once there was a source for which the member
+//! table had no room.
 //!
 //! The input is a sequence of records: one octet that selects the kind, one octet
 //! that selects the host of the source transport address, one octet with the
