@@ -289,6 +289,98 @@ mod tests {
         }
     }
 
+    /// A participant that joins at 0, when the wallclock is `wallclock`, and sends an RTP packet
+    /// every 20 milliseconds before `end_ms`. Nothing that it has to transmit is written. At
+    /// 2,000 milliseconds, `event` happens.
+    ///
+    /// The time from `poll_timeout` has never passed, so an application can sleep until then.
+    fn sender_without_transmission(
+        wallclock: ntp::Timestamp,
+        end_ms: u64,
+        event: fn(&mut Participant<4, 2>),
+    ) -> Participant<4, 2> {
+        let mut participant = participant();
+        participant.handle_wallclock(at(0), wallclock);
+        for (now_ms, timestamp) in (0..end_ms).step_by(20).zip((0..).step_by(160)) {
+            while participant.poll_random() {
+                participant.handle_random(1 << 31);
+            }
+            if now_ms == 2_000 {
+                event(&mut participant);
+            }
+            let now = at(now_ms);
+            participant.send_rtp_packet(now, Timestamp::new(timestamp), now, CLOCK_RATE, 160);
+            participant.handle_timeout(now);
+            assert!(participant.poll_timeout().is_none_or(|next| next > now));
+        }
+        participant
+    }
+
+    /// The packet types in the next compound RTCP packet, and the NTP timestamp of the sender
+    /// report that it starts with.
+    fn transmit_sender_report(
+        participant: &mut Participant<4, 2>,
+    ) -> (Vec<rtcp::PacketType>, ntp::Timestamp) {
+        let mut buf = [0; 1_500];
+        let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+        let compound = rtcp::CompoundPacket::from_bytes(buf.get(..len).unwrap()).unwrap();
+        let report = rtcp::SenderReport::try_from(compound.iter().next().unwrap()).unwrap();
+        let packet_types = compound.iter().map(|packet| packet.packet_type).collect();
+        (packet_types, report.sender_info.ntp_timestamp)
+    }
+
+    /// A sender "SHOULD NOT generate sender reports containing an originating NTP timestamp in
+    /// the vicinity of a positive leap second" (RFC 7164 §5.1), which is from 23:59:59 to
+    /// 00:00:00 UTC (RFC 7164 §5). How to avoid that is not from the RFC: it is what
+    /// `Participant::handle_wallclock` promises.
+    ///
+    /// The leap second is that of Table 1 in RFC 7164. The participant joins at 23:59:57.5, so
+    /// the two seconds are from 1,500 to 3,500 milliseconds. In them, a report becomes due,
+    /// the participant leaves, or its SSRC identifier collides. Written in them, the sender
+    /// report is from 23:59:59. Written as `handle_wallclock` says, it is from the new
+    /// reading, 00:00:00.
+    #[test]
+    fn a_sender_report_can_wait_until_a_leap_second_is_over() {
+        /// 2012-07-01 00:00:00 UTC.
+        const MIDNIGHT: u32 = 3_550_089_600;
+        const JOINING: ntp::Timestamp = ntp::Timestamp::new(MIDNIGHT - 3, 1 << 31);
+        const REPORT: [rtcp::PacketType; 2] = [
+            rtcp::PacketType::SENDER_REPORT,
+            rtcp::PacketType::SOURCE_DESCRIPTION,
+        ];
+        const REPORT_AND_BYE: [rtcp::PacketType; 3] = [
+            rtcp::PacketType::SENDER_REPORT,
+            rtcp::PacketType::SOURCE_DESCRIPTION,
+            rtcp::PacketType::GOODBYE,
+        ];
+
+        let nothing: fn(&mut Participant<4, 2>) = |_| {};
+        let leave: fn(&mut Participant<4, 2>) = |participant| participant.leave(at(2_000));
+        let collide: fn(&mut Participant<4, 2>) = |participant| {
+            receive_packets(participant, [(2_000, (100, PCMU, 10, 0))]);
+            participant.handle_ssrc(SsrcIdentifier::new(101));
+        };
+        for (event, packet_types) in [
+            (nothing, REPORT.as_slice()),
+            (leave, &REPORT_AND_BYE),
+            (collide, &REPORT_AND_BYE),
+        ] {
+            let mut hasty = sender_without_transmission(JOINING, 2_100, event);
+            let (early_packet_types, early) = transmit_sender_report(&mut hasty);
+            assert_eq!(early_packet_types, packet_types);
+            assert_eq!(early.seconds(), MIDNIGHT - 1);
+
+            let midnight = ntp::Timestamp::new(MIDNIGHT, 0);
+            let mut participant = sender_without_transmission(JOINING, 3_500, event);
+            participant.handle_wallclock(at(3_500), midnight);
+            participant.handle_timeout(at(3_500));
+            assert_eq!(
+                transmit_sender_report(&mut participant),
+                (packet_types.to_vec(), midnight)
+            );
+        }
+    }
+
     /// The report is at 2,052.07 milliseconds, so its RTP timestamp is
     /// 640 + (2,052.07 - 80) * 8 = 16,416.
     #[test]

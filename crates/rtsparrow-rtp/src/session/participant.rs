@@ -597,7 +597,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     ///    seconds are the period to avoid in RFC 7164 §5. Keep passing the inputs.
     /// 2. Then pass a new reading, call [`handle_timeout`](Self::handle_timeout), and only
     ///    after that [`poll_transmit`](Self::poll_transmit). A report that has become due in
-    ///    the meantime is written with the time of that
+    ///    the meantime, with a BYE packet or without one, is written with the time of that
     ///    [`handle_timeout`](Self::handle_timeout).
     pub fn handle_wallclock(&mut self, at: Instant, wallclock: ntp::Timestamp) {
         match self.state {
