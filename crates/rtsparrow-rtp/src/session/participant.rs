@@ -1424,7 +1424,11 @@ impl Joined {
     ) -> Self {
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
-            div_packet_size(compound, context.lower_layer_header_size),
+            div_packet_size(
+                compound,
+                context.lower_layer_header_size,
+                reporting_source_count(compound),
+            ),
         );
         self.reverse_reconsideration(context.member_count(), arrival)
     }
@@ -1799,6 +1803,13 @@ impl Leaving {
         (State::Leaving(self), received)
     }
 
+    /// Counts the BYE packets in `compound` and their size (RFC 3550 §6.3.7).
+    ///
+    /// The size is divided by the number of sources that report (RFC 8108 §5.3.1), but by no
+    /// more than the number of BYE packets. That limit is a decision of this crate. RFC 3550
+    /// §6.3.7 adds one member for each BYE packet, not for each source in it, so the size that
+    /// is counted for these members is never less than that of the packet. Where this differs
+    /// from RFC 8108, the wait before the BYE packet is longer, not shorter.
     fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
         mut self,
         context: &mut Context<N, P>,
@@ -1820,15 +1831,17 @@ impl Leaving {
             // this participant has not sent its BYE packet yet, so each one that arrives is
             // from another participant.
             .count();
+        let goodbyes = u32::try_from(goodbyes).unwrap_or(u32::MAX);
         // Not for every compound packet: "avg_rtcp_size is updated only for received BYE
         // packets" (RFC 3550 §6.3.7).
         if goodbyes > 0 {
-            self.members = self
-                .members
-                .saturating_add(u32::try_from(goodbyes).unwrap_or(u32::MAX));
+            self.members = self.members.saturating_add(goodbyes);
+            // Not by the number of sources that report alone: one BYE packet can list all of
+            // them, and the wait would then be too short for the octets that were sent.
+            let divisor = reporting_source_count(compound).min(goodbyes);
             self.avg_rtcp_size = updated_avg_rtcp_size(
                 self.avg_rtcp_size,
-                div_packet_size(compound, context.lower_layer_header_size),
+                div_packet_size(compound, context.lower_layer_header_size, divisor),
             );
         }
         self
@@ -2030,16 +2043,16 @@ fn packet_size(len: usize, lower_layer_header_size: u16) -> u32 {
         .saturating_add(u32::from(lower_layer_header_size))
 }
 
-/// The size of a received compound RTCP packet "divided by the number of SSRCs reporting in
-/// that compound packet" (RFC 8108 §5.3.1), with the lower-layer headers.
+/// The size of a received compound RTCP packet with the lower-layer headers, divided by
+/// `divisor`: in RFC 8108 §5.3.1, the [`reporting_source_count`].
 ///
 /// Rounded up, which RFC 8108 leaves open. The average is then never smaller than that of the
 /// formula, like with the other rounding in [`updated_avg_rtcp_size`]: a smaller one would make
 /// the calculated interval too short.
-fn div_packet_size(compound: &CompoundPacket, lower_layer_header_size: u16) -> u32 {
+fn div_packet_size(compound: &CompoundPacket, lower_layer_header_size: u16, divisor: u32) -> u32 {
     let size = packet_size(compound.as_bytes().len(), lower_layer_header_size);
-    // Not the count alone, which is zero if every report is malformed.
-    size.div_ceil(reporting_source_count(compound).max(1))
+    // Not `divisor` alone, which is zero if every report is malformed.
+    size.div_ceil(divisor.max(1))
 }
 
 /// "The number of different SSRCs that are the source of SR or RR RTCP packets within the
@@ -4124,9 +4137,9 @@ mod tests {
         }
     }
 
-    /// Three sources leave in one compound packet of 84 octets. RFC 3550 §6.3.7 says which packets
-    /// change the average size then, those with a BYE packet, and RFC 8108 §5.3.1 by how much:
-    /// (84 + 28) / 3 = 37.3, rounded up.
+    /// Three sources leave in one compound packet of 84 octets, with a BYE packet each. RFC 3550
+    /// §6.3.7 says which packets change the average size then, those with a BYE packet, and
+    /// RFC 8108 §5.3.1 by how much: (84 + 28) / 3 = 37.3, rounded up.
     #[test]
     fn the_average_size_while_leaving_is_for_each_source_that_reports() {
         let mut participant = backing_off();
@@ -4151,6 +4164,50 @@ mod tests {
                 ..before
             }
         );
+    }
+
+    /// The size is not divided by more than the number of BYE packets, each of which adds one
+    /// member. This is a decision of this crate: RFC 8108 §5.3.1 would divide the first three
+    /// sizes by 5. The reports of five sources take 100 octets, and a BYE packet takes 4 and 4
+    /// more for each of its sources.
+    ///
+    /// In the last packet, a mixer with one report forwards three BYE packets. There, the number
+    /// of sources that report is the smaller one.
+    #[test]
+    fn the_average_size_while_leaving_is_divided_by_at_most_the_number_of_bye_packets() {
+        let (two, three, four) = ([0, 0, 0, 2], [0, 0, 0, 3], [0, 0, 0, 4]);
+        let all = [0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6];
+        let packets: [(_, &[&[u8]], _, _, _); 4] = [
+            (2..=6, &[&all], 124, 2, 152),
+            (2..=6, &[&two], 108, 2, 136),
+            (2..=6, &[&two, &three], 116, 3, 72),
+            (1..=1, &[&two, &three, &four], 44, 4, 72),
+        ];
+        for (reports, goodbyes, len, members, div_packet_size) in packets {
+            let mut compound = CompoundBuf::new();
+            for ssrc in reports {
+                compound = compound
+                    .with(&receiver_report(ssrc))
+                    .with(&SourceDescription {
+                        chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
+                    });
+            }
+            for sources in goodbyes {
+                compound = compound.with(&goodbye(sources));
+            }
+            assert_eq!(compound.octets().len(), len);
+            let mut participant = backing_off();
+            let before = leaving(&participant);
+            receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+            assert_eq!(
+                leaving(&participant),
+                Leaving {
+                    members,
+                    avg_rtcp_size: 960 - 60 + div_packet_size,
+                    ..before
+                }
+            );
+        }
     }
 
     /// A BYE packet counts also if the SSRC sample does not have its source (RFC 3550 §6.3.7).
