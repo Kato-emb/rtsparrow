@@ -3977,6 +3977,33 @@ mod tests {
         }
     }
 
+    /// A BYE packet counts also if the SSRC sample does not have its source (RFC 3550 §6.3.7).
+    /// The first of the 256 sources has the only place in the table, and the sample has at most
+    /// 192 of the other 255.
+    #[test]
+    fn bye_packets_count_whether_or_not_their_source_is_in_the_sample() {
+        let mut participant = participant::<1>();
+        let clock_rate = ClockRate::new(90_000);
+        participant.send_rtp_packet(at(0), Timestamp::new(0), at(0), clock_rate, 2);
+        let report = |low: u8| {
+            let ssrc = 0x100 | u32::from(low);
+            CompoundBuf::new()
+                .with(&receiver_report(ssrc))
+                .with(&SourceDescription {
+                    chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
+                })
+        };
+        for low in 0..=u8::MAX {
+            receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &report(low));
+        }
+        participant.leave(at(100));
+        for (low, members) in (0..=u8::MAX).zip(2..) {
+            let compound = report(low).with(&goodbye(&[0, 0, 1, low]));
+            receive_rtcp(&mut participant, 100, RTCP_ADDRESS_A, &compound);
+            assert_eq!(leaving(&participant).members, members);
+        }
+    }
+
     /// The average size is 956 / 16 = 59.75 octets. Td is 59 * 2 / (10 * 3 / 4) = 15.73
     /// seconds.
     #[test]
