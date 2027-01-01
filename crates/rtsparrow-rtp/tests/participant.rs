@@ -19,6 +19,10 @@ mod tests {
     const PCMA: u8 = 8;
     const CLOCK_RATE: rtp::ClockRate = rtp::ClockRate::new(8_000);
 
+    /// A dynamic payload type of 16,000 Hz.
+    const WIDEBAND: u8 = 96;
+    const WIDEBAND_CLOCK_RATE: rtp::ClockRate = rtp::ClockRate::new(16_000);
+
     const fn address(host: u8) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, host)), 5004)
     }
@@ -29,11 +33,16 @@ mod tests {
 
     /// A participant that joins at 0.
     fn participant() -> Participant<4, 2> {
+        participant_with([(PCMU, CLOCK_RATE), (PCMA, CLOCK_RATE)])
+    }
+
+    /// A participant that joins at 0 and understands `payload_types`.
+    fn participant_with(payload_types: [(u8, rtp::ClockRate); 2]) -> Participant<4, 2> {
         Participant::new(
             at(0),
             SsrcIdentifier::new(100),
             b"a@b",
-            [PCMU, PCMA].map(|value| (PayloadType::new(value).unwrap(), CLOCK_RATE)),
+            payload_types.map(|(value, rate)| (PayloadType::new(value).unwrap(), rate)),
             NonZeroU32::new(4_000).unwrap(),
             28,
         )
@@ -62,6 +71,20 @@ mod tests {
         participant.handle_rtp_packet(at(arrival_ms), from, &packet)
     }
 
+    /// Passes packets from `ADDRESS_A` to the participant, which accepts them. Each is its
+    /// arrival time in milliseconds and the packet that [`receive_rtp`] takes.
+    fn receive_packets<const N: usize>(
+        participant: &mut Participant<4, 2>,
+        packets: [(u64, (u32, u8, u16, u32)); N],
+    ) {
+        for (arrival_ms, packet) in packets {
+            assert_eq!(
+                receive_rtp(participant, arrival_ms, ADDRESS_A, packet),
+                Ok(())
+            );
+        }
+    }
+
     /// Passes PCMU packets of the source `ssrc` from `ADDRESS_A` to the participant, which
     /// accepts them. Each packet is its arrival time in milliseconds, sequence number and
     /// RTP timestamp.
@@ -70,13 +93,10 @@ mod tests {
         ssrc: u32,
         packets: [(u64, u16, u32); N],
     ) {
-        for (arrival_ms, sequence_number, timestamp) in packets {
-            let packet = (ssrc, PCMU, sequence_number, timestamp);
-            assert_eq!(
-                receive_rtp(participant, arrival_ms, ADDRESS_A, packet),
-                Ok(())
-            );
-        }
+        let packets = packets.map(|(arrival_ms, sequence_number, timestamp)| {
+            (arrival_ms, (ssrc, PCMU, sequence_number, timestamp))
+        });
+        receive_packets(participant, packets);
     }
 
     /// Passes a compound packet with a sender report and a CNAME to the participant. The CNAME
@@ -88,31 +108,52 @@ mod tests {
         ssrc: u32,
         ntp_timestamp: ntp::Timestamp,
     ) {
-        let report = rtcp::SenderReport {
-            ssrc: SsrcIdentifier::new(ssrc),
-            sender_info: rtcp::SenderInformation {
-                ntp_timestamp,
-                rtp_timestamp: Timestamp::new(0),
-                packet_count: 0,
-                octet_count: 0,
-            },
-            report_blocks: rtcp::ReportBlocks::EMPTY,
-            extension: &[],
-        };
-        let cname = from.ip().to_string();
-        let mut chunks = rtcp::SdesChunksBuf::<16>::new();
-        let item = rtcp::SdesItem {
-            item_type: rtcp::SdesItemType::CANONICAL_NAME,
-            text: cname.as_bytes(),
-        };
-        chunks.push(report.ssrc, [item]).unwrap();
-        let description = rtcp::SourceDescription { chunks: &chunks };
+        receive_sender_reports(participant, arrival_ms, from, &[(ssrc, 0)], ntp_timestamp);
+    }
 
-        let mut buf = [0; 48];
-        let (first, second) = buf.split_at_mut(28);
-        assert_eq!(report.encode_into(first), Ok(28));
-        assert_eq!(description.encode_into(second), Ok(20));
-        let compound = rtcp::CompoundPacket::from_bytes(&buf).unwrap();
+    /// The same with several sender reports, all of `ntp_timestamp`. Each is its SSRC
+    /// identifier and RTP timestamp. Reports of the same source follow each other.
+    fn receive_sender_reports(
+        participant: &mut Participant<4, 2>,
+        arrival_ms: u64,
+        from: SocketAddr,
+        reports: &[(u32, u32)],
+        ntp_timestamp: ntp::Timestamp,
+    ) {
+        let mut buf = [0; 64];
+        let mut octets = Vec::new();
+        for &(ssrc, rtp_timestamp) in reports {
+            let report = rtcp::SenderReport {
+                ssrc: SsrcIdentifier::new(ssrc),
+                sender_info: rtcp::SenderInformation {
+                    ntp_timestamp,
+                    rtp_timestamp: Timestamp::new(rtp_timestamp),
+                    packet_count: 0,
+                    octet_count: 0,
+                },
+                report_blocks: rtcp::ReportBlocks::EMPTY,
+                extension: &[],
+            };
+            let len = report.encode_into(&mut buf).unwrap();
+            octets.extend_from_slice(buf.get(..len).unwrap());
+        }
+
+        let cname = from.ip().to_string();
+        let mut sources: Vec<_> = reports.iter().map(|&(ssrc, _)| ssrc).collect();
+        sources.dedup();
+        let mut chunks = rtcp::SdesChunksBuf::<32>::new();
+        for ssrc in sources {
+            let item = rtcp::SdesItem {
+                item_type: rtcp::SdesItemType::CANONICAL_NAME,
+                text: cname.as_bytes(),
+            };
+            chunks.push(SsrcIdentifier::new(ssrc), [item]).unwrap();
+        }
+        let description = rtcp::SourceDescription { chunks: &chunks };
+        let len = description.encode_into(&mut buf).unwrap();
+        octets.extend_from_slice(buf.get(..len).unwrap());
+
+        let compound = rtcp::CompoundPacket::from_bytes(&octets).unwrap();
         assert_eq!(
             participant.handle_compound_rtcp_packet(at(arrival_ms), from, compound),
             Ok(())
@@ -135,13 +176,16 @@ mod tests {
         }
     }
 
-    /// The only reception report block in the receiver report that `octets` start with.
-    fn only_report_block(octets: &[u8]) -> rtcp::ReportBlock {
+    /// The reception report blocks in the receiver report that `octets` start with.
+    fn report_blocks(octets: &[u8]) -> Vec<rtcp::ReportBlock> {
         let compound = rtcp::CompoundPacket::from_bytes(octets).unwrap();
         let report = rtcp::ReceiverReport::try_from(compound.iter().next().unwrap()).unwrap();
-        let mut blocks = report.report_blocks.iter();
-        let block = blocks.next().unwrap();
-        assert_eq!(blocks.next(), None);
+        report.report_blocks.iter().collect()
+    }
+
+    /// The only reception report block in the receiver report that `octets` start with.
+    fn only_report_block(octets: &[u8]) -> rtcp::ReportBlock {
+        let [block] = report_blocks(octets).try_into().unwrap();
         block
     }
 
@@ -176,6 +220,73 @@ mod tests {
         }
         let report = next_report(&mut participant, 80);
         assert_eq!(only_report_block(&report), block_without_loss(1, 14));
+    }
+
+    /// The packets are those of Table 4 in RFC 7160 Appendix A, from a source that changes its
+    /// clock rate twice. They arrive one day after the epoch of the arrival times. The jitter
+    /// is the last value of the column "Average jitter", which is zero.
+    #[test]
+    fn a_source_can_change_its_clock_rate_without_jitter() {
+        let mut participant =
+            participant_with([(PCMU, CLOCK_RATE), (WIDEBAND, WIDEBAND_CLOCK_RATE)]);
+        receive_packets(
+            &mut participant,
+            [
+                (86_400_100, (1, PCMU, 10, 0)),
+                (86_400_120, (1, PCMU, 11, 160)),
+                (86_400_140, (1, PCMU, 12, 320)),
+                (86_400_160, (1, PCMU, 13, 480)),
+                (86_400_180, (1, WIDEBAND, 14, 640)),
+                (86_400_200, (1, WIDEBAND, 15, 960)),
+                (86_400_220, (1, WIDEBAND, 16, 1_280)),
+                (86_400_240, (1, PCMU, 17, 1_600)),
+                (86_400_260, (1, PCMU, 18, 1_760)),
+            ],
+        );
+        let report = next_report(&mut participant, 86_400_260);
+        assert_eq!(only_report_block(&report), block_without_loss(1, 18));
+    }
+
+    /// "An RTP Receiver MUST be able to handle a compound RTCP packet with multiple SR
+    /// packets" (RFC 7160 §4.3).
+    ///
+    /// The first compound packet is that of a sender which has changed its clock rate, and
+    /// its SSRC identifier with it: the sender report with the current clock rate, then the
+    /// one with the clock rate before (RFC 7160 §4.1). Each source gets the LSR field from
+    /// its own report.
+    ///
+    /// In the second one, the sender has kept its SSRC identifier. The NTP timestamp is the
+    /// time "when this report was sent" (RFC 3550 §6.4.1), so it is the same in both
+    /// reports, and the LSR field does not depend on which one it is from.
+    ///
+    /// The participant reports 1.05207 seconds after the compound packet arrived, which is
+    /// 68,948 units of 1/65536 seconds.
+    #[test]
+    fn a_compound_packet_can_have_two_sender_reports() {
+        let ntp_timestamp = ntp::Timestamp::new(0x1234_5678, 0x9abc_def0);
+        for (second_source, sources) in [(2, [1, 2].as_slice()), (1, &[1])] {
+            let mut participant =
+                participant_with([(PCMU, CLOCK_RATE), (WIDEBAND, WIDEBAND_CLOCK_RATE)]);
+            receive_packets(
+                &mut participant,
+                [
+                    (0, (1, PCMU, 10, 0)),
+                    (20, (1, PCMU, 11, 160)),
+                    (40, (second_source, WIDEBAND, 12, 320)),
+                    (60, (second_source, WIDEBAND, 13, 640)),
+                ],
+            );
+            let reports = [(second_source, 15_680), (1, 8_000)];
+            receive_sender_reports(&mut participant, 1_000, ADDRESS_A, &reports, ntp_timestamp);
+
+            let blocks = report_blocks(&next_report(&mut participant, 1_000));
+            assert_eq!(blocks.len(), sources.len());
+            for (block, &source) in blocks.iter().zip(sources) {
+                assert_eq!(block.ssrc, SsrcIdentifier::new(source));
+                assert_eq!(block.last_sr, ntp::CompactTimestamp::new(0x5678_9abc));
+                assert_eq!(block.delay_since_last_sr, ntp::CompactDuration::new(68_948));
+            }
+        }
     }
 
     /// The report is at 2,052.07 milliseconds, so its RTP timestamp is
