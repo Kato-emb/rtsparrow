@@ -350,6 +350,14 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// sender reports, which receivers use to synchronize streams, is calculated from
     /// them (RFC 3550 §6.4.1). If the sampling instant is not known, pass `now`.
     ///
+    /// Pass the same `clock_rate` every time: an RTP sender "MUST use a different SSRC for
+    /// each different clock rate" (RFC 7160 §4.1). The participant does not check this. To
+    /// send with another clock rate, [`leave`](Self::leave) the session, and join it again
+    /// as a new participant with a new SSRC identifier. That does not follow all of
+    /// RFC 7160 §4.1: the next compound RTCP packet must then also have a sender report for
+    /// the clock rate before, to accelerate lip synchronization, and the one of the new
+    /// participant does not.
+    ///
     /// `payload_len` is the number of payload octets, "not including header or padding"
     /// (RFC 3550 §6.4.1).
     ///
@@ -576,6 +584,21 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// (RFC 3550 §6.4.1).
     ///
     /// Does nothing once the participant has left the session.
+    ///
+    /// # Leap seconds
+    ///
+    /// If the wallclock has leap seconds, like UTC, a sender "SHOULD NOT generate sender
+    /// reports containing an originating NTP timestamp in the vicinity of a positive leap
+    /// second" (RFC 7164 §5.1). The participant does not know when that is. To keep it from
+    /// writing such a report:
+    ///
+    /// 1. Do not call [`poll_transmit`](Self::poll_transmit) from 23:59:59 UTC, the second
+    ///    before the leap second, until 00:00:00 UTC, the end of the leap second. These two
+    ///    seconds are the period to avoid in RFC 7164 §5. Keep passing the inputs.
+    /// 2. Then pass a new reading, call [`handle_timeout`](Self::handle_timeout), and only
+    ///    after that [`poll_transmit`](Self::poll_transmit). A report that has become due in
+    ///    the meantime, with a BYE packet or without one, is written with the time of that
+    ///    [`handle_timeout`](Self::handle_timeout).
     pub fn handle_wallclock(&mut self, at: Instant, wallclock: ntp::Timestamp) {
         match self.state {
             State::Joined(_) | State::AwaitingSsrc(_) | State::Leaving(_) => {
@@ -740,6 +763,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// and after [`handle_ssrc`](Self::handle_ssrc).
     /// There is no argument for the time of transmission: it is that of the last
     /// input, not counting packets that were ignored or were an error.
+    /// [`handle_wallclock`](Self::handle_wallclock) says when to wait because of a leap
+    /// second.
     ///
     /// The compound packet is a report and an SDES packet with the CNAME of the
     /// participant (RFC 3550 §6.1). The report is a sender report if the participant has
