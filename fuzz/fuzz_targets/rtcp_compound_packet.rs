@@ -14,7 +14,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtcp::{
+use rtsparrow_rtp_proto::rtcp::{
     ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, Packet, ReceiverReport,
     SdesChunksBuf, SdesPrivateExtension, SenderReport, SourceDescription,
 };

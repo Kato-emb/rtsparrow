@@ -6,9 +6,9 @@ mod tests {
     use core::num::NonZeroU32;
     use core::time::Duration;
 
-    use rtsparrow_rtp::rtp::{CsrcList, PayloadType, SequenceNumber, Timestamp};
-    use rtsparrow_rtp::session::{self, Instant, Participant};
-    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+    use rtsparrow_rtp_proto::rtp::{CsrcList, PayloadType, SequenceNumber, Timestamp};
+    use rtsparrow_rtp_proto::session::{self, Instant, Participant};
+    use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
     const ADDRESS_A: SocketAddr = address(1);
     const ADDRESS_B: SocketAddr = address(2);

@@ -1,10 +1,10 @@
-//! The packets that the encoder of `rtsparrow-rtp` makes.
+//! The packets that the encoder of `rtsparrow-rtp-proto` makes.
 //!
 //! This is the only module that uses the crate under test.
 
 use std::{fs, path::Path};
 
-use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
 use crate::{Result, at};
 

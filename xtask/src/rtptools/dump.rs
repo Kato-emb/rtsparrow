@@ -31,7 +31,7 @@ pub(crate) fn parse(dump: &[u8]) -> Result<Vec<(Protocol, &[u8])>> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "`codec` is private to `rtsparrow-rtp`, and the evidence must not depend on it"
+    reason = "`codec` is private to `rtsparrow-rtp-proto`, and the evidence must not depend on it"
 )]
 fn split_packet(rest: &[u8]) -> Option<(Protocol, &[u8], &[u8])> {
     let ([l0, l1, p0, p1, ..], rest) = rest.split_first_chunk::<PACKET_HEADER_LEN>()?;
@@ -53,7 +53,7 @@ fn split_packet(rest: &[u8]) -> Option<(Protocol, &[u8], &[u8])> {
 /// A dump file of one packet, at time zero.
 #[expect(
     clippy::disallowed_methods,
-    reason = "`codec` is private to `rtsparrow-rtp`, and the evidence must not depend on it"
+    reason = "`codec` is private to `rtsparrow-rtp-proto`, and the evidence must not depend on it"
 )]
 pub(crate) fn build(protocol: Protocol, octets: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(octets.len().saturating_add(PACKET_HEADER_LEN))?;

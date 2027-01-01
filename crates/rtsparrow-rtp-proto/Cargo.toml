@@ -1,5 +1,5 @@
 [package]
-name = "rtsparrow-rtp"
+name = "rtsparrow-rtp-proto"
 version = "0.0.0"
 publish = false
 edition.workspace = true

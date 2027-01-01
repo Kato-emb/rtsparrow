@@ -13,4 +13,4 @@ workspace = true
 [dependencies]
 # Without `alloc`: Cargo would turn it on for the tests of the workspace too, and
 # `cargo test` would no longer test the crate without it.
-rtsparrow-rtp = { path = "../crates/rtsparrow-rtp" }
+rtsparrow-rtp-proto = { path = "../crates/rtsparrow-rtp-proto" }

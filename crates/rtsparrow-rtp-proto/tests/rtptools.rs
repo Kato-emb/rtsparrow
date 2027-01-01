@@ -9,7 +9,7 @@
 //! The elements of a list are compared one by one, because comparing two lists
 //! compares their octets, and does not decode the elements.
 
-use rtsparrow_rtp::rtp;
+use rtsparrow_rtp_proto::rtp;
 
 /// Checks that `octets` decode to `expected`, that its payload is the `data` of
 /// `reading`, and that it encodes to `octets`.
@@ -35,7 +35,7 @@ fn assert_rtp_packet<const N: usize>(octets: &[u8; N], reading: &str, expected: 
 
 #[cfg(test)]
 mod rtcp_helpers {
-    use rtsparrow_rtp::{SsrcIdentifier, rtcp};
+    use rtsparrow_rtp_proto::{SsrcIdentifier, rtcp};
 
     /// The packet that `octets` are, with nothing after it.
     #[track_caller]
@@ -161,7 +161,7 @@ mod rtcp_helpers {
 
 #[cfg(test)]
 mod bark {
-    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+    use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
     use super::assert_rtp_packet;
 
@@ -257,7 +257,7 @@ mod bark {
 
 #[cfg(test)]
 mod rtpsend {
-    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+    use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
     use super::{
         assert_rtp_packet,
@@ -621,7 +621,7 @@ mod rtpsend {
 /// from the layout in RFC 3550.
 #[cfg(test)]
 mod encoder {
-    use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+    use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
     use super::rtcp_helpers::{
         assert_chunks, assert_encodes_to, assert_goodbye, assert_source_description, only_packet,
@@ -742,7 +742,7 @@ mod appendix_a {
     use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
     use std::fmt::Write;
 
-    use rtsparrow_rtp::{
+    use rtsparrow_rtp_proto::{
         SsrcIdentifier, ntp, rtcp, rtp,
         session::{Instant, Participant},
     };

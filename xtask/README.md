@@ -55,7 +55,7 @@ too, because on a little-endian host both programs have the same error in two
 fields: the CSRC identifiers, which are in host byte order, and the first octet of
 the cumulative number of packets lost.
 
-## The encoder of `rtsparrow-rtp`
+## The encoder of `rtsparrow-rtp-proto`
 
 For what `rtpsend` cannot make, the encoder of this repository makes the packet:
 

@@ -10,9 +10,9 @@ use std::num::NonZeroU32;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rtsparrow_rtp::rtp::{self, ClockRate, PayloadType};
-use rtsparrow_rtp::session::{Instant, Participant};
-use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp};
+use rtsparrow_rtp_proto::rtp::{self, ClockRate, PayloadType};
+use rtsparrow_rtp_proto::session::{Instant, Participant};
+use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp};
 
 pub(crate) const PCMU: PayloadType = PayloadType::new(0).unwrap();
 pub(crate) const CLOCK_RATE: ClockRate = ClockRate::new(8_000);

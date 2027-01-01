@@ -38,7 +38,7 @@ Made on 2026-12-31. From the root of the repository, with `$RTPTOOLS` the
 directory of the build that `xtask/README.md` describes:
 
 ```sh
-encoder=crates/rtsparrow-rtp/tests/fixtures/encoder
+encoder=crates/rtsparrow-rtp-proto/tests/fixtures/encoder
 cargo xtask encode $encoder
 for packet in $encoder/*.bin; do
     cargo xtask read --rtptools "$RTPTOOLS" rtcp $packet > ${packet%.bin}.rtpdump.txt
