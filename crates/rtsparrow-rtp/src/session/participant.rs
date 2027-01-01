@@ -2226,6 +2226,13 @@ mod tests {
             self
         }
 
+        /// Appends a receiver report and an SDES packet with a CNAME, both with `ssrc`.
+        fn with_report_of(self, ssrc: u32) -> Self {
+            self.with(&receiver_report(ssrc)).with(&SourceDescription {
+                chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
+            })
+        }
+
         fn octets(&self) -> &[u8] {
             self.buf.get(..self.len).unwrap()
         }
@@ -4147,12 +4154,7 @@ mod tests {
         assert_eq!(before.avg_rtcp_size, 960);
         let mut compound = CompoundBuf::new();
         for (ssrc, source) in [(2, [0, 0, 0, 2]), (3, [0, 0, 0, 3]), (4, [0, 0, 0, 4])] {
-            compound = compound
-                .with(&receiver_report(ssrc))
-                .with(&SourceDescription {
-                    chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
-                })
-                .with(&goodbye(&source));
+            compound = compound.with_report_of(ssrc).with(&goodbye(&source));
         }
         assert_eq!(compound.octets().len(), 84);
         receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
@@ -4186,11 +4188,7 @@ mod tests {
         for (reports, goodbyes, len, members, div_packet_size) in packets {
             let mut compound = CompoundBuf::new();
             for ssrc in reports {
-                compound = compound
-                    .with(&receiver_report(ssrc))
-                    .with(&SourceDescription {
-                        chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
-                    });
+                compound = compound.with_report_of(ssrc);
             }
             for sources in goodbyes {
                 compound = compound.with(&goodbye(sources));
@@ -4358,11 +4356,7 @@ mod tests {
 
     /// A receiver report and an SDES packet with a CNAME, both with `ssrc`.
     fn report_of(ssrc: u32) -> CompoundBuf {
-        CompoundBuf::new()
-            .with(&receiver_report(ssrc))
-            .with(&SourceDescription {
-                chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
-            })
+        CompoundBuf::new().with_report_of(ssrc)
     }
 
     /// A participant that has transmitted its first report, has received RTP packets
