@@ -6,6 +6,7 @@ use core::time::Duration;
 use super::Instant;
 use super::conflicting_addresses::ConflictingAddresses;
 use super::interval::{calculated_interval, deterministic_calculated_interval};
+use super::linear_map::LinearMap;
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
 use super::untabled::UntabledMembers;
@@ -38,6 +39,16 @@ const MAX_MEMBERS_WITHOUT_BYE_BACKOFF: u32 = 50;
 
 /// The number of units of `avg_rtcp_size` in an octet.
 const AVG_RTCP_SIZE_SCALE: u32 = 16;
+
+/// The largest number of sources that are counted as reporting in one compound RTCP packet.
+///
+/// An Ethernet packet has no room for more: with the headers of UDP and IPv4, 1,472 octets are
+/// left, and each source takes at least 16, a receiver report without blocks and an SDES chunk
+/// with its CNAME. A longer packet, or one without the CNAMEs, can have more. Its size is then
+/// divided by too small a number, which makes the calculated interval longer, not shorter.
+// Not without a limit: comparing each source with all the others takes a time that grows with
+// the square of their number, and a UDP packet has room for 8,188 receiver reports.
+const MAX_REPORTING_SOURCES: usize = 92;
 
 /// The octets of a receiver report without report blocks.
 const EMPTY_RECEIVER_REPORT_SIZE: usize = 8;
@@ -1413,7 +1424,11 @@ impl Joined {
     ) -> Self {
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
-            packet_size(compound.as_bytes().len(), context.lower_layer_header_size),
+            div_packet_size(
+                compound,
+                context.lower_layer_header_size,
+                reporting_source_count(compound),
+            ),
         );
         self.reverse_reconsideration(context.member_count(), arrival)
     }
@@ -1512,6 +1527,7 @@ impl Joined {
             last.reports = last.reports.saturating_add(1);
         }
         self.initial = false;
+        // Not div_packet_size: the own SSRC identifier is the only one that reports in it.
         self.avg_rtcp_size = updated_avg_rtcp_size(
             self.avg_rtcp_size,
             packet_size(len, context.lower_layer_header_size),
@@ -1787,6 +1803,13 @@ impl Leaving {
         (State::Leaving(self), received)
     }
 
+    /// Counts the BYE packets in `compound` and their size (RFC 3550 §6.3.7).
+    ///
+    /// The size is divided by the number of sources that report (RFC 8108 §5.3.1), but by no
+    /// more than the number of BYE packets. That limit is a decision of this crate. RFC 3550
+    /// §6.3.7 adds one member for each BYE packet, not for each source in it, so the size that
+    /// is counted for these members is never less than that of the packet. Where this differs
+    /// from RFC 8108, the wait before the BYE packet is longer, not shorter.
     fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
         mut self,
         context: &mut Context<N, P>,
@@ -1808,15 +1831,17 @@ impl Leaving {
             // this participant has not sent its BYE packet yet, so each one that arrives is
             // from another participant.
             .count();
+        let goodbyes = u32::try_from(goodbyes).unwrap_or(u32::MAX);
         // Not for every compound packet: "avg_rtcp_size is updated only for received BYE
         // packets" (RFC 3550 §6.3.7).
         if goodbyes > 0 {
-            self.members = self
-                .members
-                .saturating_add(u32::try_from(goodbyes).unwrap_or(u32::MAX));
+            self.members = self.members.saturating_add(goodbyes);
+            // Not by the number of sources that report alone: one BYE packet can list all of
+            // them, and the wait would then be too short for the octets that were sent.
+            let divisor = reporting_source_count(compound).min(goodbyes);
             self.avg_rtcp_size = updated_avg_rtcp_size(
                 self.avg_rtcp_size,
-                packet_size(compound.as_bytes().len(), context.lower_layer_header_size),
+                div_packet_size(compound, context.lower_layer_header_size, divisor),
             );
         }
         self
@@ -1957,7 +1982,7 @@ fn sender_timeout(tp: Instant, tn: Option<Instant>) -> Option<Duration> {
 
 /// `avg_rtcp_size`, in sixteenths of an octet, after a compound RTCP packet of
 /// `packet_size` octets was received (RFC 3550 §6.3.3) or transmitted
-/// (RFC 3550 §6.3.6).
+/// (RFC 3550 §6.3.6). For a packet that was received, it is the [`div_packet_size`].
 const fn updated_avg_rtcp_size(avg_rtcp_size: u32, packet_size: u32) -> u32 {
     avg_rtcp_size
         .saturating_sub(avg_rtcp_size / AVG_RTCP_SIZE_SCALE)
@@ -2016,6 +2041,37 @@ fn packet_size(len: usize, lower_layer_header_size: u16) -> u32 {
     u32::try_from(len)
         .unwrap_or(u32::MAX)
         .saturating_add(u32::from(lower_layer_header_size))
+}
+
+/// The size of a received compound RTCP packet with the lower-layer headers, divided by
+/// `divisor`: in RFC 8108 §5.3.1, the [`reporting_source_count`].
+///
+/// Rounded up, which RFC 8108 leaves open. The average is then never smaller than that of the
+/// formula, like with the other rounding in [`updated_avg_rtcp_size`]: a smaller one would make
+/// the calculated interval too short.
+fn div_packet_size(compound: &CompoundPacket, lower_layer_header_size: u16, divisor: u32) -> u32 {
+    let size = packet_size(compound.as_bytes().len(), lower_layer_header_size);
+    // Not `divisor` alone, which is zero if every report is malformed.
+    size.div_ceil(divisor.max(1))
+}
+
+/// "The number of different SSRCs that are the source of SR or RR RTCP packets within the
+/// compound RTCP packet" (RFC 8108 §5.3.1), but at most [`MAX_REPORTING_SOURCES`].
+fn reporting_source_count(compound: &CompoundPacket) -> u32 {
+    let reporting = compound
+        .iter()
+        .filter_map(|packet| match packet.packet_type {
+            PacketType::SENDER_REPORT => Some(SenderReport::try_from(packet).ok()?.ssrc),
+            PacketType::RECEIVER_REPORT => Some(ReceiverReport::try_from(packet).ok()?.ssrc),
+            _ => None,
+        });
+    let mut sources = LinearMap::<SsrcIdentifier, (), MAX_REPORTING_SOURCES>::new();
+    for ssrc in reporting {
+        if sources.insert(ssrc, ()).is_err() {
+            break;
+        }
+    }
+    u32::try_from(sources.iter().count()).unwrap_or(u32::MAX)
 }
 
 /// The instant later than `instant` by `duration`, or the latest one if that does
@@ -2168,6 +2224,13 @@ mod tests {
             let len = packet.encode_into(free).unwrap();
             self.len = self.len.saturating_add(len);
             self
+        }
+
+        /// Appends a receiver report and an SDES packet with a CNAME, both with `ssrc`.
+        fn with_report_of(self, ssrc: u32) -> Self {
+            self.with(&receiver_report(ssrc)).with(&SourceDescription {
+                chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
+            })
         }
 
         fn octets(&self) -> &[u8] {
@@ -2963,6 +3026,85 @@ mod tests {
 
         reject_rtcp(&mut participant, 0);
         assert_eq!(joined(&participant).avg_rtcp_size, 828);
+    }
+
+    /// A receiver report and the CNAME of its source for each of `sources`, 20 octets each.
+    fn aggregated_reports(sources: impl IntoIterator<Item = u32>) -> std::vec::Vec<u8> {
+        sources
+            .into_iter()
+            .flat_map(|ssrc| report_of(ssrc).octets().to_vec())
+            .collect()
+    }
+
+    /// The average size, in sixteenths of an octet, of a new participant that has received
+    /// `compound`. It was 832 before, of which 780 stay.
+    fn average_size_after(compound: &[u8]) -> u32 {
+        let mut participant = participant::<4>();
+        let compound = CompoundPacket::from_bytes(compound).unwrap();
+        participant
+            .handle_compound_rtcp_packet(at(0), RTCP_ADDRESS_A, compound)
+            .unwrap();
+        joined(&participant).avg_rtcp_size
+    }
+
+    /// The size of the packet is "divided by the number of SSRCs reporting in that compound
+    /// packet", which is "the number of different SSRCs that are the source of SR or RR RTCP
+    /// packets within the compound RTCP packet" (RFC 8108 §5.3.1).
+    ///
+    /// RFC 8108 has no example, so the expected values are calculated from its formula: the
+    /// average was 832 sixteenths, of which 780 stay, and the divided size is added. For the
+    /// five sources, that is (100 + 28) / 5 = 25.6, rounded up.
+    ///
+    /// In the last packet, only source 1 reports. Source 2 is in a report block, which starts with
+    /// its SSRC identifier, and sources 3 and 4 are contributing sources of source 1, a mixer.
+    #[test]
+    fn the_average_size_is_for_each_source_that_reports() {
+        let cname = |ssrc| sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]);
+        let mut block_about_2 = [0; REPORT_BLOCK_SIZE];
+        block_about_2[3] = 2;
+        let five = aggregated_reports(1..=5);
+        let a_sender_and_a_receiver = sender_report(1)
+            .with(&SourceDescription { chunks: &cname(1) })
+            .with(&receiver_report(2))
+            .with(&SourceDescription { chunks: &cname(2) });
+        let more_reports_of_a_receiver = report_of(1)
+            .with(&receiver_report(1))
+            .with(&receiver_report(1));
+        let more_reports_of_a_sender = sender_report(1)
+            .with(&receiver_report(1))
+            .with(&SourceDescription { chunks: &cname(1) });
+        let other_identifiers = CompoundBuf::new()
+            .with(&ReceiverReport {
+                report_blocks: ReportBlocks::from_bytes(&block_about_2).unwrap(),
+                ..receiver_report(1)
+            })
+            .with(&SourceDescription {
+                chunks: &sdes_chunks([1, 3, 4].map(|ssrc| (ssrc, SdesItemType::CANONICAL_NAME))),
+            })
+            .with(&goodbye(&[0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4]));
+        for (octets, len, div_packet_size) in [
+            (five.as_slice(), 100, 26),
+            (a_sender_and_a_receiver.octets(), 60, 44),
+            (more_reports_of_a_receiver.octets(), 36, 64),
+            (more_reports_of_a_sender.octets(), 48, 76),
+            (other_identifiers.octets(), 76, 104),
+        ] {
+            assert_eq!(octets.len(), len);
+            assert_eq!(average_size_after(octets), 780 + div_packet_size);
+        }
+    }
+
+    /// The limit of 92 is of this crate, not of RFC 8108. With more sources, the average is too
+    /// large, not too small: (3,680 + 28) / 92 = 40.3 octets for 184 sources, instead of 20.2.
+    ///
+    /// 95 and 96 sources show that the limit is not 91 or 93: (1,900 + 28) / 91 = 21.2 would be
+    /// rounded up to 22, and (1,920 + 28) / 93 = 20.9 to 21.
+    #[test]
+    fn at_most_92_sources_that_report_are_counted() {
+        for (sources, div_packet_size) in [(95, 21), (96, 22), (184, 41)] {
+            let octets = aggregated_reports((1_001..).take(sources));
+            assert_eq!(average_size_after(&octets), 780 + div_packet_size);
+        }
     }
 
     #[test]
@@ -4002,6 +4144,70 @@ mod tests {
         }
     }
 
+    /// Three sources leave in one compound packet of 84 octets, with a BYE packet each. RFC 3550
+    /// §6.3.7 says which packets change the average size then, those with a BYE packet, and
+    /// RFC 8108 §5.3.1 by how much: (84 + 28) / 3 = 37.3, rounded up.
+    #[test]
+    fn the_average_size_while_leaving_is_for_each_source_that_reports() {
+        let mut participant = backing_off();
+        let before = leaving(&participant);
+        assert_eq!(before.avg_rtcp_size, 960);
+        let mut compound = CompoundBuf::new();
+        for (ssrc, source) in [(2, [0, 0, 0, 2]), (3, [0, 0, 0, 3]), (4, [0, 0, 0, 4])] {
+            compound = compound.with_report_of(ssrc).with(&goodbye(&source));
+        }
+        assert_eq!(compound.octets().len(), 84);
+        receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+        assert_eq!(
+            leaving(&participant),
+            Leaving {
+                members: 4,
+                avg_rtcp_size: 960 - 60 + 38,
+                ..before
+            }
+        );
+    }
+
+    /// The size is not divided by more than the number of BYE packets, each of which adds one
+    /// member. This is a decision of this crate: RFC 8108 §5.3.1 would divide the first three
+    /// sizes by 5. The reports of five sources take 100 octets, and a BYE packet takes 4 and 4
+    /// more for each of its sources.
+    ///
+    /// In the last packet, a mixer with one report forwards three BYE packets. There, the number
+    /// of sources that report is the smaller one.
+    #[test]
+    fn the_average_size_while_leaving_is_divided_by_at_most_the_number_of_bye_packets() {
+        let (two, three, four) = ([0, 0, 0, 2], [0, 0, 0, 3], [0, 0, 0, 4]);
+        let all = [0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6];
+        let packets: [(_, &[&[u8]], _, _, _); 4] = [
+            (2..=6, &[&all], 124, 2, 152),
+            (2..=6, &[&two], 108, 2, 136),
+            (2..=6, &[&two, &three], 116, 3, 72),
+            (1..=1, &[&two, &three, &four], 44, 4, 72),
+        ];
+        for (reports, goodbyes, len, members, div_packet_size) in packets {
+            let mut compound = CompoundBuf::new();
+            for ssrc in reports {
+                compound = compound.with_report_of(ssrc);
+            }
+            for sources in goodbyes {
+                compound = compound.with(&goodbye(sources));
+            }
+            assert_eq!(compound.octets().len(), len);
+            let mut participant = backing_off();
+            let before = leaving(&participant);
+            receive_rtcp(&mut participant, 4_100, RTCP_ADDRESS_A, &compound);
+            assert_eq!(
+                leaving(&participant),
+                Leaving {
+                    members,
+                    avg_rtcp_size: 960 - 60 + div_packet_size,
+                    ..before
+                }
+            );
+        }
+    }
+
     /// A BYE packet counts also if the SSRC sample does not have its source (RFC 3550 §6.3.7).
     /// The first of the 256 sources has the only place in the table, and the sample has at most
     /// 192 of the other 255.
@@ -4150,11 +4356,7 @@ mod tests {
 
     /// A receiver report and an SDES packet with a CNAME, both with `ssrc`.
     fn report_of(ssrc: u32) -> CompoundBuf {
-        CompoundBuf::new()
-            .with(&receiver_report(ssrc))
-            .with(&SourceDescription {
-                chunks: &sdes_chunks([(ssrc, SdesItemType::CANONICAL_NAME)]),
-            })
+        CompoundBuf::new().with_report_of(ssrc)
     }
 
     /// A participant that has transmitted its first report, has received RTP packets

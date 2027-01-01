@@ -90,13 +90,14 @@ jobs:
       # Not without the features too: they only add code, so that run would repeat
       # this one. Not all the tests: these four repeat, more than ten thousand times,
       # what other tests do a few times, and take longer than all the rest. Nor the
-      # simulations, group_size, leaving, rfc3158 and scenarios, which run participants
-      # for up to hours of virtual time. Nor the tests of untabled, which fill a sample of
-      # 192 sources many times, and take minutes: the module has no unsafe code.
+      # simulations, aggregation, group_size, leaving, rfc3158 and scenarios, which run
+      # participants for up to hours of virtual time. Nor the tests of untabled, which fill
+      # a sample of 192 sources many times, and take minutes: the module has no unsafe code.
       - run: >-
           cargo miri test --all-features --
           --skip a_loss_beyond_31_bits_stays_positive
           --skip reception_statistics_agree_with_appendix_a
+          --skip aggregation::
           --skip group_size::
           --skip leaving::
           --skip rfc3158::

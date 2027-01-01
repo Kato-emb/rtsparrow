@@ -5,6 +5,7 @@
 
 #![cfg(test)]
 
+mod aggregation;
 mod group_size;
 mod leaving;
 mod rfc3158;
