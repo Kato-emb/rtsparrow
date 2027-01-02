@@ -275,12 +275,17 @@ fn assert_shares<const N: usize>(
         ("all", 0..all, 40),
     ] {
         let transmitted = network.octets(time.clone(), from);
-        let expected = fortieth.saturating_mul(share);
-        assert!(
-            transmitted.abs_diff(expected) <= expected / 10,
-            "seed {seed}, {name}: {transmitted} octets, not {expected}"
-        );
+        assert_octets(seed, name, transmitted, fortieth.saturating_mul(share));
     }
+}
+
+/// Checks that `transmitted` is within 10% of `expected`.
+#[track_caller]
+fn assert_octets(seed: u64, name: &str, transmitted: u64, expected: u64) {
+    assert!(
+        transmitted.abs_diff(expected) <= expected / 10,
+        "seed {seed}, {name}: {transmitted} octets, not {expected}"
+    );
 }
 
 /// A steady session of 1 sender and 3 receivers, with B = 20, for 4,400 seconds from 130
@@ -339,6 +344,23 @@ fn steady_session_with_more_receivers_than_places() {
             assert_eq!(reported, others, "seed {seed}: {from}");
         }
         assert_shares(seed, &network, time, 300 * 360);
+    }
+}
+
+/// The session of `steady_session_of_50`, but with 20 senders, and the member tables have room
+/// for 4 members only.
+///
+/// The limit is 10%, as for all together there. More than a quarter of the participants are
+/// senders, so all of them share B alike (RFC 3550 §6.2). If each counted only the senders in
+/// its table, they would transmit about one and a half times B.
+#[test]
+fn steady_session_with_more_senders_than_places() {
+    for seed in 0..SEEDS_FOR_STATISTICS {
+        let mut network = Network::<4>::with_capacity(seed, 1..=50, 300);
+        network.senders = 20;
+        network.run_until(at(470));
+        let transmitted = network.octets(at(110)..at(470), 0..50);
+        assert_octets(seed, "all", transmitted, 300 * 360);
     }
 }
 

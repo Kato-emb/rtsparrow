@@ -86,9 +86,7 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// has sent an RTP packet but is not a sender yet keeps its place for as long as a sender would.
 ///
 /// The participant accepts the packets of a source without a place in the table, but sends no
-/// reception report block about it, whatever the size of the RTCP packets, and does not count
-/// it among the senders. So with more than `N` senders, the RTCP packets of the session can
-/// take more than the RTCP bandwidth.
+/// reception report block about it, whatever the size of the RTCP packets.
 ///
 /// A source that gives up its place still counts as a member, but the participant forgets the
 /// rest. If it sends RTP packets again, the reception statistics start over, such as the
@@ -100,21 +98,28 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// for as long as it takes a sender to time out.
 ///
 /// The participant does count a source without a place among the members: "any algorithm
-/// considered SHOULD NOT substantially underestimate the group size" (RFC 3550 §6.2.1). It
-/// counts up to 192 of them one by one. If there are more, it estimates their number from a
-/// sample. While members neither join nor leave, the estimate is usually within a quarter of
-/// the right number.
+/// considered SHOULD NOT substantially underestimate the group size" (RFC 3550 §6.2.1). If it
+/// sends RTP packets, it also counts as a sender, from the first packet on. The participant
+/// counts up to 192 of these sources one by one. If there are more, it estimates their number,
+/// and that of the senders among them, from a sample.
 ///
-/// It can be less than half of the right number when many participants vanish without a BYE
+/// While members neither join nor leave, the estimate of the members is usually within a quarter
+/// of the right number. That of the senders is less precise, the more so the fewer of the
+/// members are senders. With 100 senders in a session of 1,000 members, it is usually between
+/// half of the right number and one and a half times that number.
+///
+/// Both can be less than half of the right number when many participants vanish without a BYE
 /// packet: for a short time, or for longer if many RTCP packets are lost.
 ///
 /// About two hundred packets with chosen SSRC identifiers can make the estimate so high that
-/// the participant practically stops transmitting RTCP packets.
+/// the participant practically stops transmitting RTCP packets. Fewer RTP packets with chosen
+/// SSRC identifiers are enough to make a participant that is a sender transmit less often, for
+/// as long as it takes a sender to time out.
 ///
 /// Once a source was without a place, the BYE packet waits when the participant
 /// [leaves](Self::leave).
 ///
-/// The sample takes about 1.6 kilobytes, whatever `N` is.
+/// The sample takes about 2.4 kilobytes, whatever `N` is.
 #[derive(Debug)]
 pub struct Participant<const N: usize, const P: usize> {
     context: Context<N, P>,
@@ -132,7 +137,8 @@ struct Context<const N: usize, const P: usize> {
     /// [`member_count`](Self::member_count) says, also once the table has room again: an
     /// estimate can be too low.
     source_left_out: bool,
-    /// The members that do not fit in `members`. Only their number is known.
+    /// The members that do not fit in `members`. Only their number and that of the senders among
+    /// them are known.
     untabled: UntabledMembers,
     /// The target RTCP bandwidth, in octets per second.
     rtcp_bw: NonZeroU32,
@@ -1097,10 +1103,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
         // Not before a packet is scheduled: there is no interval T yet, and a timeout
         // of zero would remove every sender.
         if let Some(timeout) = sender_timeout {
-            self.members.retain(|_, entry| {
-                entry.member.handle_sender_timeout(now, timeout);
-                true
-            });
+            self.time_out_senders(now, timeout);
         }
 
         // Not the shorter minimum of a participant that has sent no RTCP packet: "the
@@ -1122,6 +1125,16 @@ impl<const N: usize, const P: usize> Context<N, P> {
         self.members
             .retain(|_, entry| !entry.member.is_timed_out(now, timeout));
         self.untabled.time_out(now, interval, timeout);
+    }
+
+    /// The members that have sent no RTP packet for longer than `timeout` are no senders any
+    /// more (RFC 3550 §6.3.5).
+    fn time_out_senders(&mut self, now: Instant, timeout: Duration) {
+        self.members.retain(|_, entry| {
+            entry.member.handle_sender_timeout(now, timeout);
+            true
+        });
+        self.untabled.time_out_senders(now, timeout);
     }
 
     /// The clock rate of `payload_type`, or `None` if the participant does not
@@ -1179,7 +1192,8 @@ impl<const N: usize, const P: usize> Context<N, P> {
             // Not only when `incoming` is inserted: a full sample would have no room for both.
             self.untabled.remove(incoming, arrival);
             // Not the time now: the source would time out later than in the table.
-            self.untabled.add(ssrc, member.last_heard());
+            self.untabled
+                .add(ssrc, member.last_heard(), member.last_data());
         }
         self.members.retain(|identifier, _| *identifier != ssrc);
         self.source_left_out = true;
@@ -1190,11 +1204,13 @@ impl<const N: usize, const P: usize> Context<N, P> {
         match self.members.insert(identifier, entry) {
             Ok(None) => self.untabled.remove(identifier, arrival),
             Ok(Some(_)) => {}
-            // Not only a valid source: an RTP packet cannot be validated without an entry for
-            // its source, and the group size MAY be overestimated (RFC 3550 §6.2.1).
-            Err(_) => {
+            // Not only a valid source, also as a sender: an RTP packet cannot be validated without
+            // an entry for its source, and the group size MAY be overestimated
+            // (RFC 3550 §6.2.1).
+            Err((_, entry)) => {
                 self.source_left_out = true;
-                self.untabled.hear(identifier, arrival);
+                self.untabled
+                    .hear(identifier, arrival, entry.member.last_data());
             }
         }
     }
@@ -1207,9 +1223,11 @@ impl<const N: usize, const P: usize> Context<N, P> {
             .saturating_add(1)
     }
 
-    /// The number of senders, not including this participant.
+    /// The number of senders, not including this participant. It is an estimate if the member
+    /// table has been full.
     fn sender_count(&self) -> u32 {
         self.count(Member::is_sender)
+            .saturating_add(self.untabled.sender_count())
     }
 
     /// The number of entries of the member table for which `f` returns `true`.
@@ -3705,12 +3723,8 @@ mod tests {
 
     /// Times out all senders.
     fn time_out_senders<const N: usize>(participant: &mut Participant<N, 1>) {
-        participant.context.members.retain(|_, entry| {
-            entry
-                .member
-                .handle_sender_timeout(at(u64::MAX), Duration::ZERO);
-            true
-        });
+        let context = &mut participant.context;
+        context.time_out_senders(at(u64::MAX), Duration::ZERO);
         assert_eq!(participant.context.sender_count(), 0);
     }
 
@@ -4605,6 +4619,115 @@ mod tests {
         }
     }
 
+    /// A participant in a session with the senders 1 to `senders`, of which the first one has
+    /// the only place.
+    fn with_senders(senders: u32) -> Participant<1, 1> {
+        let mut participant = participant();
+        receive_from_sources(&mut participant, 0, senders);
+        assert!(entry(&mut participant, 1).is_some());
+        participant
+    }
+
+    /// The numbers of members and of senders.
+    fn counts<const N: usize>(participant: &Participant<N, 1>) -> (u32, u32) {
+        let context = &participant.context;
+        (context.member_count(), context.sender_count())
+    }
+
+    /// One RTP packet is enough, as it is to count as a member.
+    #[test]
+    fn a_source_of_rtp_packets_without_a_place_counts_as_a_sender() {
+        let mut participant = with_senders(1);
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &report_of(2));
+        let packet = with_csrc(packet(1, 12), &[0, 0, 0, 3]);
+        assert!(receive(&mut participant, 0, ADDRESS_A, &packet));
+        assert_eq!(counts(&participant), (4, 1));
+        for sequence_number in [10, 11] {
+            receive_all(&mut participant, 0, 2, [sequence_number]);
+            assert_eq!(counts(&participant), (4, 2));
+        }
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &report_of(2));
+        assert_eq!(counts(&participant), (4, 2));
+    }
+
+    /// Up to 192 sources without a place are counted one by one. All are senders, so the
+    /// estimate for more of them is the same for the senders as for the members.
+    #[test]
+    fn senders_without_a_place_are_counted_around_a_full_sample() {
+        for senders in [192, 193] {
+            assert_eq!(counts(&with_senders(senders)), (senders + 1, senders));
+        }
+        let (members, senders) = counts(&with_senders(194));
+        assert_eq!(members, senders + 1);
+        assert_ne!(senders, 194);
+        assert!(senders.abs_diff(194) <= 194 / 4, "{senders}");
+    }
+
+    /// 2T is 4.1 seconds. The times of sources without a place are whole seconds, so those stay
+    /// senders for up to 2 seconds longer. `handle_timeout` may be called at any time.
+    #[test]
+    fn a_source_without_a_place_is_a_sender_until_the_sender_timeout() {
+        let mut participant = participant::<1>();
+        schedule_first(&mut participant, FACTOR_ONE);
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        receive_all(&mut participant, 0, 2, [10]);
+        for now_ms in (100..6_000).step_by(100) {
+            receive_all(&mut participant, now_ms, 1, [12]);
+            receive_rtcp(&mut participant, now_ms, RTCP_ADDRESS_A, &report_of(2));
+            participant.handle_timeout(at(now_ms));
+            assert_eq!(counts(&participant), (3, 2), "{now_ms}");
+        }
+        participant.handle_timeout(at(6_000));
+        assert_eq!(counts(&participant), (3, 1));
+        receive_all(&mut participant, 6_000, 2, [11]);
+        assert_eq!(counts(&participant), (3, 2));
+    }
+
+    #[test]
+    fn a_sender_without_a_place_does_not_count_after_its_bye_packet() {
+        let mut participant = with_senders(3);
+        assert_eq!(counts(&participant), (4, 3));
+        let compound = report_of(2).with(&goodbye(&[0, 0, 0, 2]));
+        receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+        assert_eq!(counts(&participant), (3, 2));
+    }
+
+    /// "Any other session member who has not sent an RTP or RTCP packet since time `tc - MTd`"
+    /// (RFC 3550 §6.3.5): the last packet of source 2 is an RTCP packet, 9 seconds after its
+    /// last RTP packet. The timeout is 25 seconds.
+    #[test]
+    fn a_sender_without_a_place_times_out_as_a_member_after_its_last_rtcp_packet() {
+        let mut participant = participant::<1>();
+        receive_all(&mut participant, 0, 1, [10, 11]);
+        receive_all(&mut participant, 0, 2, [10]);
+        receive_rtcp(&mut participant, 9_000, RTCP_ADDRESS_A, &report_of(2));
+        for (now_ms, members) in [(35_999, 3), (36_000, 2)] {
+            receive_all(&mut participant, now_ms, 1, [12]);
+            participant.handle_timeout(at(now_ms));
+            assert_eq!(participant.context.member_count(), members, "{now_ms}");
+        }
+    }
+
+    /// Source 1 stops sending, and source 2 gets its place. Like in a table with room, it counts
+    /// again only once it is valid.
+    #[test]
+    fn a_sender_that_gets_a_place_is_not_counted_twice() {
+        for senders in [3, 192, 193] {
+            let mut participant = with_senders(senders);
+            participant.context.members.retain(|_, entry| {
+                let timeout = Duration::ZERO;
+                entry.member.handle_sender_timeout(at(u64::MAX), timeout);
+                true
+            });
+            assert_eq!(counts(&participant), (senders + 1, senders - 1));
+            receive_all(&mut participant, 0, 2, [12]);
+            assert!(entry(&mut participant, 2).is_some());
+            assert_eq!(counts(&participant), (senders, senders - 2));
+            receive_all(&mut participant, 0, 2, [13]);
+            assert_eq!(counts(&participant), (senders + 1, senders - 1));
+        }
+    }
+
     /// The source that gets the place had none before, so as many sources are without a place as
     /// before. Up to 192 of them are counted one by one.
     #[test]
@@ -4625,7 +4748,7 @@ mod tests {
     }
 
     /// A packet with its CNAME, or one that has it as a CSRC, makes source 1 valid. Its second
-    /// RTP packet then makes it a sender.
+    /// RTP packet then makes it a sender, besides source 3 and source 2, which has no place.
     #[test]
     fn a_source_with_one_rtp_packet_keeps_its_place_once_it_is_valid() {
         let validate: [fn(&mut Participant<2, 1>); 2] = [
@@ -4643,8 +4766,9 @@ mod tests {
             assert_eq!(validity(&mut participant, 1), Some(true));
             receive_all(&mut participant, 40, 2, [10]);
             assert_eq!(entry(&mut participant, 2), None);
-            receive_all(&mut participant, 60, 1, [11]);
             assert_eq!(participant.context.sender_count(), 2);
+            receive_all(&mut participant, 60, 1, [11]);
+            assert_eq!(participant.context.sender_count(), 3);
         }
     }
 
