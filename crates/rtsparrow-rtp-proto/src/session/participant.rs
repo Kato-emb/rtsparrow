@@ -1,10 +1,8 @@
 use core::cmp::Reverse;
 use core::iter;
 use core::net::SocketAddr;
-use core::num::NonZeroU32;
 use core::time::Duration;
 
-use super::Instant;
 use super::conflicting_addresses::ConflictingAddresses;
 use super::interval::{calculated_interval, deterministic_calculated_interval};
 use super::linear_map::LinearMap;
@@ -12,6 +10,7 @@ use super::member::Member;
 use super::member_table::{Entry, MemberTable};
 use super::reception::ReceptionStatistics;
 use super::untabled::UntabledMembers;
+use super::{Instant, RtcpBandwidth};
 use crate::rtcp::{
     ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, PacketType, ReceiverReport,
     ReportBlock, ReportBlocks, ReportBlocksBuf, SdesChunksBuf, SdesItem, SdesItemType,
@@ -140,8 +139,8 @@ struct Context<const N: usize, const P: usize> {
     /// The members that do not fit in `members`. Only their number and that of the senders among
     /// them are known.
     untabled: UntabledMembers,
-    /// The target RTCP bandwidth, in octets per second.
-    rtcp_bw: NonZeroU32,
+    /// The target RTCP bandwidth.
+    rtcp_bw: RtcpBandwidth,
     /// The octets of the lower-layer headers of a packet.
     lower_layer_header_size: u16,
     /// The random numbers not used yet. A free place is never before a number.
@@ -307,8 +306,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// with the clock rate of its RTP timestamp. If a payload type is there
     /// twice, the first one is used.
     ///
-    /// `rtcp_bw` is the target RTCP bandwidth in octets per second: what all the
-    /// members of the session together use for RTCP packets (RFC 3550 §6.3).
+    /// `rtcp_bw` is the target RTCP bandwidth: what all the members of the session
+    /// together use for RTCP packets (RFC 3550 §6.3).
     ///
     /// `lower_layer_header_size` is the number of octets that the headers of the
     /// lower-layer protocols add to each packet, such as 28 for UDP and IPv4. The
@@ -324,7 +323,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
         ssrc: SsrcIdentifier,
         cname: &[u8],
         payload_types: [(PayloadType, ClockRate); P],
-        rtcp_bw: NonZeroU32,
+        rtcp_bw: RtcpBandwidth,
         lower_layer_header_size: u16,
     ) -> Result<Self, rtcp::Error> {
         let mut cname_octets = [0; SdesItem::MAX_TEXT_LEN];
@@ -712,6 +711,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// - Never, if the participant has sent neither an RTP data packet nor an RTCP packet
     ///   yet, or if it waits for a new SSRC identifier and has sent the BYE packet for the
     ///   old one. It has then left right after this call.
+    /// - Never, if there is no RTCP bandwidth for the participant, as [`RtcpBandwidth`]
+    ///   describes. But a BYE packet that is still due after a collision is written.
     ///
     /// The participant has left once [`poll_transmit`](Self::poll_transmit) returns
     /// `Ok(None)` and [`poll_timeout`](Self::poll_timeout) returns `None`.
@@ -856,9 +857,9 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// After a collision of the SSRC identifier of the participant (RFC 3550 §8.2), the
     /// compound packet also has a BYE packet at its end, and all of it is with the old
     /// identifier. It is there only if the participant has sent an RTP data packet or an
-    /// RTCP packet before. Nothing else is written until the participant has a new
-    /// identifier: a report that becomes due is written after
-    /// [`handle_ssrc`](Self::handle_ssrc).
+    /// RTCP packet before, and the bandwidths for senders and for receivers are not both
+    /// zero. Nothing else is written until the participant has a new identifier: a report that
+    /// becomes due is written after [`handle_ssrc`](Self::handle_ssrc).
     ///
     /// # Errors
     ///
@@ -1515,7 +1516,7 @@ impl Joined {
     ) -> (State, Result<(), session::Error>) {
         let (received, collided) =
             context.receive_rtp_packet(Some(self.ssrc), arrival, from, packet);
-        (self.after_receipt(collided), received)
+        (self.after_receipt(context.rtcp_bw, collided), received)
     }
 
     fn handle_compound_rtcp_packet<const N: usize, const P: usize>(
@@ -1528,7 +1529,15 @@ impl Joined {
         let collided =
             context.receive_compound_rtcp_packet(Some(self.ssrc), arrival, from, compound);
         self.compound_received(context, arrival, compound)
-            .after_receipt(collided)
+            .after_receipt(context.rtcp_bw, collided)
+    }
+
+    /// The participant once it is no longer a sender. A report that is due is dropped if
+    /// there is no bandwidth for receivers.
+    const fn no_longer_sender(mut self, rtcp_bw: RtcpBandwidth) -> Self {
+        self.we_sent = false;
+        self.transmit_pending = self.transmit_pending && rtcp_bw.has_share(false);
+        self
     }
 
     /// Whether the participant has sent an RTP or RTCP packet (RFC 3550 §6.3.7).
@@ -1540,7 +1549,7 @@ impl Joined {
     /// The next state after the receipt of a packet. `collided` is whether the packet
     /// showed that another source has the SSRC identifier of the participant
     /// (RFC 3550 §8.2).
-    const fn after_receipt(self, collided: bool) -> State {
+    const fn after_receipt(self, rtcp_bw: RtcpBandwidth, collided: bool) -> State {
         if collided {
             State::AwaitingSsrc(AwaitingSsrc {
                 joined: self,
@@ -1548,7 +1557,11 @@ impl Joined {
                 // RTCP packet, the others do not know the old identifier as its own. For
                 // the same reason, a participant that leaves then sends none
                 // (RFC 3550 §6.3.7).
-                goodbye_pending: self.has_sent_packet(),
+                //
+                // Not only from a participant that is a sender now: "it MUST send an RTCP BYE
+                // packet for the old identifier" (RFC 3550 §8.2), and one that was a sender
+                // before is known to the others too.
+                goodbye_pending: self.has_sent_packet() && !rtcp_bw.is_zero(),
                 new_ssrc: None,
                 new_ssrc_in_use: false,
             })
@@ -1592,7 +1605,7 @@ impl Joined {
             .zip(self.last_data)
             .is_some_and(|(timeout, last)| now.saturating_duration_since(last.sent) > timeout)
         {
-            self.we_sent = false;
+            self = self.no_longer_sender(context.rtcp_bw);
         }
         let members = context.member_count();
         let mut state = self
@@ -1610,7 +1623,10 @@ impl Joined {
         let deterministic = state.deterministic_interval(context, members);
         let scheduled = saturating_add(state.tp, calculated_interval(deterministic, first));
         if scheduled <= now {
-            state.transmit_pending = true;
+            state.transmit_pending = context.rtcp_bw.has_share(state.we_sent);
+            // Not only if a packet is transmitted: a participant without bandwidth also has to
+            // check "at least once per RTCP transmission interval" whether members time out
+            // (RFC 3550 §6.3.5).
             state.tp = now;
             state.tn = Some(saturating_add(
                 now,
@@ -1677,7 +1693,10 @@ impl Joined {
         // Not a BYE packet from every participant: one "which never sent an RTP or RTCP
         // packet MUST NOT send a BYE packet when they leave the group"
         // (RFC 3550 §6.3.7).
-        if !self.has_sent_packet() {
+        //
+        // Nor from one without bandwidth: it "MAY leave the group without sending a BYE at all"
+        // (RFC 3550 §6.3.7).
+        if !self.has_sent_packet() || !context.rtcp_bw.has_share(self.we_sent) {
             return State::Left;
         }
         State::Leaving(self.leaving(context, now))
@@ -1841,7 +1860,7 @@ impl AwaitingSsrc {
         {
             self.new_ssrc = Some(ssrc);
         }
-        self.rejoin()
+        self.rejoin(context.rtcp_bw)
     }
 
     /// Writes the compound RTCP packet with the BYE packet for the old SSRC identifier,
@@ -1861,7 +1880,7 @@ impl AwaitingSsrc {
         let len = context.encode_goodbye(self.joined.ssrc, sender_info, buf)?;
         self.joined = self.joined.report_sent(context, len);
         self.goodbye_pending = false;
-        Ok(Some((self.rejoin(), len)))
+        Ok(Some((self.rejoin(context.rtcp_bw), len)))
     }
 
     /// Leaves the session at `now` (RFC 3550 §6.3.7), and returns the next state.
@@ -1888,7 +1907,7 @@ impl AwaitingSsrc {
     ///
     /// The new identifier is given up if another source uses it: "another candidate MUST
     /// be generated" then (RFC 3550 §8.2).
-    const fn rejoin(mut self) -> State {
+    const fn rejoin(mut self, rtcp_bw: RtcpBandwidth) -> State {
         if self.goodbye_pending {
             return State::AwaitingSsrc(self);
         }
@@ -1901,11 +1920,10 @@ impl AwaitingSsrc {
             // reset if the sender changes its SSRC identifier" (RFC 3550 §6.4.1).
             Some(ssrc) => State::Joined(Joined {
                 ssrc,
-                we_sent: false,
                 last_data: None,
                 packet_count: 0,
                 octet_count: 0,
-                ..self.joined
+                ..self.joined.no_longer_sender(rtcp_bw)
             }),
             None => State::AwaitingSsrc(self),
         }
@@ -2237,7 +2255,21 @@ mod tests {
     const RTCP_ADDRESS_A: SocketAddr =
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 5005);
 
-    const RTCP_BW: NonZeroU32 = NonZeroU32::new(4_000).unwrap();
+    /// 4,000 octets per second.
+    const RTCP_BW: RtcpBandwidth = RtcpBandwidth {
+        senders: 8_000,
+        receivers: 24_000,
+    };
+    /// 100 octets per second.
+    const MEDIUM_RTCP_BW: RtcpBandwidth = RtcpBandwidth {
+        senders: 200,
+        receivers: 600,
+    };
+    /// 10 octets per second.
+    const LOW_RTCP_BW: RtcpBandwidth = RtcpBandwidth {
+        senders: 20,
+        receivers: 60,
+    };
     /// The octets of the headers of UDP and IPv4.
     const LOWER_LAYER_HEADER_SIZE: u16 = 28;
 
@@ -2264,6 +2296,12 @@ mod tests {
 
     fn participant<const N: usize>() -> Participant<N, 1> {
         joined_at(at(0))
+    }
+
+    fn participant_with<const N: usize>(rtcp_bw: RtcpBandwidth) -> Participant<N, 1> {
+        let mut participant = participant();
+        participant.context.rtcp_bw = rtcp_bw;
+        participant
     }
 
     fn joined_at<const N: usize>(now: Instant) -> Participant<N, 1> {
@@ -4090,8 +4128,7 @@ mod tests {
     /// A participant in a session of `members` members that has transmitted its
     /// first report and has no random number.
     fn reporting(members: u32) -> Participant<64, 1> {
-        let mut participant = participant();
-        participant.context.rtcp_bw = NonZeroU32::new(100).unwrap();
+        let mut participant = participant_with(MEDIUM_RTCP_BW);
         schedule_first(&mut participant, FACTOR_ONE);
         participant.handle_random(FACTOR_ONE);
         participant.handle_timeout(Instant::new(FIRST_INTERVAL));
@@ -4480,8 +4517,7 @@ mod tests {
     /// tells of, it would be the minimum of 5 seconds.
     #[test]
     fn sources_without_a_place_make_the_timeout_longer() {
-        let mut participant = participant::<1>();
-        participant.context.rtcp_bw = NonZeroU32::new(100).unwrap();
+        let mut participant = participant_with::<1>(MEDIUM_RTCP_BW);
         for ssrc in 1..=10 {
             let compound = report_with_cnames([ssrc]);
             receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
@@ -5091,7 +5127,7 @@ mod tests {
     #[test]
     fn the_interval_before_the_bye_packet_is_for_whole_octets() {
         let mut participant = backing_off();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        participant.context.rtcp_bw = LOW_RTCP_BW;
         let compound = CompoundBuf::new()
             .with(&extended_report(&[0; 16]))
             .with(&goodbye(&[]));
@@ -5110,7 +5146,7 @@ mod tests {
     #[test]
     fn a_sender_from_before_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
         let mut participant = reporting(51);
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        participant.context.rtcp_bw = LOW_RTCP_BW;
         receive_all(&mut participant, 3_000, 60, [10, 11]);
         assert_eq!(participant.context.sender_count(), 1);
         participant.leave(LEAVE);
@@ -5128,7 +5164,7 @@ mod tests {
     #[test]
     fn a_sender_from_after_leaving_does_not_count_in_the_interval_before_the_bye_packet() {
         let mut participant = backing_off();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        participant.context.rtcp_bw = LOW_RTCP_BW;
         assert_eq!(participant.context.sender_count(), 0);
         receive_all(&mut participant, 4_000, 60, [10, 11]);
         assert_eq!(participant.context.sender_count(), 1);
@@ -5719,8 +5755,7 @@ mod tests {
     #[test]
     fn a_sender_has_a_shorter_interval_than_a_receiver() {
         for (is_sender, tn) in [(true, 4_268_306_298), (false, 5_691_075_064)] {
-            let mut participant = participant::<4>();
-            participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+            let mut participant = participant_with::<4>(LOW_RTCP_BW);
             if is_sender {
                 assert!(send(&mut participant, 0, 1000).is_some());
             }
@@ -5732,8 +5767,7 @@ mod tests {
 
     #[test]
     fn a_sender_among_many_receivers_uses_the_share_of_the_senders() {
-        let mut participant = participant::<4>();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        let mut participant = participant_with::<4>(LOW_RTCP_BW);
         let compound = report_with_cnames([1, 2, 3, 4]);
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
         assert_eq!(joined(&participant).avg_rtcp_size, 852);
@@ -5770,8 +5804,7 @@ mod tests {
 
     #[test]
     fn a_participant_is_a_sender_for_two_intervals_after_its_last_rtp_packet() {
-        let mut participant = participant::<4>();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        let mut participant = participant_with::<4>(LOW_RTCP_BW);
         assert!(send(&mut participant, 0, 1000).is_some());
         for (now, is_sender) in [
             (0, true),
@@ -5804,8 +5837,7 @@ mod tests {
             joined(participant).we_sent
         }
 
-        let mut participant = participant::<4>();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        let mut participant = participant_with::<4>(LOW_RTCP_BW);
         assert!(send(&mut participant, 0, 1000).is_some());
         assert!(is_sender_at(&mut participant, 0));
         assert!(is_sender_at(&mut participant, 4_268_306_298));
@@ -6058,8 +6090,7 @@ mod tests {
     #[test]
     fn a_member_times_out_after_five_intervals_of_a_receiver_in_a_session_with_senders() {
         for (is_sender, timeout_ms) in [(true, 51_000), (false, 68_000)] {
-            let mut participant = participant::<4>();
-            participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+            let mut participant = participant_with::<4>(LOW_RTCP_BW);
             if is_sender {
                 assert!(send(&mut participant, 0, 1000).is_some());
             }
@@ -6078,8 +6109,7 @@ mod tests {
     /// 53 / (10 / 4) = 21.2 seconds.
     #[test]
     fn a_sender_among_many_receivers_times_out_members_after_five_intervals_of_a_receiver() {
-        let mut participant = participant::<4>();
-        participant.context.rtcp_bw = NonZeroU32::new(10).unwrap();
+        let mut participant = participant_with::<4>(LOW_RTCP_BW);
         assert!(send(&mut participant, 0, 1000).is_some());
         let compound = report_with_cnames([1, 2, 3, 4]);
         receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
@@ -6089,6 +6119,400 @@ mod tests {
         assert_eq!(participant.context.member_count(), 5);
         participant.handle_timeout(at(141_334));
         assert_eq!(participant.context.member_count(), 1);
+    }
+
+    /// 32,000 bits per second, as `RTCP_BW` is, but for one of the two groups only.
+    const SENDERS_ONLY: RtcpBandwidth = RtcpBandwidth {
+        senders: 32_000,
+        receivers: 0,
+    };
+    const RECEIVERS_ONLY: RtcpBandwidth = RtcpBandwidth {
+        senders: 0,
+        receivers: 32_000,
+    };
+    const NO_RTCP: RtcpBandwidth = RtcpBandwidth {
+        senders: 0,
+        receivers: 0,
+    };
+
+    /// Passes the time of each timeout until an interval is over, and returns the type of the
+    /// report that is then transmitted, if any.
+    fn expire<const N: usize>(participant: &mut Participant<N, 1>) -> Option<PacketType> {
+        let mut attempts = 0..10;
+        loop {
+            assert!(attempts.next().is_some());
+            while participant.poll_random() {
+                participant.handle_random(FACTOR_ONE);
+            }
+            let now = participant.poll_timeout().unwrap();
+            participant.handle_timeout(now);
+            assert!(participant.poll_timeout().unwrap() > now);
+            if joined(participant).tp == now && participant.context.random == [None; 2] {
+                break;
+            }
+        }
+        let mut buf = [0; 64];
+        let len = participant.poll_transmit(&mut buf).unwrap()?;
+        let packets = packets_from(OWN, buf.get(..len).unwrap());
+        assert_eq!(packets.len(), 2);
+        packets.first().map(|(packet_type, _)| *packet_type)
+    }
+
+    /// The participant sends one RTP packet after its third interval. It is a sender for the
+    /// next two: at the end of the third, the packet is more than two intervals old. The packet
+    /// does not bring back a report of the time before.
+    #[test]
+    fn a_participant_transmits_reports_only_if_there_is_bandwidth_for_it() {
+        let sender = Some(PacketType::SENDER_REPORT);
+        let receiver = Some(PacketType::RECEIVER_REPORT);
+        for (rtcp_bw, as_sender, as_receiver) in [
+            (SENDERS_ONLY, sender, None),
+            (RECEIVERS_ONLY, sender, receiver),
+            (NO_RTCP, None, None),
+        ] {
+            let mut participant = participant_with::<4>(rtcp_bw);
+            for _ in 0..3 {
+                assert_eq!(expire(&mut participant), as_receiver, "{rtcp_bw:?}");
+            }
+            let now = participant.context.tc;
+            let sent = participant.send_rtp_packet(
+                now,
+                Timestamp::new(0),
+                now,
+                ClockRate::new(8_000),
+                160,
+            );
+            assert!(sent.is_some());
+            assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(None));
+            for expected in [as_sender, as_sender, as_receiver, as_receiver] {
+                assert_eq!(expire(&mut participant), expected, "{rtcp_bw:?}");
+            }
+        }
+    }
+
+    /// A caller that is late can pass two times before it asks for the packet.
+    #[test]
+    fn a_report_that_is_due_is_dropped_once_the_participant_is_no_sender() {
+        for (rtcp_bw, transmitted) in [(SENDERS_ONLY, None), (RECEIVERS_ONLY, Some(44))] {
+            let mut participant = participant_with::<4>(rtcp_bw);
+            assert!(send(&mut participant, 0, 1000).is_some());
+            schedule_first(&mut participant, FACTOR_ONE);
+            participant.handle_random(FACTOR_ONE);
+            participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+            assert!(joined(&participant).transmit_pending);
+            participant.handle_timeout(at(60_000));
+            assert!(!joined(&participant).we_sent);
+            assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(transmitted));
+        }
+    }
+
+    /// Without bandwidth, the calculated interval is the minimum of 5 seconds.
+    #[test]
+    fn members_time_out_without_bandwidth_for_receivers_too() {
+        for rtcp_bw in [SENDERS_ONLY, RECEIVERS_ONLY, NO_RTCP] {
+            let mut participant = participant_with::<4>(rtcp_bw);
+            assert!(receive(&mut participant, 0, ADDRESS_A, &packet(1, 10)));
+            assert!(receive(&mut participant, 1_000, ADDRESS_A, &packet(1, 11)));
+            assert!(!receive(&mut participant, 2_000, ADDRESS_B, &packet(1, 12)));
+            participant.handle_timeout(at(26_000));
+            assert_eq!(participant.context.member_count(), 2);
+            participant.handle_timeout(at_nanos(26_000_000_001));
+            assert_eq!(participant.context.member_count(), 1);
+            assert!(receive(&mut participant, 27_000, ADDRESS_B, &packet(1, 13)));
+        }
+    }
+
+    /// Td is 5 * 53 * 8 / 80 = 26.5 seconds: all 5 members share the bandwidth for
+    /// senders, whether the participant is one or not.
+    #[test]
+    fn without_bandwidth_for_receivers_the_timeout_is_for_all_members_sharing_the_rest() {
+        for is_sender in [false, true] {
+            let mut participant = participant_with::<4>(RtcpBandwidth {
+                senders: 80,
+                receivers: 0,
+            });
+            if is_sender {
+                assert!(send(&mut participant, 0, 1000).is_some());
+            }
+            let compound = report_with_cnames([1, 2, 3, 4]);
+            receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &compound);
+            assert_eq!(joined(&participant).avg_rtcp_size, 852);
+
+            participant.handle_timeout(at(132_500));
+            assert_eq!(participant.context.member_count(), 5);
+            participant.handle_timeout(at(132_501));
+            assert_eq!(participant.context.member_count(), 1);
+        }
+    }
+
+    /// The only RTP packet of the participant is a second old, or a minute.
+    #[test]
+    fn a_participant_leaves_with_a_bye_packet_only_if_there_is_bandwidth_for_it() {
+        for (rtcp_bw, leaves_at, is_sender, expected) in [
+            (SENDERS_ONLY, 1_000, true, Some(52)),
+            (SENDERS_ONLY, 60_000, false, None),
+            (RECEIVERS_ONLY, 1_000, true, Some(52)),
+            (RECEIVERS_ONLY, 60_000, false, Some(52)),
+            (NO_RTCP, 1_000, true, None),
+            (NO_RTCP, 60_000, false, None),
+        ] {
+            let mut participant = participant_with::<4>(rtcp_bw);
+            schedule_first(&mut participant, FACTOR_ONE);
+            assert!(send(&mut participant, 0, 1000).is_some());
+            participant.handle_timeout(at(leaves_at));
+            assert_eq!(joined(&participant).we_sent, is_sender);
+            participant.leave(at(leaves_at));
+            assert_eq!(participant.poll_transmit(&mut [0; 52]), Ok(expected));
+            assert_left(&mut participant);
+        }
+    }
+
+    /// The first interval is 80 * 8 / 80 = 8 seconds divided by e-3/2: the bandwidth for
+    /// senders is not for one sender alone, because one that is leaving no longer is one.
+    #[test]
+    fn without_bandwidth_for_receivers_the_bye_packet_of_a_sender_waits_in_a_large_session() {
+        let mut participant = participant_with::<64>(RtcpBandwidth {
+            senders: 80,
+            receivers: 0,
+        });
+        assert!(send(&mut participant, 0, 1000).is_some());
+        for ssrc in 1..=50 {
+            receive_rtcp(&mut participant, 3_000, RTCP_ADDRESS_A, &report_of(ssrc));
+        }
+        participant.handle_random(FACTOR_ONE);
+        participant.leave(LEAVE);
+        assert_eq!(participant.poll_transmit(&mut [0; 52]), Ok(None));
+        let goodbye = at_nanos(10_566_625_074);
+        assert_eq!(participant.poll_timeout(), Some(goodbye));
+        participant.handle_random(FACTOR_ONE);
+        participant.handle_timeout(goodbye);
+        assert_eq!(participant.poll_transmit(&mut [0; 52]), Ok(Some(52)));
+        assert_left(&mut participant);
+    }
+
+    /// The participant has sent an RTP packet before the collision or not, and has become a
+    /// receiver again or not.
+    #[test]
+    fn a_collision_leads_to_a_bye_packet_if_there_is_any_bandwidth() {
+        for (rtcp_bw, has_sent, expected) in [
+            (SENDERS_ONLY, true, Some(52)),
+            (SENDERS_ONLY, false, None),
+            (RECEIVERS_ONLY, true, Some(52)),
+            (NO_RTCP, true, None),
+        ] {
+            for (collides_at, is_sender) in [(1_000, has_sent), (60_000, false)] {
+                let mut participant = participant_with::<4>(rtcp_bw);
+                schedule_first(&mut participant, FACTOR_ONE);
+                if has_sent {
+                    assert!(send(&mut participant, 0, 1000).is_some());
+                }
+                participant.handle_timeout(at(collides_at));
+                assert_eq!(joined(&participant).we_sent, is_sender);
+                assert!(receive(
+                    &mut participant,
+                    collides_at,
+                    ADDRESS_A,
+                    &packet(OWN, 10)
+                ));
+                assert!(participant.poll_ssrc());
+                assert_eq!(participant.poll_transmit(&mut [0; 52]), Ok(expected));
+                participant.handle_ssrc(SsrcIdentifier::new(200));
+                assert_eq!(joined(&participant).ssrc, SsrcIdentifier::new(200));
+            }
+        }
+    }
+
+    /// It is for the SSRC identifier that collided, and not for leaving. The participant was a
+    /// sender until the collision or not.
+    #[test]
+    fn a_bye_packet_after_a_collision_is_transmitted_by_a_participant_that_leaves_before_it() {
+        for (rtcp_bw, expected) in [
+            (SENDERS_ONLY, Some(52)),
+            (RECEIVERS_ONLY, Some(52)),
+            (NO_RTCP, None),
+        ] {
+            for (collides_at, is_sender) in [(1_000, true), (60_000, false)] {
+                let mut participant = participant_with::<4>(rtcp_bw);
+                schedule_first(&mut participant, FACTOR_ONE);
+                assert!(send(&mut participant, 0, 1000).is_some());
+                participant.handle_timeout(at(collides_at));
+                assert_eq!(joined(&participant).we_sent, is_sender);
+                assert!(receive(
+                    &mut participant,
+                    collides_at,
+                    ADDRESS_A,
+                    &packet(OWN, 10)
+                ));
+                participant.leave(at(collides_at));
+                assert_eq!(participant.poll_transmit(&mut [0; 52]), Ok(expected));
+                assert_left(&mut participant);
+            }
+        }
+    }
+
+    /// The participant is no longer a sender with its new SSRC identifier.
+    #[test]
+    fn a_report_that_was_due_before_a_collision_needs_bandwidth_for_receivers() {
+        for (rtcp_bw, transmitted) in [(SENDERS_ONLY, None), (RECEIVERS_ONLY, Some(24))] {
+            let mut participant = participant_with::<4>(rtcp_bw);
+            assert!(send(&mut participant, 0, 1000).is_some());
+            schedule_first(&mut participant, FACTOR_ONE);
+            participant.handle_random(FACTOR_ONE);
+            participant.handle_timeout(Instant::new(FIRST_INTERVAL));
+            assert!(receive(
+                &mut participant,
+                2_100,
+                ADDRESS_A,
+                &packet(OWN, 10)
+            ));
+            assert!(awaiting_ssrc(&participant).joined.transmit_pending);
+            assert!(participant.poll_transmit(&mut [0; 64]).unwrap().is_some());
+            participant.handle_ssrc(SsrcIdentifier::new(200));
+            assert_eq!(participant.poll_transmit(&mut [0; 64]), Ok(transmitted));
+        }
+    }
+
+    /// What `transmitted_with` counts.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Transmitted {
+        reports: u32,
+        goodbyes_after_a_collision: u32,
+        goodbyes_after_leaving: u32,
+    }
+
+    /// Passes 1,000 random inputs (from `SplitMix64`) and then leaves. Checks that each compound
+    /// packet is one for which there is bandwidth, and that the participant leaves in the end.
+    ///
+    /// Now and then, a minute passes, after which the participant is no sender, or the caller does
+    /// not ask for a packet or pass an identifier at once. Without bandwidth for receivers, only a
+    /// sender leaves with a BYE packet, or a participant that still has to transmit the one after
+    /// a collision.
+    fn transmitted_with<const N: usize>(
+        rtcp_bw: RtcpBandwidth,
+        sends: bool,
+        seed: u64,
+        transmitted: &mut Transmitted,
+    ) {
+        let mut state = seed;
+        let mut random = move |limit: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)).checked_rem(limit).unwrap()
+        };
+        let mut participant = participant_with::<N>(rtcp_bw);
+        let (mut now, mut own, mut sequence_number) = (0_u64, OWN, 0_u16);
+        let (mut has_sent, mut leaves_with_goodbye) = (false, false);
+        for step in 0..1_400 {
+            let elapsed = if random(40) == 0 {
+                60_000
+            } else {
+                random(2_500)
+            };
+            now = now.wrapping_add(elapsed);
+            let octet = u8::try_from(random(12)).unwrap().wrapping_add(1);
+            let ssrc = u32::from(octet);
+            sequence_number = sequence_number.wrapping_add(1);
+            match random(40) {
+                0..=13 => {
+                    _ = receive(
+                        &mut participant,
+                        now,
+                        ADDRESS_A,
+                        &packet(ssrc, sequence_number),
+                    )
+                }
+                14..=22 => receive_rtcp(&mut participant, now, RTCP_ADDRESS_A, &report_of(ssrc)),
+                23 => {
+                    let compound = report_of(ssrc).with(&goodbye(&[0, 0, 0, octet]));
+                    receive_rtcp(&mut participant, now, RTCP_ADDRESS_A, &compound);
+                }
+                24 => {
+                    _ = receive(
+                        &mut participant,
+                        now,
+                        ADDRESS_B,
+                        &packet(own, sequence_number),
+                    )
+                }
+                25 => receive_rtcp(&mut participant, now, ADDRESS_B, &report_of(own)),
+                26..=31 if sends => has_sent |= send(&mut participant, now, 0).is_some(),
+                _ => {}
+            }
+            if step == 1_000 {
+                leaves_with_goodbye = match participant.state {
+                    State::Joined(state) => state.we_sent,
+                    State::AwaitingSsrc(state) => state.goodbye_pending,
+                    State::Leaving(_) | State::Left => false,
+                };
+                participant.leave(at(now));
+            }
+
+            loop {
+                while participant.poll_random() {
+                    participant.handle_random(u32::try_from(random(1 << 32)).unwrap());
+                }
+                if participant
+                    .poll_timeout()
+                    .is_some_and(|timeout| timeout <= at(now))
+                {
+                    participant.handle_timeout(at(now));
+                }
+                if random(4) == 0 {
+                    break;
+                }
+                let before = participant.state;
+                let has_written = participant.poll_transmit(&mut [0; 512]).unwrap().is_some();
+                if has_written {
+                    let (count, is_for_senders) = match before {
+                        State::Joined(state) => (&mut transmitted.reports, state.we_sent),
+                        State::AwaitingSsrc(_) => {
+                            (&mut transmitted.goodbyes_after_a_collision, true)
+                        }
+                        State::Leaving(_) | State::Left => {
+                            (&mut transmitted.goodbyes_after_leaving, leaves_with_goodbye)
+                        }
+                    };
+                    *count = count.wrapping_add(1);
+                    assert!(
+                        rtcp_bw.receivers > 0
+                            || (rtcp_bw.senders > 0 && has_sent && is_for_senders),
+                        "{rtcp_bw:?}, seed {seed}: {before:?}"
+                    );
+                }
+                if participant.poll_ssrc() {
+                    own = own.wrapping_add(1);
+                    participant.handle_ssrc(SsrcIdentifier::new(own));
+                } else if !has_written {
+                    break;
+                }
+            }
+        }
+        assert_eq!(participant.state, State::Left, "{rtcp_bw:?}, seed {seed}");
+    }
+
+    /// The table has room for all 12 sources, or for 4 of them.
+    #[test]
+    fn nothing_is_transmitted_without_bandwidth_whatever_the_inputs_are() {
+        for (rtcp_bw, sends, transmits) in [
+            (SENDERS_ONLY, true, true),
+            (SENDERS_ONLY, false, false),
+            (RECEIVERS_ONLY, true, true),
+            (NO_RTCP, true, false),
+        ] {
+            let mut transmitted = Transmitted::default();
+            for seed in 0..20 {
+                transmitted_with::<4>(rtcp_bw, sends, seed, &mut transmitted);
+                transmitted_with::<16>(rtcp_bw, sends, seed, &mut transmitted);
+            }
+            if transmits {
+                assert!(transmitted.reports > 0, "{rtcp_bw:?}");
+                assert!(transmitted.goodbyes_after_a_collision > 0, "{rtcp_bw:?}");
+                assert!(transmitted.goodbyes_after_leaving > 0, "{rtcp_bw:?}");
+            } else {
+                assert_eq!(transmitted, Transmitted::default(), "{rtcp_bw:?}");
+            }
+        }
     }
 
     #[cfg(target_pointer_width = "64")]

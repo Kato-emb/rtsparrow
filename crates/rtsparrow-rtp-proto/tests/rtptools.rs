@@ -739,12 +739,12 @@ mod encoder {
 
 #[cfg(test)]
 mod appendix_a {
-    use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+    use core::{net::SocketAddr, time::Duration};
     use std::fmt::Write;
 
     use rtsparrow_rtp_proto::{
         SsrcIdentifier, ntp, rtcp, rtp,
-        session::{Instant, Participant},
+        session::{Instant, Participant, RtcpBandwidth},
     };
 
     use super::rtcp_helpers::{assert_encodes_to, assert_source_description, single_packet};
@@ -956,7 +956,10 @@ mod appendix_a {
             SsrcIdentifier::new(0xffff_ffff),
             b"cname",
             [(rtp::PayloadType::new(0).unwrap(), rtp::ClockRate::new(8000))],
-            NonZeroU32::new(1000).unwrap(),
+            RtcpBandwidth {
+                senders: 2_000,
+                receivers: 6_000,
+            },
             28,
         )
         .unwrap();
