@@ -33,6 +33,10 @@ pub(crate) struct Entry {
     pub(crate) rtcp_address: Option<SocketAddr>,
     /// The other state for the source.
     pub(crate) member: Member,
+    /// The number of reception report blocks that the participant had sent in all, right after
+    /// the last one about the source or when it made the entry. The source with the lowest
+    /// number waits longest.
+    pub(crate) waiting_since: u64,
 }
 
 #[cfg(test)]
@@ -63,6 +67,7 @@ mod tests {
             rtp_address: Some(from),
             rtcp_address: None,
             member: Member::new(arrival),
+            waiting_since: 0,
         }
     }
 

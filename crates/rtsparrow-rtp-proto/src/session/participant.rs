@@ -1,3 +1,4 @@
+use core::cmp::Reverse;
 use core::iter;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
@@ -126,12 +127,11 @@ struct Context<const N: usize, const P: usize> {
     cname_len: usize,
     /// The time of the last input that was not ignored.
     tc: Instant,
-    /// The last member that a reception report block was sent about, or `None` if
-    /// there is none yet.
-    ///
-    /// The next report starts from the SSRC identifier after it. It need not be in
-    /// the member table any more, since only its value is compared.
-    last_reported: Option<SsrcIdentifier>,
+    /// The number of reception report blocks sent. It numbers the entries of the member
+    /// table ([`Entry::waiting_since`]), and every second block is for a source with losses.
+    // Not 32 bits, which can wrap around: a source that waited since before that would be
+    // behind all others.
+    blocks_sent: u64,
     /// The length of the buffer that the last [`Participant::poll_transmit`] without an
     /// error got, whether it wrote a packet or not. `None` if there was no such call yet.
     last_buf_len: Option<usize>,
@@ -325,7 +325,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 cname: cname_octets,
                 cname_len: cname.len(),
                 tc: now,
-                last_reported: None,
+                blocks_sent: 0,
                 last_buf_len: None,
                 conflicting_rtp_addresses: ConflictingAddresses::new(),
                 conflicting_rtcp_addresses: ConflictingAddresses::new(),
@@ -789,8 +789,25 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// sent an RTP data packet since the last report or the one before it, and a receiver
     /// report if not (RFC 3550 §6.4). It has a reception report block for each source from
     /// which RTP data packets were received since the last report about it. The blocks
-    /// that do not fit in `buf` are left for the next compound packets, so that all sources
-    /// are reported in turn (RFC 3550 §6.4).
+    /// that do not fit in `buf` are left for the next compound packets.
+    ///
+    /// # Which sources are reported first
+    ///
+    /// If not all blocks fit, they are alternately about:
+    ///
+    /// - the source that waits longest since the last block about it, or since it appeared,
+    ///   "so that all sources are reported" (RFC 3550 §6.4)
+    /// - the source with the highest fraction lost since the last block about it, because
+    ///   "priority SHOULD be given to reports on sources that have high packet loss rates"
+    ///   (RFC 8083 §4.3). Without losses, it is again the one that waits longest.
+    ///
+    /// So a source is reported after at most 2`N`/k compound packets, rounded up, if `buf`
+    /// always has room for k blocks, whatever the number of sources with losses is. If `buf`
+    /// has no room for any block, no source is reported.
+    ///
+    /// RFC 8083 does not define how much priority that is: one half of the blocks is a choice of
+    /// this crate. Any loss counts, but the fraction lost is in 1/256, rounded down, so a
+    /// smaller one is no loss.
     ///
     /// # The length of `buf`
     ///
@@ -1039,6 +1056,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
             rtp_address: None,
             rtcp_address: Some(from),
             member,
+            waiting_since: self.blocks_sent,
         };
         self.insert(arrival, identifier, entry);
     }
@@ -1103,14 +1121,16 @@ impl<const N: usize, const P: usize> Context<N, P> {
         from: SocketAddr,
         member: Member,
     ) {
-        let rtcp_address = self
-            .members
-            .get_mut(&identifier)
-            .and_then(|entry| entry.rtcp_address);
+        if let Some(entry) = self.members.get_mut(&identifier) {
+            entry.rtp_address = Some(from);
+            entry.member = member;
+            return;
+        }
         let entry = Entry {
             rtp_address: Some(from),
-            rtcp_address,
+            rtcp_address: None,
             member,
+            waiting_since: self.blocks_sent,
         };
         self.insert(arrival, identifier, entry);
     }
@@ -1289,8 +1309,6 @@ impl<const N: usize, const P: usize> Context<N, P> {
 
     /// Takes the reception report blocks of one report, at most `max_count` and at most as
     /// many as a report can hold, and starts the next reporting interval of their sources.
-    /// They are the first ones that are due, in the order of the SSRC identifiers after the
-    /// one that the last block was sent about, modulo 2^32.
     fn take_report_blocks(
         &mut self,
         max_count: usize,
@@ -1303,38 +1321,43 @@ impl<const N: usize, const P: usize> Context<N, P> {
             if report_blocks.push(block).is_err() {
                 break;
             }
+            self.blocks_sent = self.blocks_sent.saturating_add(1);
             if let Some(entry) = self.members.get_mut(&block.ssrc) {
                 entry.member.handle_report_sent();
+                entry.waiting_since = self.blocks_sent;
             }
-            self.last_reported = Some(block.ssrc);
         }
         report_blocks
     }
 
     /// The reception report block that is to be sent next, or `None` if none is due.
+    ///
+    /// [`Participant::poll_transmit`] says which source it is about. The source that waits
+    /// longest also comes first among equal losses, and the lowest SSRC identifier among
+    /// sources that wait equally long.
     fn next_report_block(&self) -> Option<ReportBlock> {
-        // Not the order of the member table, starting after the last reported member:
-        // that place is lost when the member is deleted, and starting over from the
-        // beginning each time would never reach the members at the end.
-        let turn = |ssrc: SsrcIdentifier| match self.last_reported {
-            Some(last) => ssrc.get().wrapping_sub(last.get()).wrapping_sub(1),
-            None => ssrc.get(),
-        };
-        let (ssrc, member, statistics) = self
+        // Not the order of the SSRC identifiers, starting after the last reported one: new
+        // sources with identifiers right after it can come before the others each time.
+        //
+        // Not only the sources with losses while there are any: if they are enough to fill
+        // each packet, the others are never reported.
+        let for_loss = self.blocks_sent % 2 == 1;
+        let (ssrc, entry, statistics) = self
             .members
             .iter()
-            .filter_map(|(ssrc, entry)| {
-                Some((*ssrc, &entry.member, due_statistics(&entry.member)?))
-            })
-            .min_by_key(|(ssrc, _, _)| turn(*ssrc))?;
+            .filter_map(|(ssrc, entry)| Some((*ssrc, entry, due_statistics(&entry.member)?)))
+            .min_by_key(|(ssrc, entry, statistics)| {
+                let fraction_lost = for_loss.then(|| statistics.fraction_lost());
+                (Reverse(fraction_lost), entry.waiting_since, *ssrc)
+            })?;
         Some(ReportBlock {
             ssrc,
             fraction_lost: statistics.fraction_lost(),
             cumulative_lost: statistics.cumulative_lost(),
             extended_highest_sequence_number: statistics.extended_highest_sequence_number(),
             interarrival_jitter: statistics.interarrival_jitter(),
-            last_sr: member.last_sr(),
-            delay_since_last_sr: member.delay_since_last_sr(self.tc),
+            last_sr: entry.member.last_sr(),
+            delay_since_last_sr: entry.member.delay_since_last_sr(self.tc),
         })
     }
 
@@ -3560,10 +3583,7 @@ mod tests {
         );
         assert_eq!(joined(&participant), state);
         assert_eq!([1, 2].map(|ssrc| entry(&mut participant, ssrc)), entries);
-        assert_eq!(
-            participant.context.last_reported,
-            Some(SsrcIdentifier::new(1))
-        );
+        assert_eq!(participant.context.blocks_sent, 1);
     }
 
     #[test]
@@ -3633,33 +3653,155 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_source_is_reported_while_others_are_replaced() {
-        let mut participant = participant::<3>();
-        for ssrc in [1, 2, 3] {
-            receive_all(&mut participant, 0, ssrc, [10, 11]);
-        }
-        for (gone, new, sequence_number, expected) in [
-            (2, 4, 12, [1, 2]),
-            (4, 5, 13, [3, 4]),
-            (5, 6, 14, [5, 1]),
-            (6, 7, 15, [3, 6]),
-            (7, 8, 16, [7, 1]),
-            (8, 9, 17, [3, 8]),
-        ] {
-            let mut buf = [0; 72];
-            let (_, blocks) = transmit(&mut participant, 0, &mut buf);
-            assert!(sources(blocks).eq(expected));
+    /// The sources of the report blocks in the next compound packet, which has room for
+    /// `count` of them.
+    fn next_sources<const N: usize>(participant: &mut Participant<N, 1>, count: usize) -> Vec<u32> {
+        let blocks_len = count.saturating_mul(REPORT_BLOCK_SIZE);
+        let len = smallest_compound_packet_size(CNAME.len()).saturating_add(blocks_len);
+        let mut buf = vec![0; len];
+        let (_, blocks) = transmit(participant, 0, &mut buf);
+        sources(blocks).collect()
+    }
 
-            participant
-                .context
-                .members
-                .retain(|ssrc, _| ssrc.get() != gone);
-            receive_all(&mut participant, 0, new, [10, 11]);
-            for ssrc in [1, 3] {
-                receive_all(&mut participant, 0, ssrc, [sequence_number]);
+    /// Passes 16 RTP packets of `ssrc` to the participant, without the last but one if
+    /// `loses`. The sequence numbers are those of the reporting interval `interval`.
+    fn receive_interval<const N: usize>(
+        participant: &mut Participant<N, 1>,
+        ssrc: u32,
+        interval: u16,
+        loses: bool,
+    ) {
+        let first = interval.checked_mul(16).unwrap();
+        for sequence_number in (first..).take(16) {
+            if !loses || sequence_number % 16 != 14 {
+                receive_all(participant, 0, ssrc, [sequence_number]);
             }
         }
+    }
+
+    /// "so that all sources are reported" (RFC 3550 §6.4), whatever the SSRC identifiers and
+    /// the losses of sources that come and go are. With room for k blocks, a source waits for
+    /// at most 2N/k compound packets. Every second source that appears sends an RTCP packet
+    /// before its RTP packets.
+    #[test]
+    fn every_source_is_reported_while_others_are_replaced() {
+        const N: usize = 16;
+        let identifiers_in_order: [fn(u32) -> u32; 3] = [
+            |n| 1_000 + n,
+            |n| u32::MAX - n,
+            |n| n.wrapping_mul(0x9e37_79b9) | 1 << 31,
+        ];
+        for identifier in identifiers_in_order {
+            for (new, loses, count) in [(2, false, 2), (2, true, 2), (8, true, 2), (8, true, 1)] {
+                let mut participant = participant::<N>();
+                let mut waited = 0;
+                let mut appeared = 0;
+                for interval in 0..200 {
+                    receive_interval(&mut participant, 500, interval, false);
+                    participant
+                        .context
+                        .members
+                        .retain(|ssrc, _| ssrc.get() == 500);
+                    for _ in 0..new {
+                        let ssrc = identifier(appeared);
+                        if appeared % 2 == 0 {
+                            receive_rtcp(&mut participant, 0, ADDRESS_A, &report_of(ssrc));
+                        }
+                        receive_interval(&mut participant, ssrc, 0, loses);
+                        appeared += 1;
+                    }
+                    waited += 1;
+                    if next_sources(&mut participant, count).contains(&500) {
+                        waited = 0;
+                    }
+                    assert!(waited < 2 * N / count, "{new} {loses} {count} {interval}");
+                }
+            }
+        }
+    }
+
+    /// Whatever the number of sources with losses is. With n sources, a source waits for at
+    /// most 2n/k compound packets.
+    #[test]
+    fn all_sources_are_reported_if_some_or_all_have_losses() {
+        for lossy in 0..=8 {
+            for count in 1..=5 {
+                let mut participant = participant::<8>();
+                let mut waited = [0; 8];
+                for interval in 0..100 {
+                    for ssrc in 1..=8 {
+                        receive_interval(&mut participant, ssrc, interval, ssrc <= lossy);
+                    }
+                    let reported = next_sources(&mut participant, count);
+                    assert_eq!(reported.len(), count);
+                    for (waited, ssrc) in waited.iter_mut().zip(1..) {
+                        *waited = if reported.contains(&ssrc) {
+                            0
+                        } else {
+                            *waited + 1
+                        };
+                        assert!(
+                            *waited < (2 * 8_usize).div_ceil(count),
+                            "{lossy} {count} {ssrc}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// "priority SHOULD be given to reports on sources that have high packet loss rates"
+    /// (RFC 8083 §4.3). Only the source 3 has losses. With an odd number of blocks in each
+    /// packet, the next packet goes on where the last one ended.
+    #[test]
+    fn every_second_block_is_about_the_source_with_the_highest_loss() {
+        for (count, expected) in [
+            (1, [1, 3, 2, 3, 4, 3, 1, 3, 2, 3, 4, 3]),
+            (3, [1, 3, 2, 3, 4, 1, 2, 3, 4, 3, 1, 2]),
+        ] {
+            let mut participant = participant::<4>();
+            for (interval, expected) in (0..).zip(expected.chunks(count)) {
+                for ssrc in 1..=4 {
+                    receive_interval(&mut participant, ssrc, interval, ssrc == 3);
+                }
+                assert_eq!(
+                    next_sources(&mut participant, count),
+                    expected,
+                    "{interval}"
+                );
+            }
+        }
+    }
+
+    /// The sources 3, 4 and 5 lose the same fraction, until 5 loses more in the last interval.
+    #[test]
+    fn the_source_that_waits_longest_comes_first_among_equal_losses() {
+        let mut participant = participant::<5>();
+        for (interval, expected) in [(0, [1, 3]), (1, [2, 4]), (2, [5, 3])] {
+            for ssrc in 1..=5 {
+                receive_interval(&mut participant, ssrc, interval, ssrc >= 3);
+            }
+            assert_eq!(next_sources(&mut participant, 2), expected, "{interval}");
+        }
+        for ssrc in 1..=5 {
+            receive_interval(&mut participant, ssrc, 3, ssrc >= 3);
+        }
+        receive_all(&mut participant, 0, 5, [70]);
+        assert_eq!(next_sources(&mut participant, 2), [1, 5]);
+    }
+
+    /// The fraction lost is that since the last report, not since the first packet.
+    #[test]
+    fn a_loss_before_the_last_report_gives_no_priority() {
+        let mut participant = participant::<4>();
+        for ssrc in 1..=4 {
+            receive_interval(&mut participant, ssrc, 0, ssrc == 3);
+        }
+        assert_eq!(next_sources(&mut participant, 2), [1, 3]);
+        for ssrc in 1..=4 {
+            receive_interval(&mut participant, ssrc, 1, false);
+        }
+        assert_eq!(next_sources(&mut participant, 4), [2, 4, 1, 3]);
     }
 
     #[test]
@@ -4036,6 +4178,37 @@ mod tests {
                 (PacketType::SOURCE_DESCRIPTION, Vec::new()),
             ]
         );
+    }
+
+    /// The order goes on from the last report to a compound packet with a BYE packet, and after
+    /// a collision to the next report.
+    #[test]
+    fn blocks_before_a_bye_packet_are_in_the_same_order() {
+        for collides in [false, true] {
+            let mut participant = reporting(1);
+            for ssrc in 1..=5 {
+                receive_interval(&mut participant, ssrc, 0, ssrc >= 4);
+            }
+            assert_eq!(next_sources(&mut participant, 1), [1]);
+            if collides {
+                receive_rtcp(&mut participant, 3_500, ADDRESS_B, &report_of(OWN));
+            } else {
+                participant.leave(LEAVE);
+            }
+            let mut buf = [0; 80];
+            assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(80)));
+            let packets = packets_from(OWN, &buf);
+            assert_eq!(packets.first().unwrap().1, [4, 2]);
+            assert_eq!(packets.last().unwrap().0, PacketType::GOODBYE);
+
+            if collides {
+                participant.handle_ssrc(SsrcIdentifier::new(200));
+                make_due(&mut participant, 4_000);
+                let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+                let packets = packets_from(200, buf.get(..len).unwrap());
+                assert_eq!(packets.first().unwrap().1, [5, 3]);
+            }
+        }
     }
 
     /// 16 times the octets of the compound packet with the BYE packet, with the headers of
