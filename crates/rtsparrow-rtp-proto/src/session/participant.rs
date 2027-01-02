@@ -82,7 +82,8 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// `N` should be at least the number of participants that send RTP packets at the same time.
 /// Receivers and contributing sources need no place: when the table is full, a source of RTP
 /// packets takes the place of a source that is not a sender. One that has stopped sending gives
-/// up its place only if there is no other, and only once it has timed out as a sender.
+/// up its place only if there is no other, and only once it has timed out as a sender. One that
+/// has sent an RTP packet but is not a sender yet keeps its place for as long as a sender would.
 ///
 /// The participant accepts the packets of a source without a place in the table, but sends no
 /// reception report block about it, whatever the size of the RTCP packets, and does not count
@@ -95,7 +96,8 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 /// loop of its packets.
 ///
 /// RTP packets with chosen SSRC identifiers can take the places of all sources that are not
-/// senders. New senders then get no place until those identifiers time out.
+/// senders. New senders then get no place until no RTP packet has come from those identifiers
+/// for as long as it takes a sender to time out.
 ///
 /// The participant does count a source without a place among the members: "any algorithm
 /// considered SHOULD NOT substantially underestimate the group size" (RFC 3550 §6.2.1). It
@@ -920,7 +922,7 @@ impl<const N: usize, const P: usize> Context<N, P> {
         let mut member = match self.members.get_mut(&packet.ssrc) {
             Some(entry) => entry.member,
             None => {
-                self.make_room();
+                self.make_room(arrival, packet.ssrc);
                 Member::new(arrival)
             }
         };
@@ -1154,11 +1156,11 @@ impl<const N: usize, const P: usize> Context<N, P> {
         self.insert(arrival, identifier, entry);
     }
 
-    /// Removes an entry that is not that of a sender from the member table, if the table is
-    /// full and there is one. Its source still counts if it did.
+    /// Removes an entry from the member table for the source `incoming`, if the table is full
+    /// and [`Member::replacement_order`] allows it. Its source still counts if it did.
     ///
     /// Of two entries alike, it removes that of the source not heard for longer.
-    fn make_room(&mut self) {
+    fn make_room(&mut self, arrival: Instant, incoming: SsrcIdentifier) {
         if !self.members.is_full() {
             return;
         }
@@ -1174,6 +1176,8 @@ impl<const N: usize, const P: usize> Context<N, P> {
             return;
         };
         if member.is_valid() {
+            // Not only when `incoming` is inserted: a full sample would have no room for both.
+            self.untabled.remove(incoming, arrival);
             // Not the time now: the source would time out later than in the table.
             self.untabled.add(ssrc, member.last_heard());
         }
@@ -4598,6 +4602,67 @@ mod tests {
                 let count = if seconds < times_out { 3 } else { 2 };
                 assert_eq!(participant.context.member_count(), count, "{seconds}");
             }
+        }
+    }
+
+    /// The source that gets the place had none before, so as many sources are without a place as
+    /// before. Up to 192 of them are counted one by one.
+    #[test]
+    fn a_source_that_gets_the_place_of_another_makes_room_in_the_sample() {
+        for without_a_place in [191, 192] {
+            let mut participant = participant::<1>();
+            let last = 200 + without_a_place;
+            for ssrc in 200..=last {
+                receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &report_of(ssrc));
+            }
+            let count = without_a_place + 2;
+            assert_eq!(participant.context.member_count(), count);
+            receive_all(&mut participant, 20, last, [10, 11]);
+            assert_eq!(entry(&mut participant, 200), None);
+            assert!(entry(&mut participant, last).is_some());
+            assert_eq!(participant.context.member_count(), count);
+        }
+    }
+
+    /// A packet with its CNAME, or one that has it as a CSRC, makes source 1 valid. Its second
+    /// RTP packet then makes it a sender.
+    #[test]
+    fn a_source_with_one_rtp_packet_keeps_its_place_once_it_is_valid() {
+        let validate: [fn(&mut Participant<2, 1>); 2] = [
+            |participant| receive_rtcp(participant, 20, RTCP_ADDRESS_A, &report_of(1)),
+            |participant| {
+                let packet = with_csrc(packet(3, 12), &[0, 0, 0, 1]);
+                assert!(receive(participant, 20, ADDRESS_A, &packet));
+            },
+        ];
+        for validate in validate {
+            let mut participant = participant::<2>();
+            receive_all(&mut participant, 0, 3, [10, 11]);
+            receive_all(&mut participant, 0, 1, [10]);
+            validate(&mut participant);
+            assert_eq!(validity(&mut participant, 1), Some(true));
+            receive_all(&mut participant, 40, 2, [10]);
+            assert_eq!(entry(&mut participant, 2), None);
+            receive_all(&mut participant, 60, 1, [11]);
+            assert_eq!(participant.context.sender_count(), 2);
+        }
+    }
+
+    /// Otherwise a receiver that has sent one RTP packet would keep its place for as long as it
+    /// sends RTCP packets.
+    #[test]
+    fn a_source_with_one_rtp_packet_gives_up_its_place_after_the_sender_timeout() {
+        for valid in [false, true] {
+            let mut participant = participant::<1>();
+            receive_all(&mut participant, 0, 1, [10]);
+            if valid {
+                receive_rtcp(&mut participant, 0, RTCP_ADDRESS_A, &report_of(1));
+            }
+            receive_all(&mut participant, 0, 2, [10]);
+            assert_eq!(entry(&mut participant, 2), None);
+            time_out_senders(&mut participant);
+            receive_all(&mut participant, 0, 2, [10]);
+            assert!(entry(&mut participant, 2).is_some());
         }
     }
 

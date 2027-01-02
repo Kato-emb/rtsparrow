@@ -105,7 +105,7 @@ impl UntabledMembers {
         }
     }
 
-    /// The source has left, or it has a place in the member table now.
+    /// The source has left, or it gets a place in the member table.
     pub(crate) fn remove(&mut self, ssrc: SsrcIdentifier, now: Instant) {
         self.now = now;
         let gone = self.hash(ssrc);
