@@ -3,11 +3,10 @@
 #[cfg(test)]
 mod tests {
     use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use core::num::NonZeroU32;
     use core::time::Duration;
 
     use rtsparrow_rtp_proto::rtp::{CsrcList, PayloadType, SequenceNumber, Timestamp};
-    use rtsparrow_rtp_proto::session::{self, Instant, Participant};
+    use rtsparrow_rtp_proto::session::{self, Instant, Participant, RtcpBandwidth};
     use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
     const ADDRESS_A: SocketAddr = address(1);
@@ -45,7 +44,10 @@ mod tests {
             SsrcIdentifier::new(100),
             b"a@b",
             payload_types.map(|(value, rate)| (PayloadType::new(value).unwrap(), rate)),
-            NonZeroU32::new(4_000).unwrap(),
+            RtcpBandwidth {
+                senders: 8_000,
+                receivers: 24_000,
+            },
             28,
         )
         .unwrap()

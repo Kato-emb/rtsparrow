@@ -22,6 +22,14 @@ const fn at(seconds: u64) -> Instant {
     Instant::new(Duration::from_secs(seconds))
 }
 
+/// `octets` per second, for senders only.
+fn for_senders_only(octets: u32) -> RtcpBandwidth {
+    RtcpBandwidth {
+        senders: u64::from(octets).saturating_mul(8),
+        receivers: 0,
+    }
+}
+
 /// An RTCP packet that a participant has transmitted.
 struct Transmission {
     time: Instant,
@@ -95,20 +103,24 @@ struct Network<const N: usize = 64> {
 impl Network {
     /// Each member table has room for more members than the session has.
     fn new(seed: u64, ssrcs: impl IntoIterator<Item = u32>, rtcp_bw: u32) -> Self {
-        Self::with_capacity(seed, ssrcs, rtcp_bw)
+        Self::with_capacity(seed, ssrcs, rtcp_bandwidth(rtcp_bw))
     }
 }
 
 impl<const N: usize> Network<N> {
     /// A participant for each SSRC identifier joins at 0. Each has its own CNAME of 13 octets.
-    fn with_capacity(seed: u64, ssrcs: impl IntoIterator<Item = u32>, rtcp_bw: u32) -> Self {
+    fn with_capacity(
+        seed: u64,
+        ssrcs: impl IntoIterator<Item = u32>,
+        rtcp_bw: RtcpBandwidth,
+    ) -> Self {
         let participants = (1..).zip(ssrcs).map(|(host, ssrc)| {
             let participant = Participant::new(
                 at(0),
                 SsrcIdentifier::new(ssrc),
                 format!("participant{host:02}").as_bytes(),
                 [(PCMU, CLOCK_RATE)],
-                NonZeroU32::new(rtcp_bw).unwrap(),
+                rtcp_bw,
                 LOWER_LAYER_HEADERS,
             );
             (address(host), participant.unwrap())
@@ -288,6 +300,17 @@ fn assert_octets(seed: u64, name: &str, transmitted: u64, expected: u64) {
     );
 }
 
+/// Checks that the participants transmit at most `limit` octets in any 5 seconds.
+#[track_caller]
+fn assert_peak<const N: usize>(seed: u64, network: &Network<N>, limit: u64) {
+    for transmission in &network.transmissions {
+        let start = transmission.time;
+        let end = start.checked_add(Duration::from_secs(5)).unwrap();
+        let octets = network.octets(start..end, 0..network.participants.len());
+        assert!(octets <= limit, "seed {seed}: {octets} from {start:?}");
+    }
+}
+
 /// A steady session of 1 sender and 3 receivers, with B = 20, for 4,400 seconds from 130
 /// seconds on. Each participant transmits about 260 RTCP packets.
 ///
@@ -332,7 +355,7 @@ fn steady_session_of_50() {
 #[test]
 fn steady_session_with_more_receivers_than_places() {
     for seed in 0..SEEDS_FOR_STATISTICS {
-        let mut network = Network::<16>::with_capacity(seed, 1..=50, 300);
+        let mut network = Network::<16>::with_capacity(seed, 1..=50, rtcp_bandwidth(300));
         network.run_until(at(60));
         network.senders = 5;
         network.next_rtp = at(60);
@@ -356,11 +379,34 @@ fn steady_session_with_more_receivers_than_places() {
 #[test]
 fn steady_session_with_more_senders_than_places() {
     for seed in 0..SEEDS_FOR_STATISTICS {
-        let mut network = Network::<4>::with_capacity(seed, 1..=50, 300);
+        let mut network = Network::<4>::with_capacity(seed, 1..=50, rtcp_bandwidth(300));
         network.senders = 20;
         network.run_until(at(470));
         let transmitted = network.octets(at(110)..at(470), 0..50);
         assert_octets(seed, "all", transmitted, 300 * 360);
+    }
+}
+
+/// The session of `steady_session_of_50`, but with B = 60, and all of it for senders.
+///
+/// The 5 senders transmit B, within 10% as there, and the receivers nothing, not even before they
+/// know the senders or when they leave. B is lower, because 5 senders alone would not use up 300
+/// with the minimum interval.
+#[test]
+fn steady_session_without_bandwidth_for_receivers() {
+    for seed in 0..SEEDS_FOR_STATISTICS {
+        let mut network = Network::<64>::with_capacity(seed, 1..=50, for_senders_only(60));
+        network.senders = 5;
+        network.run_until(at(470));
+        let transmitted = network.octets(at(110)..at(470), 0..5);
+        assert_octets(seed, "senders", transmitted, 60 * 360);
+        for (_, receiver) in network.participants.iter_mut().skip(5) {
+            receiver.leave(at(470));
+        }
+        network.run_until(at(600));
+        for from in 5..50 {
+            assert!(network.history(from).is_empty(), "seed {seed}: {from}");
+        }
     }
 }
 
@@ -409,15 +455,39 @@ fn step_leave() {
             let goodbye = Identifiers::goodbye(ssrc);
             assert_eq!(network.history(from), [goodbye], "seed {seed}");
         }
-        for transmission in &network.transmissions {
-            let start = transmission.time;
-            let end = start.checked_add(Duration::from_secs(5)).unwrap();
-            let octets = network.octets(start..end, 0..60);
-            assert!(
-                octets <= 2 * 300 * 5,
-                "seed {seed}: {octets} from {start:?}"
-            );
+        assert_peak(seed, &network, 2 * 300 * 5);
+    }
+}
+
+/// The session of `step_leave`, but all 60 are senders, and there is no bandwidth for receivers.
+///
+/// Each transmits one BYE packet in the end. They come with about 31 report blocks, so all at
+/// once would be about 60 * 800 = 48,000 octets, and a single one is more than half of what B is
+/// in 5 seconds. That is why the limit is 8 times B in any 5 seconds, 12,000 octets, and not
+/// twice B. With 1,000 seeds, it is at most 6.6 times B, and about as much if the same
+/// bandwidth is for receivers.
+#[test]
+fn step_leave_of_senders_without_bandwidth_for_receivers() {
+    for seed in 0..SEEDS_FOR_STATISTICS {
+        let mut network = Network::<64>::with_capacity(seed, 1..=60, for_senders_only(300));
+        network.senders = 60;
+        network.run_until(at(120));
+        network.transmissions.clear();
+        network.senders = 0;
+        for (_, participant) in &mut network.participants {
+            participant.leave(at(120));
         }
+        network.run_until(at(1_000));
+
+        let mut left: Vec<_> = network.transmissions.iter().map(|sent| sent.from).collect();
+        left.sort_unstable();
+        assert!(left.into_iter().eq(0..60), "seed {seed}");
+        for transmission in &network.transmissions {
+            let compound = rtcp::CompoundPacket::from_bytes(&transmission.octets).unwrap();
+            let last = compound.iter().last().unwrap();
+            assert_eq!(last.packet_type, rtcp::PacketType::GOODBYE, "seed {seed}");
+        }
+        assert_peak(seed, &network, 8 * 300 * 5);
     }
 }
 

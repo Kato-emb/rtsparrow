@@ -1,28 +1,18 @@
 //! The RTCP transmission interval (RFC 3550 §6.3.1).
 
-use core::num::NonZeroU32;
 use core::time::Duration;
 
+use super::RtcpBandwidth;
+
 const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+const BITS_PER_OCTET: u128 = 8;
 
 /// The constant Tmin of a participant that has not yet sent an RTCP packet.
 const INITIAL_MINIMUM_INTERVAL: Duration = Duration::from_millis(2_500);
 
 /// The constant Tmin of a participant that has sent an RTCP packet.
 const MINIMUM_INTERVAL: Duration = Duration::from_secs(5);
-
-const SHARE_DENOMINATOR: u32 = 4;
-
-/// The fraction of the RTCP bandwidth for senders, 25%, as a numerator and a
-/// denominator.
-const SENDERS_SHARE: (u32, u32) = (1, SHARE_DENOMINATOR);
-
-/// The fraction of the RTCP bandwidth for receivers, 75%.
-const RECEIVERS_SHARE: (u32, u32) = (3, SHARE_DENOMINATOR);
-
-/// The fraction of the RTCP bandwidth for senders and receivers treated
-/// together.
-const TOTAL_SHARE: (u32, u32) = (1, 1);
 
 /// The random number is a fraction in units of 2^-32.
 const RANDOM_FRACTION_BITS: u32 = 32;
@@ -38,11 +28,10 @@ const COMPENSATION: u128 = 1_218_281_828;
 
 /// The deterministic calculated interval Td (RFC 3550 §6.3.1, steps 1 to 3).
 ///
-/// `members` and `senders` include the participant itself. `rtcp_bw` is in
-/// octets per second. `avg_rtcp_size` is in octets and includes the headers of
-/// the lower-layer protocols (RFC 3550 §6.3). `we_sent` is true if the
-/// participant is a sender. `initial` is true if the participant has not yet
-/// sent an RTCP packet.
+/// `members` and `senders` include the participant itself. `avg_rtcp_size` is in
+/// octets and includes the headers of the lower-layer protocols (RFC 3550 §6.3).
+/// `we_sent` is true if the participant is a sender. `initial` is true if the
+/// participant has not yet sent an RTCP packet.
 ///
 /// The result is at least the constant Tmin: 2.5 seconds if `initial` is true,
 /// else 5 seconds.
@@ -52,29 +41,33 @@ const COMPENSATION: u128 = 1_218_281_828;
 pub(crate) fn deterministic_calculated_interval(
     members: u32,
     senders: u32,
-    rtcp_bw: NonZeroU32,
+    rtcp_bw: RtcpBandwidth,
     we_sent: bool,
     avg_rtcp_size: u32,
     initial: bool,
 ) -> Duration {
+    let s = u128::from(rtcp_bw.senders);
+    let r = u128::from(rtcp_bw.receivers);
+    let total = s.saturating_add(r);
+    // Not a division to get the fraction S/(S+R): it would be rounded, and both can be zero.
     let senders_exceed_share =
-        u64::from(senders).saturating_mul(u64::from(SHARE_DENOMINATOR)) > u64::from(members);
-    let (n, (numerator, denominator)) = if senders_exceed_share {
-        (members, TOTAL_SHARE)
+        u128::from(senders).saturating_mul(total) > u128::from(members).saturating_mul(s);
+    // Not an infinite interval for a receiver without bandwidth: no member would ever time out,
+    // and a source that comes back from another address would be taken for a collision forever.
+    let (n, bandwidth) = if senders_exceed_share || !rtcp_bw.has_share(we_sent) {
+        (members, total)
     } else if we_sent {
-        (senders, SENDERS_SHARE)
+        (senders, s)
     } else {
-        (members.saturating_sub(senders), RECEIVERS_SHARE)
+        (members.saturating_sub(senders), r)
     };
 
-    // Not a division of `rtcp_bw` into its share first: that would drop the
-    // fraction of an octet per second.
     let nanos = u128::from(n)
         .saturating_mul(u128::from(avg_rtcp_size))
-        .saturating_mul(u128::from(denominator))
-        .saturating_mul(NANOS_PER_SEC)
-        .checked_div(u128::from(rtcp_bw.get()).saturating_mul(u128::from(numerator)))
-        .unwrap_or(u128::MAX);
+        .saturating_mul(BITS_PER_OCTET.saturating_mul(NANOS_PER_SEC))
+        .checked_div(bandwidth)
+        // Not `Duration::MAX`: members still have to time out when nobody has bandwidth.
+        .unwrap_or(0);
 
     let minimum = if initial {
         INITIAL_MINIMUM_INTERVAL
@@ -124,7 +117,10 @@ mod tests {
 
     #[test]
     fn deterministic_calculated_interval_shares_the_bandwidth() {
-        let rtcp_bw = NonZeroU32::new(4_000).unwrap();
+        let rtcp_bw = RtcpBandwidth {
+            senders: 8_000,
+            receivers: 24_000,
+        };
         for (members, senders, we_sent, initial, expected) in [
             (1, 0, false, true, Duration::from_millis(2_500)),
             (1, 0, false, false, Duration::from_secs(5)),
@@ -149,6 +145,85 @@ mod tests {
         }
     }
 
+    /// The senders have a tenth of the bandwidth, so the limit is 10 of 100 members.
+    #[test]
+    fn senders_share_their_bandwidth_up_to_their_proportion_of_the_sum() {
+        let rtcp_bw = RtcpBandwidth {
+            senders: 1_000,
+            receivers: 9_000,
+        };
+        for (senders, we_sent, expected) in [
+            // 9 * 800 / 1,000 and 91 * 800 / 9,000.
+            (9, true, Duration::from_millis(7_200)),
+            (9, false, Duration::new(8, 88_888_888)),
+            (10, true, Duration::from_secs(8)),
+            (10, false, Duration::from_secs(8)),
+            // Treating them apart would give 8.8 and 7.911111111 seconds.
+            (11, true, Duration::from_secs(8)),
+            (11, false, Duration::from_secs(8)),
+        ] {
+            assert_eq!(
+                deterministic_calculated_interval(100, senders, rtcp_bw, we_sent, 100, false),
+                expected,
+                "senders {senders}, we_sent {we_sent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bandwidth_can_be_zero() {
+        let shared = Duration::from_secs(80);
+        for (in_senders, in_receivers, senders, we_sent, expected) in [
+            // 10 * 800 / 1,000.
+            (1_000, 0, 10, true, Duration::from_secs(8)),
+            (1_000, 0, 100, true, shared),
+            // All 100 members share the 1,000.
+            (1_000, 0, 0, false, shared),
+            (1_000, 0, 10, false, shared),
+            (0, 1_000, 0, false, shared),
+            (0, 1_000, 1, true, shared),
+            (0, 1_000, 1, false, shared),
+            (0, 0, 0, false, Duration::from_secs(5)),
+            (0, 0, 1, true, Duration::from_secs(5)),
+        ] {
+            let rtcp_bw = RtcpBandwidth {
+                senders: in_senders,
+                receivers: in_receivers,
+            };
+            assert_eq!(
+                deterministic_calculated_interval(100, senders, rtcp_bw, we_sent, 100, false),
+                expected,
+                "{rtcp_bw:?}, senders {senders}, we_sent {we_sent}"
+            );
+        }
+    }
+
+    /// With 2^32 - 1 members and as many octets, (2^32 - 1)^2 * 8 bits are 2^67 but for one part
+    /// in 2^31.
+    #[test]
+    fn the_largest_bandwidths_do_not_overflow() {
+        for (in_senders, in_receivers, senders, we_sent, expected) in [
+            // 2^67 / 2^64, which is the sum: all members are senders.
+            (u64::MAX, 1, u32::MAX, false, Duration::new(7, 999_999_996)),
+            // 2^67 / 2^65 is less than Tmin.
+            (u64::MAX, u64::MAX, u32::MAX, true, Duration::from_secs(5)),
+        ] {
+            let rtcp_bw = RtcpBandwidth {
+                senders: in_senders,
+                receivers: in_receivers,
+            };
+            let interval = deterministic_calculated_interval(
+                u32::MAX,
+                senders,
+                rtcp_bw,
+                we_sent,
+                u32::MAX,
+                false,
+            );
+            assert_eq!(interval, expected, "{rtcp_bw:?}, senders {senders}");
+        }
+    }
+
     #[test]
     fn deterministic_calculated_interval_is_rounded_down() {
         // 100 * 100 * 4 / (3 * 7).
@@ -156,7 +231,10 @@ mod tests {
             deterministic_calculated_interval(
                 107,
                 7,
-                NonZeroU32::new(7).unwrap(),
+                RtcpBandwidth {
+                    senders: 14,
+                    receivers: 42,
+                },
                 false,
                 100,
                 false
@@ -167,15 +245,22 @@ mod tests {
 
     #[test]
     fn deterministic_calculated_interval_saturates() {
+        let rtcp_bw = RtcpBandwidth {
+            senders: 2,
+            receivers: 6,
+        };
         assert_eq!(
-            deterministic_calculated_interval(u32::MAX, 0, NonZeroU32::MIN, false, u32::MAX, false),
+            deterministic_calculated_interval(u32::MAX, 0, rtcp_bw, false, u32::MAX, false),
             Duration::MAX
         );
     }
 
     #[test]
     fn deterministic_calculated_interval_is_never_below_the_minimum() {
-        let rtcp_bw = NonZeroU32::new(4_000).unwrap();
+        let rtcp_bw = RtcpBandwidth {
+            senders: 8_000,
+            receivers: 24_000,
+        };
         for (members, senders, we_sent) in [(0, 0, true), (1, 2, false)] {
             assert_eq!(
                 deterministic_calculated_interval(members, senders, rtcp_bw, we_sent, 100, false),
@@ -246,7 +331,11 @@ mod tests {
             let mut next = || fields.next().unwrap();
             let members = next().parse().unwrap();
             let senders = next().parse().unwrap();
-            let rtcp_bw = next().parse().unwrap();
+            let octets_per_second: u64 = next().parse().unwrap();
+            let rtcp_bw = RtcpBandwidth {
+                senders: octets_per_second.saturating_mul(2),
+                receivers: octets_per_second.saturating_mul(6),
+            };
             let we_sent = next() == "1";
             let avg_rtcp_size = next().parse().unwrap();
             let initial = next() == "1";

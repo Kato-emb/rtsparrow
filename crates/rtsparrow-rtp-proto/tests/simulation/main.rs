@@ -12,12 +12,11 @@ mod rfc3158;
 mod scenarios;
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 
 use rtsparrow_rtp_proto::rtp::{ClockRate, CsrcList, PayloadType, SequenceNumber, Timestamp};
-use rtsparrow_rtp_proto::session::{Instant, Participant};
+use rtsparrow_rtp_proto::session::{Instant, Participant, RtcpBandwidth};
 use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
 const PCMU: PayloadType = PayloadType::new(0).unwrap();
@@ -49,6 +48,15 @@ impl Random {
 /// The source transport address of the source with the SSRC identifier `ssrc`.
 fn address(ssrc: u8) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, ssrc)), 5004)
+}
+
+/// `octets` per second, of which a quarter is for senders.
+fn rtcp_bandwidth(octets: u32) -> RtcpBandwidth {
+    let quarter = u64::from(octets).saturating_mul(2);
+    RtcpBandwidth {
+        senders: quarter,
+        receivers: quarter.saturating_mul(3),
+    }
 }
 
 /// An RTCP packet of a receiver: a receiver report without blocks, and its CNAME.
@@ -173,7 +181,7 @@ impl<const N: usize> Instrument<N> {
             OWN_SSRC,
             &OWN_CNAME,
             [(PCMU, CLOCK_RATE)],
-            NonZeroU32::new(rtcp_bw).unwrap(),
+            rtcp_bandwidth(rtcp_bw),
             LOWER_LAYER_HEADERS,
         );
         Self {

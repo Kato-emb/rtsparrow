@@ -36,10 +36,15 @@
 //! The backoff before a BYE packet is reached once there was a source for which the member
 //! table had no room.
 //!
-//! The input is a sequence of records: one octet that selects the kind, one octet
-//! that selects the host of the source transport address, one octet with the
-//! milliseconds since the previous record, one octet with the length of the content,
-//! and the content. The content is the packet, or the random number or the SSRC
+//! If the RTCP bandwidths for senders and for receivers are both zero, checks that no
+//! compound RTCP packet is written at all. If only that for receivers is zero, checks the
+//! same until the first RTP data packet is sent.
+//!
+//! The first two octets of the input are the RTCP bandwidths for senders and for
+//! receivers, in units of 256 bits per second. A sequence of records follows: one octet that
+//! selects the kind, one octet that selects the host of the source transport address, one
+//! octet with the milliseconds since the previous record, one octet with the length of the
+//! content, and the content. The content is the packet, or the random number or the SSRC
 //! identifier in its first four octets, with zeros for those missing. A time is that of
 //! the record, and only the length of its content is used. Leaving is at the time of the
 //! record, and its content is not used. The input ends at the first record that is
@@ -65,13 +70,12 @@
 #![no_main]
 
 use std::net::Ipv4Addr;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use rtsparrow_rtp_proto::rtcp::{self, CompoundPacket, PacketType};
 use rtsparrow_rtp_proto::rtp::{ClockRate, Packet, PayloadType, Timestamp};
-use rtsparrow_rtp_proto::session::{self, Instant, Participant};
+use rtsparrow_rtp_proto::session::{self, Instant, Participant, RtcpBandwidth};
 use rtsparrow_rtp_proto::{SsrcIdentifier, ntp};
 
 /// The capacity of the member table: small, so that an input fills it.
@@ -101,6 +105,13 @@ fn first_u32(octets: &[u8]) -> u32 {
 }
 
 fuzz_target!(|data: &[u8]| {
+    let [senders, receivers, data @ ..] = data else {
+        return;
+    };
+    let rtcp_bw = RtcpBandwidth {
+        senders: u64::from(*senders) * 256,
+        receivers: u64::from(*receivers) * 256,
+    };
     let mut participant = Participant::<MEMBERS, 2>::new(
         Instant::new(Duration::ZERO),
         SsrcIdentifier::new(1),
@@ -109,7 +120,7 @@ fuzz_target!(|data: &[u8]| {
             (PayloadType::new(0).unwrap(), ClockRate::new(8_000)),
             (PayloadType::new(96).unwrap(), ClockRate::new(90_000)),
         ],
-        NonZeroU32::new(4_000).unwrap(),
+        rtcp_bw,
         28,
     )
     .unwrap();
@@ -117,6 +128,8 @@ fuzz_target!(|data: &[u8]| {
     // Whether a random number was passed, and whether a time was passed after it.
     let (mut random, mut scheduled) = (false, false);
     let (mut leaving, mut left) = (false, false);
+    // Whether the participant may transmit an RTCP packet.
+    let mut may_transmit = rtcp_bw.receivers > 0;
     let mut rest = data;
     while let [kind, host_octet, elapsed_ms, len, after @ ..] = rest {
         let Some((octets, after)) = after.split_at_checked(usize::from(*len)) else {
@@ -148,6 +161,7 @@ fuzz_target!(|data: &[u8]| {
                     octets.len(),
                 );
                 assert!(ssrc.is_none() || !(leaving || needed));
+                may_transmit |= ssrc.is_some() && rtcp_bw.senders > 0;
             }
             7 => {
                 let fraction = u32::from(*host_octet) << 24;
@@ -195,6 +209,7 @@ fuzz_target!(|data: &[u8]| {
                 let buf = &mut buf[..octets.len()];
                 match participant.poll_transmit(buf) {
                     Ok(Some(len)) => {
+                        assert!(may_transmit);
                         let goodbye = ends_with_goodbye(&buf[..len]);
                         assert!(goodbye || !leaving);
                         if goodbye && !leaving {
@@ -217,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(leaving);
             let mut buf = [0; u8::MAX as usize];
             if let Some(len) = participant.poll_transmit(&mut buf).unwrap() {
-                assert!(!left);
+                assert!(!left && may_transmit);
                 assert!(ends_with_goodbye(&buf[..len]));
             }
             left = true;

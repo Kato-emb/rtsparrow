@@ -9,8 +9,10 @@ mod member;
 mod member_table;
 mod participant;
 mod reception;
+mod rtcp_bandwidth;
 mod untabled;
 
 pub use error::Error;
 pub use instant::Instant;
 pub use participant::Participant;
+pub use rtcp_bandwidth::RtcpBandwidth;

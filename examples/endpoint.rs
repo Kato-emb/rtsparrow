@@ -6,20 +6,22 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, ErrorKind, Write};
 use std::net::{SocketAddr, UdpSocket};
-use std::num::NonZeroU32;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rtsparrow_rtp_proto::rtp::{self, ClockRate, PayloadType};
-use rtsparrow_rtp_proto::session::{Instant, Participant};
+use rtsparrow_rtp_proto::session::{Instant, Participant, RtcpBandwidth};
 use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp};
 
 pub(crate) const PCMU: PayloadType = PayloadType::new(0).unwrap();
 pub(crate) const CLOCK_RATE: ClockRate = ClockRate::new(8_000);
 
-/// 5% of a session bandwidth of 80 kbit/s, which is one PCMU stream in packets of 20 ms with
-/// the headers of RTP, UDP and IPv4, in octets per second.
-const RTCP_BANDWIDTH: NonZeroU32 = NonZeroU32::new(500).unwrap();
+/// 1.25% and 3.75% of a session bandwidth of 80 kbit/s, which is one PCMU stream in packets of
+/// 20 ms with the headers of RTP, UDP and IPv4.
+const RTCP_BANDWIDTH: RtcpBandwidth = RtcpBandwidth {
+    senders: 1_000,
+    receivers: 3_000,
+};
 
 /// The octets of the headers of UDP and IPv4.
 const LOWER_LAYER_HEADERS: u16 = 28;
