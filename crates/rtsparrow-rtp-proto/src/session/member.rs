@@ -256,6 +256,12 @@ impl Member {
         self.context.last_heard
     }
 
+    /// When the last RTP data packet from the member arrived, or `None` if none has arrived, or
+    /// if the sender timeout has passed since.
+    pub(crate) const fn last_data(&self) -> Option<Instant> {
+        self.context.last_data
+    }
+
     /// The statistics on the reception of its RTP data packets, or `None` if the
     /// member is not valid, has sent no RTP data packet since it became valid, or
     /// has left.
