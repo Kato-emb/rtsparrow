@@ -37,7 +37,9 @@ mod tests {
     }
 
     /// A participant that joins at 0 and understands `payload_types`.
-    fn participant_with(payload_types: [(u8, rtp::ClockRate); 2]) -> Participant<4, 2> {
+    fn participant_with<const N: usize>(
+        payload_types: [(u8, rtp::ClockRate); 2],
+    ) -> Participant<N, 2> {
         Participant::new(
             at(0),
             SsrcIdentifier::new(100),
@@ -51,8 +53,8 @@ mod tests {
 
     /// Passes an RTP packet to the participant. `packet` is its SSRC identifier, payload
     /// type, sequence number and RTP timestamp.
-    fn receive_rtp(
-        participant: &mut Participant<4, 2>,
+    fn receive_rtp<const N: usize>(
+        participant: &mut Participant<N, 2>,
         arrival_ms: u64,
         from: SocketAddr,
         (ssrc, payload_type, sequence_number, timestamp): (u32, u8, u16, u32),
@@ -162,7 +164,7 @@ mod tests {
 
     /// The octets of the next compound RTCP packet that is transmitted, at `now_ms` or
     /// later. The random numbers are all 1/2.
-    fn next_report(participant: &mut Participant<4, 2>, now_ms: u64) -> Vec<u8> {
+    fn next_report<const N: usize>(participant: &mut Participant<N, 2>, now_ms: u64) -> Vec<u8> {
         let mut buf = [0; 1_500];
         loop {
             while participant.poll_random() {
@@ -478,5 +480,22 @@ mod tests {
             rtcp::ExtendedSequenceNumber::new(51)
         );
         assert_eq!(block.last_sr, ntp::Timestamp::new(2, 0).compact());
+    }
+
+    /// `rtpsend` of rtptools made the same compound packet from a description: a receiver
+    /// report with 31 report blocks, one with 9, and an SDES packet.
+    #[test]
+    fn additional_receiver_reports_are_those_of_rtpsend() {
+        let mut participant = participant_with::<40>([(PCMU, CLOCK_RATE), (PCMA, CLOCK_RATE)]);
+        for ssrc in 1..=40_u16 {
+            for sequence_number in [ssrc - 1, ssrc] {
+                let packet = (ssrc.into(), PCMU, sequence_number, 0);
+                receive_rtp(&mut participant, 0, ADDRESS_A, packet).unwrap();
+            }
+        }
+        assert_eq!(
+            next_report(&mut participant, 0),
+            include_bytes!("fixtures/rtpsend/compound-additional-report.bin")
+        );
     }
 }
