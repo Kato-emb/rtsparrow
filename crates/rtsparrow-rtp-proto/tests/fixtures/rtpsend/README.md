@@ -20,6 +20,7 @@ made each packet from a description that was written for this project.
 | `bye-sources` | BYE packet, two sources |
 | `bye-no-sources` | BYE packet, no sources |
 | `compound` | Compound RTCP packet: RR, SDES and BYE |
+| `compound-additional-report` | Compound RTCP packet: RR with 31 reception report blocks, RR with 9, and SDES |
 
 `<fixture>.rtpsend.txt` is the description, `<fixture>.bin` the packet, and
 `<fixture>.rtpdump.txt` what `rtpdump` of the same commit reads in it. The values
@@ -34,8 +35,8 @@ Some values are what they are because of mistakes in rtptools:
 - The fraction lost is zero, because `rtpsend` writes zero for any value.
 - The cumulative number of packets lost fits in 16 bits, because both programs
   misplace the bits of the first octet.
-- `rr-31-blocks` leaves out the values that are zero, because a longer description
-  makes `rtpsend` crash.
+- `rr-31-blocks` and `compound-additional-report` leave out the values that are
+  zero, because a longer description makes `rtpsend` crash.
 
 There is no SR packet, because `rtpsend` takes the fraction of the NTP timestamp
 from the clock, and no reason for leaving, because it cannot write one. The PRIV

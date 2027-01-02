@@ -9,6 +9,7 @@ use super::interval::{calculated_interval, deterministic_calculated_interval};
 use super::linear_map::LinearMap;
 use super::member::Member;
 use super::member_table::{Entry, MemberTable};
+use super::reception::ReceptionStatistics;
 use super::untabled::UntabledMembers;
 use crate::rtcp::{
     ApplicationDefined, ByeSourcesBuf, CompoundPacket, Goodbye, PacketType, ReceiverReport,
@@ -77,9 +78,9 @@ const NTP_TIMESTAMP_PERIOD: Duration = Duration::from_secs(1 << 32);
 ///
 /// # When the member table is too small
 ///
-/// The participant accepts the packets of a source without a place in the table, but does not
-/// report on it, and does not count it among the senders. So `N` should be at least the number
-/// of senders.
+/// The participant accepts the packets of a source without a place in the table, but never
+/// sends a reception report block about it, whatever the size of the RTCP packets, and does
+/// not count it among the senders. So `N` should be at least the number of senders.
 ///
 /// It does count such a source among the members: "any algorithm considered SHOULD NOT
 /// substantially underestimate the group size" (RFC 3550 §6.2.1). It counts up to 192 of them
@@ -131,6 +132,9 @@ struct Context<const N: usize, const P: usize> {
     /// The next report starts from the SSRC identifier after it. It need not be in
     /// the member table any more, since only its value is compared.
     last_reported: Option<SsrcIdentifier>,
+    /// The length of the buffer that the last [`Participant::poll_transmit`] without an
+    /// error got, whether it wrote a packet or not. `None` if there was no such call yet.
+    last_buf_len: Option<usize>,
     /// The source transport addresses of the RTP packets that had the SSRC identifier
     /// of this participant.
     ///
@@ -322,6 +326,7 @@ impl<const N: usize, const P: usize> Participant<N, P> {
                 cname_len: cname.len(),
                 tc: now,
                 last_reported: None,
+                last_buf_len: None,
                 conflicting_rtp_addresses: ConflictingAddresses::new(),
                 conflicting_rtcp_addresses: ConflictingAddresses::new(),
                 wallclock: (Instant::new(Duration::ZERO), ntp::Timestamp::new(0, 0)),
@@ -688,7 +693,8 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// `Ok(None)` and [`poll_timeout`](Self::poll_timeout) returns `None`.
     ///
     /// The interval is about 1 to 3 seconds. Many BYE packets from other participants make it
-    /// longer, and so does a very low RTCP bandwidth.
+    /// longer, and so does an RTCP bandwidth that is very low for the size of the compound
+    /// packet with the BYE packet.
     ///
     /// An application that does not want to wait can drop the participant instead: it "MAY
     /// leave the group without sending a BYE at all" (RFC 3550 §6.3.7). It stays a member for
@@ -777,15 +783,29 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// [`handle_wallclock`](Self::handle_wallclock) says when to wait because of a leap
     /// second.
     ///
-    /// The compound packet is a report and an SDES packet with the CNAME of the
+    /// The compound packet is a report, more receiver reports if there are more than 31
+    /// reception report blocks, and an SDES packet with the CNAME of the
     /// participant (RFC 3550 §6.1). The report is a sender report if the participant has
     /// sent an RTP data packet since the last report or the one before it, and a receiver
     /// report if not (RFC 3550 §6.4). It has a reception report block for each source from
     /// which RTP data packets were received since the last report about it. The blocks
-    /// that do not fit in `buf`, or are beyond the 31 that a report can hold, are left for
-    /// the next compound packets, so that all sources are reported in turn
-    /// (RFC 3550 §6.4). Make `buf` as long as the largest packet that the network path
-    /// takes.
+    /// that do not fit in `buf` are left for the next compound packets, so that all sources
+    /// are reported in turn (RFC 3550 §6.4).
+    ///
+    /// # The length of `buf`
+    ///
+    /// Make `buf` as long as the largest packet that the network path takes, without the
+    /// headers of the lower layers, and not longer. Its length is the only limit for the
+    /// compound packet: with 128 sources and room for all, the packet has more than 3,000
+    /// octets. The network then splits it into fragments, or drops it. The participant does
+    /// not know the path, and has no default for this length.
+    ///
+    /// Pass the same length each time, also when there is nothing to transmit. From the last
+    /// one, [`leave`](Self::leave) estimates the size of the compound packet with the BYE
+    /// packet, which the wait before it depends on. If the packet is then written to a longer
+    /// `buf`, the wait can be too short.
+    ///
+    /// # The BYE packet
     ///
     /// After [`leave`](Self::leave), the compound packet also has a BYE packet with
     /// the SSRC identifier of the participant at its end, which takes 8 octets of
@@ -806,30 +826,22 @@ impl<const N: usize, const P: usize> Participant<N, P> {
     /// packet. The participant does not change then: the packet is still to be
     /// transmitted.
     pub fn poll_transmit(&mut self, buf: &mut [u8]) -> Result<Option<usize>, rtcp::Error> {
-        match self.state {
-            State::Joined(state) => {
-                let Some((state, len)) = state.poll_transmit(&mut self.context, buf)? else {
-                    return Ok(None);
-                };
-                self.state = State::Joined(state);
-                Ok(Some(len))
-            }
-            State::AwaitingSsrc(state) => {
-                let Some((state, len)) = state.poll_transmit(&mut self.context, buf)? else {
-                    return Ok(None);
-                };
-                self.state = state;
-                Ok(Some(len))
-            }
-            State::Leaving(state) => {
-                let Some(len) = state.poll_transmit(&self.context, buf)? else {
-                    return Ok(None);
-                };
-                self.state = State::Left;
-                Ok(Some(len))
-            }
-            State::Left => Ok(None),
-        }
+        let transmitted = match self.state {
+            State::Joined(state) => state
+                .poll_transmit(&mut self.context, buf)?
+                .map(|(state, len)| (State::Joined(state), len)),
+            State::AwaitingSsrc(state) => state.poll_transmit(&mut self.context, buf)?,
+            State::Leaving(state) => state
+                .poll_transmit(&mut self.context, buf)?
+                .map(|len| (State::Left, len)),
+            State::Left => return Ok(None),
+        };
+        self.context.last_buf_len = Some(buf.len());
+        let Some((state, len)) = transmitted else {
+            return Ok(None);
+        };
+        self.state = state;
+        Ok(Some(len))
     }
 }
 
@@ -1145,42 +1157,50 @@ impl<const N: usize, const P: usize> Context<N, P> {
         self.cname.get(..self.cname_len).unwrap_or(&[])
     }
 
-    /// Writes a report and an SDES packet with the CNAME of the participant, whose SSRC
-    /// identifier is `ssrc`, to the start of `buf`. The report is a sender report with
-    /// `sender_info`, or a receiver report if that is `None`. Returns their length and
-    /// the reception report blocks in the report, which are those that fit in `buf`.
+    /// Writes a report, additional receiver reports and an SDES packet with the CNAME of the
+    /// participant, whose SSRC identifier is `ssrc`, to the start of `buf`, and returns their
+    /// length. The first report is a sender report with `sender_info`, or a receiver report if
+    /// that is `None`.
+    ///
+    /// The reports have the reception report blocks that fit in `buf`, and the next reporting
+    /// interval of their sources starts (RFC 3550 §6.4). After an error, nothing has changed.
     fn encode_report(
-        &self,
+        &mut self,
         ssrc: SsrcIdentifier,
-        sender_info: Option<SenderInformation>,
+        mut sender_info: Option<SenderInformation>,
         buf: &mut [u8],
-    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), rtcp::Error> {
+    ) -> Result<usize, rtcp::Error> {
         let free = buf
             .len()
             .checked_sub(smallest_compound_packet_size(self.cname_len))
             .and_then(|free| free.checked_sub(sender_information_size(sender_info)))
             .ok_or(rtcp::Error::BufferTooSmall)?;
-        // Not an error when a block does not fit, and no additional receiver report
-        // for more than 31 blocks: "only the subset that will fit into one MTU SHOULD
-        // be included in each interval", and the subsets are "selected round-robin"
-        // (RFC 3550 §6.4).
-        let max_count = (free / REPORT_BLOCK_SIZE).min(ReportBlocks::MAX_COUNT);
-        let report_blocks = self.report_blocks(max_count);
-        let report_len = match sender_info {
-            Some(sender_info) => SenderReport {
-                ssrc,
-                sender_info,
-                report_blocks: &report_blocks,
-                extension: &[],
-            }
-            .encode_into(buf)?,
-            None => ReceiverReport {
-                ssrc,
-                report_blocks: &report_blocks,
-                extension: &[],
-            }
-            .encode_into(buf)?,
-        };
+        // Not an error when a block does not fit: "only the subset that will fit into one
+        // MTU SHOULD be included in each interval", and the subsets are "selected
+        // round-robin" (RFC 3550 §6.4).
+        let mut count = self.report_block_count(free);
+        let mut len = 0_usize;
+        for _ in 0..report_count(count) {
+            let report_blocks = self.take_report_blocks(count);
+            count = count.saturating_sub(report_blocks.len());
+            let rest = rest_of(buf, len)?;
+            let report_len = match sender_info.take() {
+                Some(sender_info) => SenderReport {
+                    ssrc,
+                    sender_info,
+                    report_blocks: &report_blocks,
+                    extension: &[],
+                }
+                .encode_into(rest)?,
+                None => ReceiverReport {
+                    ssrc,
+                    report_blocks: &report_blocks,
+                    extension: &[],
+                }
+                .encode_into(rest)?,
+            };
+            len = len.saturating_add(report_len);
+        }
         let mut chunks = SdesChunksBuf::<MAX_CNAME_CHUNK_SIZE>::new();
         chunks.push(
             ssrc,
@@ -1189,45 +1209,36 @@ impl<const N: usize, const P: usize> Context<N, P> {
                 text: self.cname(),
             }],
         )?;
-        let rest = buf
-            .get_mut(report_len..)
-            .ok_or(rtcp::Error::BufferTooSmall)?;
-        let description_len = SourceDescription { chunks: &chunks }.encode_into(rest)?;
-        Ok((report_len.saturating_add(description_len), report_blocks))
+        let description = SourceDescription { chunks: &chunks };
+        Ok(len.saturating_add(description.encode_into(rest_of(buf, len)?)?))
     }
 
-    /// Writes a report, an SDES packet with the CNAME of the participant and a BYE
-    /// packet, all with the SSRC identifier `ssrc`, to the start of `buf`. The report is a
-    /// sender report with `sender_info`, or a receiver report if that is `None`. Returns
-    /// their length and the reception report blocks in the report, which are those that
-    /// fit in `buf`.
+    /// Writes what [`encode_report`](Self::encode_report) writes, and a BYE packet with the
+    /// SSRC identifier `ssrc` after it, to the start of `buf`, and returns their length.
     fn encode_goodbye(
-        &self,
+        &mut self,
         ssrc: SsrcIdentifier,
         sender_info: Option<SenderInformation>,
         buf: &mut [u8],
-    ) -> Result<(usize, ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }>), rtcp::Error> {
-        // Not all of `buf` for the report: its blocks would leave no room for the BYE
+    ) -> Result<usize, rtcp::Error> {
+        // Not all of `buf` for the reports: their blocks would leave no room for the BYE
         // packet.
         let report_buf = buf
             .len()
             .checked_sub(GOODBYE_SIZE)
             .and_then(|len| buf.get_mut(..len))
             .ok_or(rtcp::Error::BufferTooSmall)?;
-        let (report_len, report_blocks) = self.encode_report(ssrc, sender_info, report_buf)?;
-        let rest = buf
-            .get_mut(report_len..)
-            .ok_or(rtcp::Error::BufferTooSmall)?;
+        let report_len = self.encode_report(ssrc, sender_info, report_buf)?;
         let mut sources = ByeSourcesBuf::new();
         sources
             .push(ssrc)
             .map_err(|_| rtcp::Error::TooManyByeSources)?;
-        let goodbye_len = Goodbye {
+        let goodbye = Goodbye {
             sources: &sources,
             reason: &[],
-        }
-        .encode_into(rest)?;
-        Ok((report_len.saturating_add(goodbye_len), report_blocks))
+        };
+        let goodbye_len = goodbye.encode_into(rest_of(buf, report_len)?)?;
+        Ok(report_len.saturating_add(goodbye_len))
     }
 
     /// The sender information of a sender report sent at tc (RFC 3550 §6.4.1), or `None`
@@ -1276,10 +1287,32 @@ impl<const N: usize, const P: usize> Context<N, P> {
         })
     }
 
-    /// The reception report blocks of the next report, at most `max_count` of
-    /// them: the first ones that are due, in the order of the SSRC identifiers
-    /// after the one that the last block was sent about, modulo 2^32.
-    fn report_blocks(&self, max_count: usize) -> ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }> {
+    /// Takes the reception report blocks of one report, at most `max_count` and at most as
+    /// many as a report can hold, and starts the next reporting interval of their sources.
+    /// They are the first ones that are due, in the order of the SSRC identifiers after the
+    /// one that the last block was sent about, modulo 2^32.
+    fn take_report_blocks(
+        &mut self,
+        max_count: usize,
+    ) -> ReportBlocksBuf<{ ReportBlocks::MAX_COUNT }> {
+        let mut report_blocks = ReportBlocksBuf::new();
+        while report_blocks.len() < max_count.min(ReportBlocks::MAX_COUNT) {
+            let Some(block) = self.next_report_block() else {
+                break;
+            };
+            if report_blocks.push(block).is_err() {
+                break;
+            }
+            if let Some(entry) = self.members.get_mut(&block.ssrc) {
+                entry.member.handle_report_sent();
+            }
+            self.last_reported = Some(block.ssrc);
+        }
+        report_blocks
+    }
+
+    /// The reception report block that is to be sent next, or `None` if none is due.
+    fn next_report_block(&self) -> Option<ReportBlock> {
         // Not the order of the member table, starting after the last reported member:
         // that place is lost when the member is deleted, and starting over from the
         // beginning each time would never reach the members at the end.
@@ -1287,42 +1320,61 @@ impl<const N: usize, const P: usize> Context<N, P> {
             Some(last) => ssrc.get().wrapping_sub(last.get()).wrapping_sub(1),
             None => ssrc.get(),
         };
-        let mut report_blocks = ReportBlocksBuf::new();
-        let mut previous = None;
-        while report_blocks.len() < max_count {
-            // Not every member with statistics: there is a block only for a source "from
-            // which this receiver has received RTP data packets since the last report"
-            // (RFC 3550 §6.4).
-            let next = self
-                .members
-                .iter()
-                .filter(|(ssrc, _)| previous.is_none_or(|previous| turn(**ssrc) > previous))
-                .filter_map(|(ssrc, entry)| {
-                    let statistics = entry
-                        .member
-                        .reception_statistics()
-                        .filter(|statistics| statistics.has_received_in_interval())?;
-                    Some((*ssrc, &entry.member, statistics))
-                })
-                .min_by_key(|(ssrc, _, _)| turn(*ssrc));
-            let Some((ssrc, member, statistics)) = next else {
-                break;
-            };
-            let block = ReportBlock {
-                ssrc,
-                fraction_lost: statistics.fraction_lost(),
-                cumulative_lost: statistics.cumulative_lost(),
-                extended_highest_sequence_number: statistics.extended_highest_sequence_number(),
-                interarrival_jitter: statistics.interarrival_jitter(),
-                last_sr: member.last_sr(),
-                delay_since_last_sr: member.delay_since_last_sr(self.tc),
-            };
-            if report_blocks.push(block).is_err() {
-                break;
-            }
-            previous = Some(turn(ssrc));
-        }
-        report_blocks
+        let (ssrc, member, statistics) = self
+            .members
+            .iter()
+            .filter_map(|(ssrc, entry)| {
+                Some((*ssrc, &entry.member, due_statistics(&entry.member)?))
+            })
+            .min_by_key(|(ssrc, _, _)| turn(*ssrc))?;
+        Some(ReportBlock {
+            ssrc,
+            fraction_lost: statistics.fraction_lost(),
+            cumulative_lost: statistics.cumulative_lost(),
+            extended_highest_sequence_number: statistics.extended_highest_sequence_number(),
+            interarrival_jitter: statistics.interarrival_jitter(),
+            last_sr: member.last_sr(),
+            delay_since_last_sr: member.delay_since_last_sr(self.tc),
+        })
+    }
+
+    /// The number of reception report blocks that are due and fit in `free` octets after a
+    /// report without blocks, when each report is full before an additional one starts.
+    fn report_block_count(&self, free: usize) -> usize {
+        const FULL: usize =
+            ReportBlocks::MAX_COUNT * REPORT_BLOCK_SIZE + EMPTY_RECEIVER_REPORT_SIZE;
+        let fitting = (free / FULL)
+            .saturating_mul(ReportBlocks::MAX_COUNT)
+            .saturating_add(free % FULL / REPORT_BLOCK_SIZE);
+        let due = self.count(|member| due_statistics(member).is_some());
+        usize::try_from(due).unwrap_or(usize::MAX).min(fitting)
+    }
+
+    /// The octets of the compound RTCP packet with the BYE packet, as
+    /// [`encode_goodbye`](Self::encode_goodbye) would write it now to a buffer of the last
+    /// length.
+    ///
+    /// It is an estimate when the participant decides to leave, which is when
+    /// `avg_rtcp_size` "is set to the size of the compound BYE packet" (RFC 3550 §6.3.7):
+    ///
+    /// - Without a last length, or with one that is too short for any BYE packet, it has room
+    ///   for all blocks. It can then be too large, which makes the wait longer.
+    /// - If the buffer is longer when the packet is written, or more blocks are due because
+    ///   packets arrived during the wait, it can be too small, and the wait too short.
+    /// - If the buffer is shorter then, it can be too large.
+    fn goodbye_compound_packet_size(&self, sender_info: Option<SenderInformation>) -> usize {
+        let without_blocks = smallest_compound_packet_size(self.cname_len)
+            .saturating_add(sender_information_size(sender_info))
+            .saturating_add(GOODBYE_SIZE);
+        let free = self
+            .last_buf_len
+            .and_then(|len| len.checked_sub(without_blocks))
+            .unwrap_or(usize::MAX);
+        let count = self.report_block_count(free);
+        let additional_reports = report_count(count).saturating_sub(1);
+        without_blocks
+            .saturating_add(count.saturating_mul(REPORT_BLOCK_SIZE))
+            .saturating_add(additional_reports.saturating_mul(EMPTY_RECEIVER_REPORT_SIZE))
     }
 }
 
@@ -1493,11 +1545,9 @@ impl Joined {
             return Ok(None);
         }
         let sender_info = self.sender_information(context);
-        // Not changing any state before the whole compound packet is written: after an
-        // error, the reporting intervals would have started without a report.
-        let (len, report_blocks) = context.encode_report(self.ssrc, sender_info, buf)?;
+        let len = context.encode_report(self.ssrc, sender_info, buf)?;
         self.transmit_pending = false;
-        Ok(Some((self.report_sent(context, &report_blocks, len), len)))
+        Ok(Some((self.report_sent(context, len), len)))
     }
 
     /// The sender information of the next report, or `None` if it is a receiver report.
@@ -1509,20 +1559,12 @@ impl Joined {
     }
 
     /// Updates the variables after the transmission of a compound RTCP packet of
-    /// `len` octets with `report_blocks` (RFC 3550 §6.3.6), and starts the next
-    /// reporting interval of the sources in them (RFC 3550 §6.4).
+    /// `len` octets (RFC 3550 §6.3.6).
     fn report_sent<const N: usize, const P: usize>(
         mut self,
-        context: &mut Context<N, P>,
-        report_blocks: &ReportBlocks,
+        context: &Context<N, P>,
         len: usize,
     ) -> Self {
-        for block in report_blocks {
-            if let Some(entry) = context.members.get_mut(&block.ssrc) {
-                entry.member.handle_report_sent();
-            }
-            context.last_reported = Some(block.ssrc);
-        }
         if let Some(last) = &mut self.last_data {
             last.reports = last.reports.saturating_add(1);
         }
@@ -1559,11 +1601,7 @@ impl Joined {
     ) -> Leaving {
         let sender_info = self.sender_information(context);
         let avg_rtcp_size = packet_size(
-            goodbye_compound_packet_size(
-                context.cname_len,
-                sender_info,
-                context.report_blocks(ReportBlocks::MAX_COUNT).len(),
-            ),
+            context.goodbye_compound_packet_size(sender_info),
             context.lower_layer_header_size,
         )
         .saturating_mul(AVG_RTCP_SIZE_SCALE);
@@ -1729,8 +1767,8 @@ impl AwaitingSsrc {
             return Ok(None);
         }
         let sender_info = self.joined.sender_information(context);
-        let (len, report_blocks) = context.encode_goodbye(self.joined.ssrc, sender_info, buf)?;
-        self.joined = self.joined.report_sent(context, &report_blocks, len);
+        let len = context.encode_goodbye(self.joined.ssrc, sender_info, buf)?;
+        self.joined = self.joined.report_sent(context, len);
         self.goodbye_pending = false;
         Ok(Some((self.rejoin(), len)))
     }
@@ -1883,7 +1921,7 @@ impl Leaving {
     /// or `None` if it is not to be transmitted yet.
     fn poll_transmit<const N: usize, const P: usize>(
         self,
-        context: &Context<N, P>,
+        context: &mut Context<N, P>,
         buf: &mut [u8],
     ) -> Result<Option<usize>, rtcp::Error> {
         if !self.transmit_pending {
@@ -1891,8 +1929,9 @@ impl Leaving {
         }
         let sender_info =
             context.sender_information(self.last_data, self.packet_count, self.octet_count);
-        let (len, _) = context.encode_goodbye(self.ssrc, sender_info, buf)?;
-        Ok(Some(len))
+        context
+            .encode_goodbye(self.ssrc, sender_info, buf)
+            .map(Some)
     }
 
     /// Schedules the BYE packet (RFC 3550 §6.3.7), if it is not to be transmitted
@@ -1989,24 +2028,24 @@ const fn updated_avg_rtcp_size(avg_rtcp_size: u32, packet_size: u32) -> u32 {
         .saturating_add(packet_size)
 }
 
-/// The octets of the compound RTCP packet with the BYE packet: a report with
-/// `sender_info`, if it is a sender report, and `report_block_count` blocks, an SDES
-/// packet with a CNAME of `cname_len` octets, and the BYE packet. A report must be
-/// first, the CNAME must be there, and the BYE packet should be last (RFC 3550 §6.1).
-///
-/// It is an estimate when the participant decides to leave, which is when
-/// `avg_rtcp_size` "is set to the size of the compound BYE packet"
-/// (RFC 3550 §6.3.7): the length of the buffer is not known yet, and packets that
-/// arrive during the backoff can add blocks.
-fn goodbye_compound_packet_size(
-    cname_len: usize,
-    sender_info: Option<SenderInformation>,
-    report_block_count: usize,
-) -> usize {
-    smallest_compound_packet_size(cname_len)
-        .saturating_add(sender_information_size(sender_info))
-        .saturating_add(report_block_count.saturating_mul(REPORT_BLOCK_SIZE))
-        .saturating_add(GOODBYE_SIZE)
+/// The number of reports that hold `block_count` reception report blocks. There is always one:
+/// a compound packet starts with a report (RFC 3550 §6.1).
+fn report_count(block_count: usize) -> usize {
+    block_count.div_ceil(ReportBlocks::MAX_COUNT).max(1)
+}
+
+/// The reception statistics of `member` if a reception report block about it is due.
+fn due_statistics(member: &Member) -> Option<&ReceptionStatistics> {
+    // Not every member with statistics: there is a block only for a source "from which this
+    // receiver has received RTP data packets since the last report" (RFC 3550 §6.4).
+    member
+        .reception_statistics()
+        .filter(|statistics| statistics.has_received_in_interval())
+}
+
+/// The part of `buf` after the first `len` octets.
+fn rest_of(buf: &mut [u8], len: usize) -> Result<&mut [u8], rtcp::Error> {
+    buf.get_mut(len..).ok_or(rtcp::Error::BufferTooSmall)
 }
 
 /// The octets that `sender_info` adds to a report.
@@ -2087,10 +2126,11 @@ mod tests {
     extern crate std;
 
     use core::net::{IpAddr, Ipv4Addr};
-    use std::format;
+    use std::vec::Vec;
+    use std::{format, vec};
 
     use super::*;
-    use crate::codec::Encode;
+    use crate::codec::{Encode, Reader};
     use crate::ntp;
     use crate::rtcp::{
         self, ByeSources, CumulativeLost, ExtendedSequenceNumber, SenderInformation,
@@ -3029,7 +3069,7 @@ mod tests {
     }
 
     /// A receiver report and the CNAME of its source for each of `sources`, 20 octets each.
-    fn aggregated_reports(sources: impl IntoIterator<Item = u32>) -> std::vec::Vec<u8> {
+    fn aggregated_reports(sources: impl IntoIterator<Item = u32>) -> Vec<u8> {
         sources
             .into_iter()
             .flat_map(|ssrc| report_of(ssrc).octets().to_vec())
@@ -3354,7 +3394,8 @@ mod tests {
     ) {
         match &mut participant.state {
             State::Joined(state) => state.transmit_pending = true,
-            State::AwaitingSsrc(_) | State::Leaving(_) | State::Left => {}
+            State::Leaving(state) => state.transmit_pending = true,
+            State::AwaitingSsrc(_) | State::Left => {}
         }
         participant.context.tc = at(now_ms);
     }
@@ -3418,6 +3459,47 @@ mod tests {
 
     fn sources(report_blocks: &ReportBlocks) -> impl Iterator<Item = u32> + '_ {
         report_blocks.iter().map(|block| block.ssrc.get())
+    }
+
+    /// The packets of the compound packet in `octets`, each with the sources of its report
+    /// blocks. Checks that all packets are from `ssrc`.
+    fn packets_from(ssrc: u32, octets: &[u8]) -> Vec<(PacketType, Vec<u32>)> {
+        let compound = CompoundPacket::from_bytes(octets).unwrap();
+        let packets = compound.iter().map(|packet| {
+            assert_eq!(Reader::new(packet.body).read_u32(), Ok(ssrc));
+            let reported = match packet.packet_type {
+                PacketType::SENDER_REPORT => {
+                    sources(SenderReport::try_from(packet).unwrap().report_blocks).collect()
+                }
+                PacketType::RECEIVER_REPORT => {
+                    sources(ReceiverReport::try_from(packet).unwrap().report_blocks).collect()
+                }
+                _ => Vec::new(),
+            };
+            (packet.packet_type, reported)
+        });
+        packets.collect()
+    }
+
+    /// Passes two RTP packets of each of the sources from 1 to `count`, which makes a report
+    /// block about each of them due.
+    fn receive_from_sources<const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+        arrival_ms: u64,
+        count: u32,
+    ) {
+        for ssrc in 1..=count {
+            receive_all(participant, arrival_ms, ssrc, [10, 11]);
+        }
+    }
+
+    /// The reports about the sources from 1 to `count` in a compound packet that starts with
+    /// a report of the type `first`: 31 blocks in each but the last.
+    fn full_reports(first: PacketType, count: u32) -> Vec<(PacketType, Vec<u32>)> {
+        let sources: Vec<_> = (1..=count).collect();
+        let types = iter::once(first).chain(iter::repeat(PacketType::RECEIVER_REPORT));
+        let blocks = sources.chunks(31).map(<[u32]>::to_vec);
+        types.zip(blocks).collect()
     }
 
     #[test]
@@ -3608,17 +3690,66 @@ mod tests {
         assert!(sources(blocks).eq([1]));
     }
 
+    /// "additional RR packets SHOULD follow the initial report packet" (RFC 3550 §6.1), and
+    /// all of them count in `avg_rtcp_size`, which is 832 before: 16 times the estimate for the
+    /// first packet, 52 octets.
     #[test]
-    fn a_report_has_at_most_31_blocks() {
-        let mut participant = participant::<32>();
-        for ssrc in 1..=32 {
-            receive_all(&mut participant, 0, ssrc, [10, 11]);
+    fn more_than_31_sources_are_reported_in_additional_receiver_reports() {
+        for (sends, first, first_len) in [
+            (false, PacketType::RECEIVER_REPORT, 24),
+            (true, PacketType::SENDER_REPORT, 44),
+        ] {
+            for (count, additional) in [(31, 0), (32, 1), (62, 1), (63, 2)] {
+                let mut participant = participant::<64>();
+                receive_from_sources(&mut participant, 0, count);
+                if sends {
+                    send(&mut participant, 0, 0);
+                }
+                make_due(&mut participant, 0);
+                let mut buf = [0; 2_048];
+                let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+                assert_eq!(len, first_len + count as usize * 24 + additional * 8);
+
+                let mut expected = full_reports(first, count);
+                expected.push((PacketType::SOURCE_DESCRIPTION, Vec::new()));
+                assert_eq!(packets_from(OWN, buf.get(..len).unwrap()), expected);
+
+                let size = u32::try_from(len).unwrap() + 28;
+                assert_eq!(joined(&participant).avg_rtcp_size, 832 - 52 + size);
+            }
         }
-        let mut buf = [0; 1_024];
-        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
-        assert!(sources(blocks).eq(1..=31));
-        let (_, blocks) = transmit(&mut participant, 0, &mut buf);
-        assert!(sources(blocks).eq([32]));
+    }
+
+    /// The report blocks that fit are written, each report is full before the next one, and
+    /// the next compound packet has the other sources, and no source twice. An additional report
+    /// takes 8 octets, and is not written without a block.
+    #[test]
+    fn sources_that_do_not_fit_in_additional_reports_are_left_for_the_next_packet() {
+        for (buf_len, len, reported) in [
+            (767, 744, 30),
+            (768, 768, 31),
+            (776, 768, 31),
+            (799, 768, 31),
+            (800, 800, 32),
+            (823, 800, 32),
+            (824, 824, 33),
+            (991, 968, 39),
+            (992, 992, 40),
+        ] {
+            let mut participant = participant::<64>();
+            receive_from_sources(&mut participant, 0, 40);
+            let mut next = |buf_len: usize| {
+                make_due(&mut participant, 0);
+                let mut buf = vec![0; buf_len];
+                let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+                let packets = packets_from(OWN, buf.get(..len).unwrap());
+                let sources = packets.into_iter().flat_map(|(_, sources)| sources);
+                (len, sources.collect::<Vec<_>>())
+            };
+            assert_eq!(next(buf_len), (len, (1..=reported).collect()), "{buf_len}");
+            assert!(next(1_472).1.into_iter().eq(reported + 1..=40), "{buf_len}");
+            assert_eq!(next(1_472), (24, Vec::new()), "{buf_len}");
+        }
     }
 
     #[test]
@@ -3857,16 +3988,116 @@ mod tests {
         }
     }
 
+    /// The compound packet in `octets` has report blocks about the sources from 1 to
+    /// `reported`, and a BYE packet at its end.
+    fn assert_goodbye_with_reports(octets: &[u8], reported: u32) {
+        let mut expected = full_reports(PacketType::RECEIVER_REPORT, reported);
+        expected.push((PacketType::SOURCE_DESCRIPTION, Vec::new()));
+        expected.push((PacketType::GOODBYE, Vec::new()));
+        assert_eq!(packets_from(OWN, octets), expected);
+    }
+
     #[test]
-    fn the_first_average_size_includes_at_most_31_report_blocks() {
-        for (heard, avg_rtcp_size) in [(2, 1_728), (31, 12_864), (32, 12_864)] {
-            let mut participant = reporting(51);
-            for ssrc in 1..=heard {
-                receive_all(&mut participant, 3_000, ssrc, [10, 11]);
-            }
+    fn the_bye_packet_comes_after_the_additional_reports() {
+        for (buf_len, len, reported) in [
+            (775, 752, 30),
+            (776, 776, 31),
+            (807, 776, 31),
+            (808, 808, 32),
+            (1_000, 1_000, 40),
+        ] {
+            let mut participant = reporting(1);
+            receive_from_sources(&mut participant, 3_000, 40);
             participant.leave(LEAVE);
-            assert_eq!(leaving(&participant).avg_rtcp_size, avg_rtcp_size);
+            let mut buf = vec![0; buf_len];
+            assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(len)));
+            assert_goodbye_with_reports(buf.get(..len).unwrap(), reported);
+            assert_left(&mut participant);
         }
+    }
+
+    /// The report with the new SSRC identifier has the sources that are left.
+    #[test]
+    fn the_bye_packet_after_a_collision_comes_after_the_additional_reports() {
+        let mut participant = reporting(1);
+        receive_from_sources(&mut participant, 3_000, 40);
+        receive_rtcp(&mut participant, 3_500, ADDRESS_B, &report_of(OWN));
+        let mut buf = [0; 808];
+        assert_eq!(participant.poll_transmit(&mut buf), Ok(Some(808)));
+        assert_goodbye_with_reports(&buf, 32);
+
+        participant.handle_ssrc(SsrcIdentifier::new(200));
+        make_due(&mut participant, 4_000);
+        let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            packets_from(200, buf.get(..len).unwrap()),
+            [
+                (PacketType::RECEIVER_REPORT, (33..=40).collect()),
+                (PacketType::SOURCE_DESCRIPTION, Vec::new()),
+            ]
+        );
+    }
+
+    /// 16 times the octets of the compound packet with the BYE packet, with the headers of
+    /// UDP and IPv4, for which the participant waits when it leaves the session.
+    fn first_average_size<const N: usize, const P: usize>(
+        participant: &mut Participant<N, P>,
+    ) -> usize {
+        participant.leave(LEAVE);
+        leaving(participant).avg_rtcp_size as usize
+    }
+
+    /// The size that `avg_rtcp_size` is set to (RFC 3550 §6.3.7), if the length of the buffer
+    /// does not change.
+    #[test]
+    fn the_first_average_size_is_that_of_the_bye_packet_in_a_buffer_of_the_last_length() {
+        for sends in [false, true] {
+            for count in [0, 1, 30, 31, 32, 40, 62, 63] {
+                for buf_len in [
+                    52, 75, 76, 795, 796, 827, 828, 852, 1_571, 1_572, 1_604, 2_048,
+                ] {
+                    let mut participant = reporting(1);
+                    receive_from_sources(&mut participant, 3_000, count);
+                    if sends {
+                        send(&mut participant, 3_000, 0);
+                    }
+                    let mut buf = vec![0; buf_len];
+                    assert_eq!(participant.poll_transmit(&mut buf), Ok(None));
+                    let average = first_average_size(&mut participant);
+                    make_due(&mut participant, 4_000);
+                    let len = participant.poll_transmit(&mut buf).unwrap().unwrap();
+                    assert_eq!(average, (len + 28) * 16, "{sends} {count} {buf_len}");
+                }
+            }
+        }
+    }
+
+    /// Not only as many blocks as a report can hold: the wait would be too short. The packet has
+    /// 52 octets without a block, so no BYE packet fits in a buffer of 51, and that length says
+    /// nothing. Neither does the length of a buffer that was an error.
+    #[test]
+    fn the_first_average_size_includes_all_blocks_if_no_length_is_known() {
+        let size = (52 + 63 * 24 + 2 * 8 + 28) * 16;
+        let sending = || {
+            let mut participant = participant::<64>();
+            receive_from_sources(&mut participant, 0, 63);
+            send(&mut participant, 0, 0);
+            participant
+        };
+        assert_eq!(first_average_size(&mut sending()), size);
+
+        let mut participant = sending();
+        assert_eq!(participant.poll_transmit(&mut [0; 51]), Ok(None));
+        assert_eq!(first_average_size(&mut participant), size);
+
+        let mut participant = sending();
+        assert_eq!(participant.poll_transmit(&mut [0; 76]), Ok(None));
+        make_due(&mut participant, 0);
+        assert_eq!(
+            participant.poll_transmit(&mut [0; 43]),
+            Err(rtcp::Error::BufferTooSmall)
+        );
+        assert_eq!(first_average_size(&mut participant), (76 + 28) * 16);
     }
 
     #[test]
