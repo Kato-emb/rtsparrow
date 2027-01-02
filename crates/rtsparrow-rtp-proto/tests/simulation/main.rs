@@ -16,9 +16,9 @@ use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 
-use rtsparrow_rtp::rtp::{ClockRate, CsrcList, PayloadType, SequenceNumber, Timestamp};
-use rtsparrow_rtp::session::{Instant, Participant};
-use rtsparrow_rtp::{SsrcIdentifier, ntp, rtcp, rtp};
+use rtsparrow_rtp_proto::rtp::{ClockRate, CsrcList, PayloadType, SequenceNumber, Timestamp};
+use rtsparrow_rtp_proto::session::{Instant, Participant};
+use rtsparrow_rtp_proto::{SsrcIdentifier, ntp, rtcp, rtp};
 
 const PCMU: PayloadType = PayloadType::new(0).unwrap();
 const CLOCK_RATE: ClockRate = ClockRate::new(8_000);

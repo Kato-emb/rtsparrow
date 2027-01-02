@@ -10,7 +10,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtp::Packet;
+use rtsparrow_rtp_proto::rtp::Packet;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(packet) = Packet::from_bytes(data) else {

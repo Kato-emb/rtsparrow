@@ -69,10 +69,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use rtsparrow_rtp::rtcp::{self, CompoundPacket, PacketType};
-use rtsparrow_rtp::rtp::{ClockRate, Packet, PayloadType, Timestamp};
-use rtsparrow_rtp::session::{self, Instant, Participant};
-use rtsparrow_rtp::{SsrcIdentifier, ntp};
+use rtsparrow_rtp_proto::rtcp::{self, CompoundPacket, PacketType};
+use rtsparrow_rtp_proto::rtp::{ClockRate, Packet, PayloadType, Timestamp};
+use rtsparrow_rtp_proto::session::{self, Instant, Participant};
+use rtsparrow_rtp_proto::{SsrcIdentifier, ntp};
 
 /// The capacity of the member table: small, so that an input fills it.
 const MEMBERS: usize = 4;

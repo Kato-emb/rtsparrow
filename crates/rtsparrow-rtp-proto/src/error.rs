@@ -13,7 +13,7 @@ use crate::{rtcp, rtp, session};
 /// parts apart converts to this type with `?`:
 ///
 /// ```
-/// use rtsparrow_rtp::{Error, ErrorKind, rtcp, rtp};
+/// use rtsparrow_rtp_proto::{Error, ErrorKind, rtcp, rtp};
 ///
 /// fn read(rtp_octets: &[u8], rtcp_octets: &[u8]) -> Result<(), Error> {
 ///     let _packet = rtp::Packet::from_bytes(rtp_octets)?;
@@ -94,7 +94,7 @@ impl Error {
     /// [`session::Error`].
     ///
     /// ```
-    /// use rtsparrow_rtp::{Error, rtp};
+    /// use rtsparrow_rtp_proto::{Error, rtp};
     ///
     /// let error = Error::from(rtp::Error::UnsupportedVersion);
     /// assert_eq!(

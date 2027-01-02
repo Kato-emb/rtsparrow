@@ -132,5 +132,5 @@ Made on 2026-12-31. From the root of the repository, with `$RFC3550` the text of
 RFC:
 
 ```sh
-cargo xtask appendix-a "$RFC3550" crates/rtsparrow-rtp/tests/fixtures
+cargo xtask appendix-a "$RFC3550" crates/rtsparrow-rtp-proto/tests/fixtures
 ```

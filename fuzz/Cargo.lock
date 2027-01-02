@@ -80,11 +80,11 @@ name = "rtsparrow-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "rtsparrow-rtp",
+ "rtsparrow-rtp-proto",
 ]
 
 [[package]]
-name = "rtsparrow-rtp"
+name = "rtsparrow-rtp-proto"
 version = "0.0.0"
 
 [[package]]

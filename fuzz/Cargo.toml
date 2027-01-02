@@ -10,8 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.rtsparrow-rtp]
-path = "../crates/rtsparrow-rtp"
+[dependencies.rtsparrow-rtp-proto]
+path = "../crates/rtsparrow-rtp-proto"
 
 # Use independent workspace for fuzzers
 [workspace]

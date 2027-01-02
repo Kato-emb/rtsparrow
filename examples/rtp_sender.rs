@@ -26,8 +26,8 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use rtsparrow_rtp::rtp::{CsrcList, Packet, SequenceNumber, Timestamp};
-use rtsparrow_rtp::session::Instant;
+use rtsparrow_rtp_proto::rtp::{CsrcList, Packet, SequenceNumber, Timestamp};
+use rtsparrow_rtp_proto::session::Instant;
 
 use endpoint::{Arguments, CLOCK_RATE, Endpoint, MAX_PACKET_LEN, PCMU, random};
 

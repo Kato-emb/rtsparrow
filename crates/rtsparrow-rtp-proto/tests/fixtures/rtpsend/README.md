@@ -47,7 +47,7 @@ Made on 2026-12-31. From the root of the repository, with `$RTPTOOLS` the
 directory of the build that `xtask/README.md` describes:
 
 ```sh
-for description in crates/rtsparrow-rtp/tests/fixtures/rtpsend/*.rtpsend.txt; do
+for description in crates/rtsparrow-rtp-proto/tests/fixtures/rtpsend/*.rtpsend.txt; do
     fixture=${description%.rtpsend.txt}
     case ${fixture##*/} in
         rtp-*) protocol=rtp ;;

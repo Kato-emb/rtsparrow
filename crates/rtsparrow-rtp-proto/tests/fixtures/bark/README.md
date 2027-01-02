@@ -23,7 +23,7 @@ Made on 2026-12-31. From the root of the repository, with `$RTPTOOLS` the
 directory of the build that `xtask/README.md` describes:
 
 ```sh
-bark=crates/rtsparrow-rtp/tests/fixtures/bark
+bark=crates/rtsparrow-rtp-proto/tests/fixtures/bark
 packets=$(mktemp -d)
 cargo xtask extract "$RTPTOOLS/bark.rtp" "$packets"
 cp "$packets/00-rtp.bin" $bark/rtp-marker.bin
