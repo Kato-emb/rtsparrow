@@ -43,8 +43,8 @@ pub(crate) struct UntabledMembers {
     correction: Correction,
     /// The interval Td from which the last timeout followed.
     interval: Duration,
-    /// The time of the last call that has a time. The correction decays only up to it, so the
-    /// count can be too high until the next one.
+    /// The time of the last call that has the time now. The correction decays only up to it, so
+    /// the count can be too high until the next one.
     now: Instant,
 }
 
@@ -88,7 +88,13 @@ impl UntabledMembers {
     /// A packet of a source without a place in the member table has arrived.
     pub(crate) fn hear(&mut self, ssrc: SsrcIdentifier, now: Instant) {
         self.now = now;
-        let (hash, second) = (self.hash(ssrc), self.seconds(now));
+        self.add(ssrc, now);
+    }
+
+    /// The source has lost its place in the member table. It was last heard at `heard`, which
+    /// may be long ago.
+    pub(crate) fn add(&mut self, ssrc: SsrcIdentifier, heard: Instant) {
+        let (hash, second) = (self.hash(ssrc), self.seconds(heard));
         while hash.trailing_zeros() >= self.zeros {
             if self.sample.insert(hash, second).is_ok() {
                 return;

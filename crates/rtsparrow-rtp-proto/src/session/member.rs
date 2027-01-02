@@ -220,6 +220,33 @@ impl Member {
         }
     }
 
+    /// Whether the member may lose its place in the member table to a source of RTP
+    /// data packets, and in which order: the lowest value first. `None` if it may not.
+    ///
+    /// A member from which no RTP data packet has been received comes first, as it loses
+    /// the least, and among those one that is not yet valid, which does not count as a
+    /// member.
+    // Not a member with one RTP data packet either, although it is not a sender yet: with
+    // more new sources than places, each could lose its place before its second packet, and
+    // none would become valid. Nor one that has left: a packet that arrives late would make
+    // it a new member (RFC 3550 §6.2.1).
+    pub(crate) const fn replacement_order(&self) -> Option<u8> {
+        match self.state {
+            State::NotYetValid(NotYetValid { next: None }) => Some(0),
+            State::NoDataReceived => Some(1),
+            State::DataReceived(DataReceived {
+                last_data: None, ..
+            }) => Some(2),
+            State::NotYetValid(_) | State::DataReceived(_) | State::Left(_) => None,
+        }
+    }
+
+    /// When the last RTP or RTCP packet from the member arrived, not counting the BYE
+    /// packet and the packets after it.
+    pub(crate) const fn last_heard(&self) -> Instant {
+        self.context.last_heard
+    }
+
     /// The statistics on the reception of its RTP data packets, or `None` if the
     /// member is not valid, has sent no RTP data packet since it became valid, or
     /// has left.
