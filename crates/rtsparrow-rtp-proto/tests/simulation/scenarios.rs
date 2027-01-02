@@ -11,6 +11,7 @@
 //! and IPv4.
 
 use core::ops::Range;
+use std::collections::BTreeSet;
 
 use super::*;
 
@@ -77,10 +78,9 @@ impl Identifiers {
 ///
 /// The same seed gives the same transmissions. If several things are to happen at the same
 /// time, the RTP packets come first, and then the participants in the order of their indexes.
-struct Network {
-    /// Each with its source transport address. A member table has room for more members than
-    /// any session here has.
-    participants: Vec<(SocketAddr, Participant<64, 1>)>,
+struct Network<const N: usize = 64> {
+    /// Each with its source transport address.
+    participants: Vec<(SocketAddr, Participant<N, 1>)>,
     /// How many of the participants, from the first on, send an RTP packet every 5 seconds.
     senders: usize,
     next_rtp: Instant,
@@ -93,8 +93,15 @@ struct Network {
 }
 
 impl Network {
-    /// A participant for each SSRC identifier joins at 0. Each has its own CNAME of 13 octets.
+    /// Each member table has room for more members than the session has.
     fn new(seed: u64, ssrcs: impl IntoIterator<Item = u32>, rtcp_bw: u32) -> Self {
+        Self::with_capacity(seed, ssrcs, rtcp_bw)
+    }
+}
+
+impl<const N: usize> Network<N> {
+    /// A participant for each SSRC identifier joins at 0. Each has its own CNAME of 13 octets.
+    fn with_capacity(seed: u64, ssrcs: impl IntoIterator<Item = u32>, rtcp_bw: u32) -> Self {
         let participants = (1..).zip(ssrcs).map(|(host, ssrc)| {
             let participant = Participant::new(
                 at(0),
@@ -199,7 +206,7 @@ impl Network {
     }
 
     /// The participants that a packet of the participant `from` reaches.
-    fn others(&mut self, from: usize) -> impl Iterator<Item = &mut Participant<64, 1>> {
+    fn others(&mut self, from: usize) -> impl Iterator<Item = &mut Participant<N, 1>> {
         let connected = self.connected;
         let participants = self.participants.iter_mut().enumerate();
         participants
@@ -229,12 +236,37 @@ impl Network {
             .map(|transmission| Identifiers::of(&transmission.octets))
             .collect()
     }
+
+    /// The sources that the participant `from` reported on during `time`.
+    fn reported(&self, time: &Range<Instant>, from: usize) -> BTreeSet<u32> {
+        let transmissions = self.transmissions.iter();
+        transmissions
+            .filter(|transmission| transmission.from == from && time.contains(&transmission.time))
+            .flat_map(|transmission| {
+                let compound = rtcp::CompoundPacket::from_bytes(&transmission.octets).unwrap();
+                let packet = compound.iter().next().unwrap();
+                let blocks = if packet.packet_type == rtcp::PacketType::SENDER_REPORT {
+                    rtcp::SenderReport::try_from(packet).unwrap().report_blocks
+                } else {
+                    rtcp::ReceiverReport::try_from(packet)
+                        .unwrap()
+                        .report_blocks
+                };
+                blocks.iter().map(|block| block.ssrc.get())
+            })
+            .collect()
+    }
 }
 
 /// Checks that during `time` the senders transmit a quarter of `octets`, the receivers three
 /// quarters, and all together `octets`, each within 10%.
 #[track_caller]
-fn assert_shares(seed: u64, network: &Network, time: Range<Instant>, octets: u64) {
+fn assert_shares<const N: usize>(
+    seed: u64,
+    network: &Network<N>,
+    time: Range<Instant>,
+    octets: u64,
+) {
     let (senders, all) = (network.senders, network.participants.len());
     let fortieth = octets / 40;
     for (name, from, share) in [
@@ -283,6 +315,30 @@ fn steady_session_of_50() {
         network.senders = 5;
         network.run_until(at(470));
         assert_shares(seed, &network, at(110)..at(470), 300 * 360);
+    }
+}
+
+/// The session of `steady_session_of_50`, but the member tables have room for 16 members only,
+/// and the 5 senders send their first RTP packet after 60 seconds, when receivers have taken
+/// all places.
+///
+/// The limits are the same, from 50 seconds after that on. And each participant reports on all
+/// senders: without a place for them, it would count too few senders and report on few of them.
+#[test]
+fn steady_session_with_more_receivers_than_places() {
+    for seed in 0..SEEDS_FOR_STATISTICS {
+        let mut network = Network::<16>::with_capacity(seed, 1..=50, 300);
+        network.run_until(at(60));
+        network.senders = 5;
+        network.next_rtp = at(60);
+        network.run_until(at(470));
+        let time = at(110)..at(470);
+        for (from, own) in (1..=50).enumerate() {
+            let others = (1..=5).filter(|ssrc| *ssrc != own).collect();
+            let reported = network.reported(&time, from);
+            assert_eq!(reported, others, "seed {seed}: {from}");
+        }
+        assert_shares(seed, &network, time, 300 * 360);
     }
 }
 

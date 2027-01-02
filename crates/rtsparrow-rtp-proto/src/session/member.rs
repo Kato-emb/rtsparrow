@@ -35,6 +35,10 @@ struct Context {
     /// When the last RTP or RTCP packet from the member arrived, not counting
     /// the BYE packet and the packets after it.
     last_heard: Instant,
+    /// When the last RTP data packet from the member arrived, whether it was valid then or
+    /// not, and not counting those after the BYE packet. `None` if none has arrived, or if
+    /// the sender timeout has passed since.
+    last_data: Option<Instant>,
     /// The last sender report from the member, or `None` if none has arrived, not
     /// counting those after the BYE packet.
     last_sender_report: Option<LastSenderReport>,
@@ -79,9 +83,6 @@ struct NotYetValid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DataReceived {
     statistics: ReceptionStatistics,
-    /// When the last RTP data packet arrived, or `None` if the member has timed
-    /// out as a sender since.
-    last_data: Option<Instant>,
 }
 
 /// A member from which a BYE packet has been received.
@@ -98,6 +99,7 @@ impl Member {
         Self {
             context: Context {
                 last_heard: arrival,
+                last_data: None,
                 last_sender_report: None,
             },
             state: State::NotYetValid(NotYetValid { next: None }),
@@ -186,12 +188,16 @@ impl Member {
 
     /// Handles the check of the sender timeout (RFC 3550 §6.3.5): the member is
     /// no longer a sender if no RTP data packet has been received from it for
-    /// longer than `timeout`.
+    /// longer than `timeout`. One that is not a sender yet may then lose its place, see
+    /// [`replacement_order`](Self::replacement_order).
     ///
     /// It keeps its reception statistics, which are cumulative since the beginning
     /// of reception.
     pub(crate) fn handle_sender_timeout(&mut self, now: Instant, timeout: Duration) {
-        self.state = self.state.handle_sender_timeout(now, timeout);
+        self.context.last_data = self
+            .context
+            .last_data
+            .filter(|last_data| now.saturating_duration_since(*last_data) <= timeout);
     }
 
     /// Handles the transmission of a report with a reception report block about the
@@ -209,15 +215,45 @@ impl Member {
         }
     }
 
-    /// Whether the member is a sender: valid, with an RTP data packet received
-    /// since it last timed out as a sender (RFC 3550 §6.3.5).
+    /// Whether the member is a sender: an RTP data packet has been received from it
+    /// since it became valid, and since it last timed out as a sender
+    /// (RFC 3550 §6.3.5).
     pub(crate) const fn is_sender(&self) -> bool {
         // Not comparing times here: the timeout changes with the RTCP transmission
         // interval, and a longer one would bring back a sender that has timed out.
         match self.state {
-            State::DataReceived(state) => state.last_data.is_some(),
+            State::DataReceived(_) => self.context.last_data.is_some(),
             State::NotYetValid(_) | State::NoDataReceived | State::Left(_) => false,
         }
+    }
+
+    /// Whether the member may lose its place in the member table to a source of RTP
+    /// data packets, and in which order: the lowest value first. `None` if it may not: an
+    /// RTP data packet has arrived from it and the sender timeout has not passed since, or
+    /// it has left.
+    ///
+    /// A member without reception statistics comes first, as it loses the least, and among
+    /// those one that is not yet valid, which does not count as a member.
+    // Not only senders keep their places: with more new sources than places, each could lose
+    // its place before its second RTP data packet, and none would become a sender. Nor does
+    // one that has left lose it: a packet that arrives late would make it a new member
+    // (RFC 3550 §6.2.1).
+    pub(crate) const fn replacement_order(&self) -> Option<u8> {
+        if self.context.last_data.is_some() {
+            return None;
+        }
+        match self.state {
+            State::NotYetValid(_) => Some(0),
+            State::NoDataReceived => Some(1),
+            State::DataReceived(_) => Some(2),
+            State::Left(_) => None,
+        }
+    }
+
+    /// When the last RTP or RTCP packet from the member arrived, not counting the BYE
+    /// packet and the packets after it.
+    pub(crate) const fn last_heard(&self) -> Instant {
+        self.context.last_heard
     }
 
     /// The statistics on the reception of its RTP data packets, or `None` if the
@@ -290,15 +326,18 @@ impl State {
         match self {
             Self::NotYetValid(state) => {
                 context.last_heard = arrival;
+                context.last_data = Some(arrival);
                 state.handle_data(arrival, sequence_number, timestamp, clock_rate)
             }
             Self::NoDataReceived => {
                 context.last_heard = arrival;
+                context.last_data = Some(arrival);
                 let state = DataReceived::new(arrival, sequence_number, timestamp, clock_rate);
                 (Self::DataReceived(state), true)
             }
             Self::DataReceived(state) => {
                 context.last_heard = arrival;
+                context.last_data = Some(arrival);
                 state.handle_data(arrival, sequence_number, timestamp, clock_rate)
             }
             // Changing nothing, here and for the other inputs: the entry is timed
@@ -332,13 +371,6 @@ impl State {
                 Self::Left(Left { since: arrival })
             }
             Self::Left(_) => self,
-        }
-    }
-
-    fn handle_sender_timeout(self, now: Instant, timeout: Duration) -> Self {
-        match self {
-            Self::DataReceived(state) => state.handle_sender_timeout(now, timeout),
-            Self::NotYetValid(_) | Self::NoDataReceived | Self::Left(_) => self,
         }
     }
 
@@ -403,7 +435,6 @@ impl DataReceived {
     ) -> Self {
         Self {
             statistics: ReceptionStatistics::new(sequence_number, timestamp, arrival, clock_rate),
-            last_data: Some(arrival),
         }
     }
 
@@ -417,15 +448,7 @@ impl DataReceived {
         let counted = self
             .statistics
             .update(sequence_number, timestamp, arrival, clock_rate);
-        self.last_data = Some(arrival);
         (State::DataReceived(self), counted)
-    }
-
-    fn handle_sender_timeout(mut self, now: Instant, timeout: Duration) -> State {
-        self.last_data = self
-            .last_data
-            .filter(|last_data| now.saturating_duration_since(*last_data) <= timeout);
-        State::DataReceived(self)
     }
 
     fn handle_report_sent(mut self) -> State {
@@ -644,6 +667,7 @@ mod tests {
                         ntp_timestamp: ntp::CompactTimestamp::new(0x5678_9abc),
                         arrival: at(500),
                     }),
+                    ..before.context
                 },
                 ..before
             };

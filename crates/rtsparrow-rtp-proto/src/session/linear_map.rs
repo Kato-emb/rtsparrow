@@ -48,6 +48,11 @@ impl<K: Copy + PartialEq, V: Copy, const N: usize> LinearMap<K, V, N> {
         }
     }
 
+    /// Whether [`insert`](Self::insert) fails for a key that is not in the map.
+    pub(crate) fn is_full(&self) -> bool {
+        self.entries.iter().all(Option::is_some)
+    }
+
     /// Removes the entries for which `f` returns `false`.
     pub(crate) fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
         for entry in &mut self.entries {
